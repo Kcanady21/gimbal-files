@@ -1,0 +1,156 @@
+# P2az: Ctrl+scroll changes the scale
+
+Kyle asked on Nov 29 for Ctrl+scroll to increase and decrease the interface scale, like the
+default Ctrl+= and Ctrl+-. A small, self-contained brief: one window controller and one pure
+accumulator, no new dependency, no `unsafe`. Citations are `crate-version:path:line` from the
+pinned sources, or GTK's C source under `../gimbal-refs/` unless noted.
+
+Gates: `scripts/check.sh` with the 1.95.0 toolchain printed **all checks passed** (fmt,
+clippy `-D warnings`, tests, release build, `cargo deny check`). Tests: **1209 passed, 0 failed,
+31 ignored** across the workspace; `fm-ui` alone **579 passed, 13 ignored** (2026-11-29).
+[observed]
+
+Re-checked at 10:39–10:45 the same day: P2az's three files still pass `rustfmt --check`, and
+the full `scripts/check.sh` ends with **all checks passed**. Tests: **1247 passed, 0 failed,
+31 ignored** across the workspace (`fm-core` had grown from 561 to 599 with another brief's tests;
+`fm-ui` alone 579 passed, 13 ignored). A first attempt stopped at fmt/clippy on
+`crates/fm-core/src/archive/*` (mtimes 09:45–09:49, another brief's in-flight work); that work
+was formatted concurrently and the global gates then passed, with no P2az file involved.
+[observed]
+
+Nothing was launched: Kyle's `gimbal-files` is running (`pgrep -a gimbal-files` → PID
+2677947 at the first run, 2906748 at the re-check), so per CLAUDE.md the app was not started.
+The live checks are listed at the end for Claude. [observed]
+
+---
+
+## What was built
+
+**`crates/fm-ui/src/zoom_scroll.rs`** (new; `mod zoom_scroll;` in `main.rs`) — the pure part:
+
+- `Zoom::{In, Out}` with `command()` returning `view.zoom-in` / `view.zoom-out`.
+- `direction(dy)` — GTK's scroll deltas are negative upward, so up is `In`, down is `Out`, and
+  zero is no step.
+- `notches(dy, surface)` — a wheel already reports wheel notches; a touchpad's smooth gesture
+  reports **surface units**. GTK's own constant is ten surface units to one notch
+  (gtk-4.22.4:gtk/gtkeventcontrollerscroll.c:68, used at :407-415), so a surface delta is
+  divided by ten. Without this a touchpad would step about ten times too fast.
+- `at_limit(zoom, scale)` — compares against `fm_core::config::{MIN_SCALE, MAX_SCALE}`.
+- `Accumulator` — `push(dy, now_ms) -> Option<Zoom>`, `finish()` for `scroll-end`, and
+  `note_limit() -> bool` for the once-per-gesture log line.
+
+**`crates/fm-ui/src/frame.rs`** — one `gtk::EventControllerScroll` on each main window, added in
+`WindowUi::wire` beside the Escape key controller and before `install_hotkeys` (`frame.rs:872`):
+
+- Flags are `VERTICAL`; the phase is `Capture`, so the window sees the scroll before the grid,
+  sidebar or preview under the pointer (gtk4-0.11.5:src/auto/event_controller.rs:136 for the
+  phase setter).
+- `current_event_state()` is checked for `CONTROL_MASK`
+  (gtk4-0.11.5:src/auto/event_controller.rs:49,
+  gdk4-0.11.5:src/auto/flags.rs:528-529 for the mask). With no Ctrl the handler returns
+  `Propagation::Proceed`, leaving ordinary scrolling untouched.
+- The delta's unit comes from `controller.unit()` (gtk4-0.11.5:src/auto/event_controller_scroll.rs:55,
+  v4_8+). GTK stores the current event's unit before emitting `scroll`
+  (gtk-4.22.4:gtk/gtkeventcontrollerscroll.c:491), so it matches the delta in hand.
+- A step dispatches through `WindowUi::dispatch(Caller::Ui, …)`, never by writing the config.
+  The event is stopped in both outcomes so Ctrl+scroll never scrolls the view as well.
+
+### Rate limit
+
+**30 ms, one step per interval.** A wheel notch arrives as a whole step per signal; a touchpad
+sends fractions. `push` accumulates the fractions, and once the magnitude passes one notch it
+consumes one step and keeps the fraction under one notch. A delta bigger than a notch (a fast
+wheel, a kinetic fling) drops its excess rather than replaying it over the next events
+(gtk-4.22.4:gtk/gtkeventcontrollerscroll.c:390-460 describes the two unit styles). A step that
+crosses the threshold inside the 30 ms window is dropped, so the config is never written faster
+than it can be applied, and a burst cannot queue dozens of writes.
+
+### Gestures, reversal, and the limit line
+
+- `scroll-end` resets the accumulator. A wheel never sends one, so a **300 ms quiet gap** also
+  starts a new gesture; both reset the remainder and the one-line flag.
+- A direction reversal drops the old remainder before adding the new delta, as the brief asks.
+- At the limits the controller checks `at_limit` **before** dispatching. `look.scale` is read
+  directly (`WindowUi::look_scale`), not `Process::scale()`, which multiplies by `look.base`.
+  `view.zoom-*` would fail quietly at the limit but the normal dispatch would log that failure
+  per event (app.rs `log_outcome`), so the pre-check avoids the flood. At the limit one
+  `zoom:` line is written per gesture, no command runs, and the event is still stopped so the
+  view does not scroll.
+- While a dialog owns the window, `Process::hotkeys_blocked` (`app.rs:5195`, which reads
+  `Header::dialogs_open`) makes Ctrl+scroll return `Proceed`, exactly as the hotkeys are
+  ignored; the accumulator is reset so a partial gesture does not leak into the next one.
+
+### Deliberately unchanged
+
+- **File chooser:** the portal picker never builds a `WindowUi`
+  (`portal/picker.rs:5` says it has "a small view of its own"), and `picker_accepts`
+  (`app.rs:5238`) does not list `view.zoom-in` / `view.zoom-out`. No controller was added there.
+- **Keyboard Shortcuts editor:** Ctrl+scroll is not a key binding, so nothing was added.
+- No new log line per ordinary step: only the at-the-limit line, once per gesture.
+
+---
+
+## Verification
+
+```
+PATH="$T:$PATH" scripts/check.sh
+```
+
+```
+all checks passed
+```
+
+`cargo test --workspace` totals (2026-11-29): fm-agent 23 + socket 16, fm-cli 13, fm-core 561
+(1 ignored), trash 6 (6 ignored), trash_browser 11 (11 ignored), fm-ui 579 (13 ignored) =
+**1209 passed, 0 failed, 31 ignored**.
+
+The nine new unit tests (`cargo test -p fm-ui zoom_scroll`):
+
+- `a_wheel_notch_is_one_step_and_zero_is_none`
+- `touchpad_fractions_add_up_and_keep_the_remainder`
+- `a_direction_reversal_drops_the_old_remainder`
+- `a_burst_emits_at_most_one_step_per_interval`
+- `a_large_delta_drops_its_excess_instead_of_replaying_it`
+- `the_limit_line_is_written_once_per_gesture`
+- `touchpad_surface_units_are_ten_to_a_notch`
+- `the_direction_maps_up_to_zoom_in_and_down_to_zoom_out`
+- `the_scale_limits_stop_the_matching_direction`
+
+All nine passed. The GTK plumbing is not unit-tested: it needs a real window and a real scroll
+device, which the rules leave to Claude's live session. The real-GTK suite in `fm-ui` still
+passed in full, so the new controller did not disturb the existing window tests. [observed]
+
+---
+
+## What needs a live session (Claude)
+
+1. Ctrl+wheel up and down over the grid, the sidebar, the header and the preview: one step per
+   notch, nothing under the pointer scrolls.
+2. Ctrl+two-finger scroll on Kyle's laptop touchpad: smooth stepping, no several-steps-at-once
+   jumps (the 30 ms limit and the 10-units-per-notch conversion are the two things to watch).
+3. Plain scrolling everywhere is unchanged (the handler returns `Proceed` without Ctrl).
+4. At 50% and 100% nothing more happens, and the log gets at most one `zoom:` line per gesture.
+5. A file chooser dialog ignores Ctrl+scroll (no controller and no accepted command).
+
+## Anything outside these files
+
+None. P2az is independent of P2ax and P2ay; the work started from the current tree (P2ax head)
+without touching their files.
+## Claude's review (Nov 29)
+
+Read the notes and the diff, including all of `zoom_scroll.rs`. As briefed:
+- a capture-phase scroll controller on each main window, Ctrl only;
+- wheel and touchpad normalised with GTK's ten-units-per-notch constant;
+- one step per 30 ms, with the excess dropped rather than replayed;
+- an at-the-limit check before dispatching, so the log isn't flooded;
+- no effect while a dialog owns the window;
+- the picker isn't touched.
+
+No fixes. P2ay is committed now (c05ef85), so P2az was reviewed directly in the main folder,
+which held only P2az's changes. `scripts/check.sh` exit 0: 1247 passed, 0 failed, 31 ignored
+(P2ay's 1238 plus P2az's 9).
+
+**Live run:** `/tmp/gimbal-p2az/run.sh`, with scratch settings so Kyle's own scale is never
+changed.
+
+**Kyle's live run (Nov 29):** passed.

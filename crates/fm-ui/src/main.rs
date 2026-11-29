@@ -36,6 +36,7 @@ mod split;
 mod thumbs;
 mod trash;
 mod volumes;
+mod zoom_scroll;
 
 use std::cell::RefCell;
 use std::path::PathBuf;

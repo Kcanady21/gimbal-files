@@ -26,6 +26,7 @@ use crate::preview::PreviewPanel;
 use crate::search::{SearchSurface, SearchView};
 use crate::sidebar::Sidebar;
 use crate::trash::TrashBrowser;
+use crate::zoom_scroll;
 
 pub struct WindowUi {
     pub id: WindowId,
@@ -666,6 +667,15 @@ impl WindowUi {
             .unwrap_or(1.0)
     }
 
+    /// The config's `look.scale` alone, without the base size: the value
+    /// `view.zoom-in` and `view.zoom-out` step and the one their limits bound.
+    fn look_scale(&self) -> f64 {
+        self.process
+            .upgrade()
+            .map(|process| process.config.borrow().config().look.scale)
+            .unwrap_or(fm_core::config::MAX_SCALE)
+    }
+
     pub fn set_opacity(&self, opacity: f64) {
         self.blur.borrow_mut().set_opacity(opacity);
     }
@@ -857,6 +867,61 @@ impl WindowUi {
         let header = self.header.clone();
         click.connect_released(move |_, _, _, _| header.dismiss_empty_search());
         self.content_frame.add_controller(click);
+
+        // Ctrl+wheel and Ctrl+two-finger scroll step the interface scale. The
+        // capture phase sees the event before the grid, sidebar or preview
+        // under the pointer; without Ctrl it is left untouched.
+        let zoom_state = Rc::new(RefCell::new(zoom_scroll::Accumulator::new()));
+        let zoom = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        zoom.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        let state = zoom_state.clone();
+        zoom.connect_scroll(move |controller, _dx, dy| {
+            // `current_event_state` is the modifier state of the scroll event
+            // being delivered, and 0 outside an emission, which proceeds.
+            if !controller
+                .current_event_state()
+                .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+            {
+                return gtk::glib::Propagation::Proceed;
+            }
+            let Some(ui) = weak.upgrade() else {
+                return gtk::glib::Propagation::Proceed;
+            };
+            if ui
+                .process_upgrade()
+                .is_some_and(|process| process.hotkeys_blocked(ui.id))
+            {
+                state.borrow_mut().finish();
+                return gtk::glib::Propagation::Proceed;
+            }
+            let now_ms = (gtk::glib::monotonic_time() / 1000).max(0) as u64;
+            // A touchpad reports surface units, ten to a wheel notch, never
+            // mixed within one gesture: the controller holds the unit of the
+            // event just delivered.
+            let dy = zoom_scroll::notches(dy, controller.unit() == gtk::gdk::ScrollUnit::Surface);
+            let Some(zoom) = state.borrow_mut().push(dy, now_ms) else {
+                // Still accumulating, or dropped by the rate limit. Either
+                // way Ctrl+scroll must not scroll the view underneath.
+                return gtk::glib::Propagation::Stop;
+            };
+            let scale = ui.look_scale();
+            if zoom_scroll::at_limit(zoom, scale) {
+                if state.borrow_mut().note_limit() {
+                    crate::log!(
+                        "zoom",
+                        "ctrl+scroll at the {:.0}% scale limit; ignored",
+                        scale * 100.0
+                    );
+                }
+            } else {
+                ui.dispatch(Caller::Ui, Invocation::new(zoom.command(), Vec::new()));
+            }
+            gtk::glib::Propagation::Stop
+        });
+        let state = zoom_state;
+        zoom.connect_scroll_end(move |_| state.borrow_mut().finish());
+        self.window.add_controller(zoom);
 
         commands::install_hotkeys(self, self.window.upcast_ref::<gtk::Window>());
     }
