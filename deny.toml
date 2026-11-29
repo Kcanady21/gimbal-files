@@ -39,6 +39,13 @@ allow = [
     # copies of the Data. That attribution-style condition is permissive and
     # adds no restriction to a GPL-3.0-or-later work, so the licenses combine.
     "CDLA-Permissive-2.0",
+    # libbz2-rs-sys (bzip2's pure-Rust backend, for reading .tar.bz2): the
+    # original bzip2 license. Its four conditions are BSD-style: keep the
+    # notice, don't misrepresent the origin, mark altered versions, and don't
+    # use the author's name to endorse. No copyleft and no advertising clause,
+    # so it adds no restriction to a GPL-3.0-or-later work. Allowed by Kyle on
+    # Nov 29, 2026 to replace the unmaintained bzip2-rs.
+    "bzip2-1.0.6",
 ]
 confidence-threshold = 0.8
 

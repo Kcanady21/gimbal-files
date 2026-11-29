@@ -7,7 +7,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.8"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.93"
 license = "GPL-3.0-or-later"
 publish = false
 repository = "https://github.com/Kcanady21/gimbal-files"
@@ -26,6 +26,24 @@ toml_edit = "=0.25.17"
 # minisign-verify checks the signed release notice.
 ureq = { version = "=3.5.1", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
 minisign-verify = "=0.3.0"
+# P2ay: archives, read and written by fm-core's `archive` module. All pure
+# Rust, so no package and Gimbal OS needs a new C library. Every default is
+# off and fm-core switches on only what it uses: zip's own `deflate` default
+# brings zopfli and zlib-rs, and sevenz-rust2's default brings the C bzip2.
+# lzma-rust2 serves both 7z (sevenz-rust2's own LZMA crate) and tar.xz.
+# zip reads its dates without the `time` feature, and 7z encryption is visible
+# from the archive's coder IDs, so neither `zip/time` nor `sevenz-rust2/aes256`
+# is on: Gimbal never decrypts (a later brief).
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "=0.4.46", default-features = false }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std", "xz", "encoder"] }
+# bzip2: decode-only for tar.bz2. The maintained crate (Trifecta Tech Foundation),
+# whose default backend is libbz2-rs-sys, a pure-Rust port of libbzip2 (no C).
+# Replaced the unmaintained bzip2-rs 0.1.2 in review (Kyle, Nov 29).
+bzip2 = "=0.6.1"
+ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
+sevenz-rust2 = { version = "=0.27.0", default-features = false, features = ["compress"] }
 fm-core = { path = "crates/fm-core" }
 fm-ui = { path = "crates/fm-ui" }
 fm-agent = { path = "crates/fm-agent" }

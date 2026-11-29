@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Archives (zip, tar and 7z) as folders.
+//!
+//! [`ArchiveKind::detect`] says whether a file is one Gimbal reads. [`list`]
+//! reads an archive's table of contents into an [`ArchiveIndex`], whose
+//! [`ArchiveIndex::children`] hands out one folder at a time. [`extract`]
+//! writes chosen entries into a folder, [`read_entry`] streams one file's
+//! bytes, and [`create`] packs a selection into a new archive.
+//!
+//! Every function here blocks and calls back only through its `cancel` and
+//! `progress` closures, so a UI runs them on a worker thread. Nothing in this
+//! module needs GTK or a main loop.
+//!
+//! # Safety rules
+//!
+//! - An entry name is untrusted. An absolute name, a `..` climb, a drive
+//!   letter or a NUL byte is kept in the index under its raw name, as a child
+//!   of the archive's root, with `unsafe_path` set; [`extract`] and
+//!   [`read_entry`] refuse it.
+//! - Extraction never writes outside its target folder. No symlink, device,
+//!   FIFO or hard link is ever created from an archive: those entries are
+//!   listed and skipped.
+//! - [`ArchiveLimits`] bound the entry count, the bytes unpacked and the
+//!   compression ratio of one operation, which is what stops a "zip bomb".
+//! - An encrypted entry is listed and refused. Gimbal never decrypts.
+
+mod create;
+mod detect;
+mod extract;
+mod index;
+mod limit;
+mod path;
+mod sevenzfmt;
+mod source;
+mod tarfmt;
+mod zipfmt;
+
+#[cfg(test)]
+mod tests;
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub use create::{
+    CompressionLevel, CreateOptions, CreateReport, SkippedSource, create, free_archive_name,
+};
+pub use extract::{
+    ConflictChoice, ConflictPolicy, ExtractReport, ItemOutcome, Outcome, SkipReason, extract,
+};
+use source::{Pump, Want};
+
+/// How often extraction and creation report progress at most.
+pub const PROGRESS_INTERVAL_MS: u64 = 250;
+
+/// The path of an archive's root folder, which [`ArchiveIndex::children`]
+/// and [`extract`] both take for "the whole archive".
+pub const ROOT: &str = "";
+
+/// The kinds of archive Gimbal reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArchiveKind {
+    Zip,
+    Tar,
+    TarGz,
+    TarBz2,
+    TarXz,
+    TarZst,
+    SevenZ,
+}
+
+/// What an entry in an archive is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Folder,
+    /// A symbolic link whose target is in [`Entry::link_target`] where the
+    /// format records it. It is listed, never created.
+    Symlink,
+    /// A device, FIFO or hard link. It is listed, never created.
+    Other,
+}
+
+/// One entry of an archive, as [`list`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The path inside the archive: `/`-separated, with no leading `/` and
+    /// no `.` or `..` components. For an entry with `unsafe_path` set this is
+    /// the name exactly as the archive stores it.
+    pub path: OsString,
+    pub kind: EntryKind,
+    /// Where a symbolic link points, when the format keeps that in its
+    /// header (tar and zip). A 7z archive keeps it in the entry's data, so a
+    /// 7z link is listed without its target.
+    pub link_target: Option<OsString>,
+    /// The size in bytes when unpacked. Zero for a folder.
+    pub size: u64,
+    /// The size in bytes inside the archive, where the format records one per
+    /// entry (zip). `None` for a folder, a tar entry or a 7z entry.
+    pub packed_size: Option<u64>,
+    pub modified: Option<SystemTime>,
+    /// The Unix permission bits where the archive has them.
+    pub unix_mode: Option<u32>,
+    /// The entry's data is encrypted. It can be listed but not read.
+    pub encrypted: bool,
+    /// The stored name would not stay inside the target folder.
+    pub unsafe_path: bool,
+    /// A folder the archive never lists itself, added so that every entry
+    /// has a parent. It has no data of its own.
+    pub synthesised: bool,
+    /// The compression method Gimbal can't read, when the entry uses one.
+    pub unsupported: Option<String>,
+    /// The entry's position in the archive's own order, for the format
+    /// backends. A synthesised folder has none.
+    pub(crate) ordinal: u32,
+}
+
+impl Entry {
+    /// The last component of [`Entry::path`]. For an unsafe entry, the whole
+    /// stored name, so that `../evil` doesn't read as a file called `evil`.
+    pub fn name(&self) -> &OsStr {
+        path::display_name(&self.path, self.unsafe_path)
+    }
+
+    pub fn is_folder(&self) -> bool {
+        self.kind == EntryKind::Folder
+    }
+
+    /// Whether [`extract`] would write this entry's data.
+    pub fn is_readable_file(&self) -> bool {
+        self.kind == EntryKind::File
+            && !self.unsafe_path
+            && !self.encrypted
+            && self.unsupported.is_none()
+    }
+}
+
+/// An archive's table of contents.
+///
+/// The entries are stored folder by folder, so [`ArchiveIndex::children`]
+/// costs only what its folder holds, never a scan of the archive.
+#[derive(Debug, Clone)]
+pub struct ArchiveIndex {
+    kind: ArchiveKind,
+    /// Every entry, folder by folder: each folder's children sit together,
+    /// sorted by name. Synthesised folders are among them.
+    entries: Vec<Entry>,
+    /// Each folder's path and where its children start in `entries`.
+    children: index::Children,
+    /// Each path and the first entry that has it. Archives may repeat a name.
+    by_path: index::ByPath,
+}
+
+/// The limits on one read of an archive.
+///
+/// They stop a small, hostile archive from using unbounded memory, disk or
+/// time. The defaults are documented in `docs/notes/P2ay.md`; raise them for
+/// a user who asks, never lower them for an archive you don't trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveLimits {
+    /// The most entries one archive may hold. Listing stops with an error
+    /// past it. Default 250,000.
+    pub max_entries: usize,
+    /// The most bytes one operation may unpack, across every entry. Default
+    /// 64 GiB.
+    pub max_total_bytes: u64,
+    /// The most an entry may expand, as a multiple of its packed size, where
+    /// the format records that (zip). Default 100.
+    pub max_entry_ratio: u64,
+    /// The most one operation may unpack, as a multiple of the whole archive
+    /// file's size. Default 100.
+    pub max_total_ratio: u64,
+}
+
+impl Default for ArchiveLimits {
+    fn default() -> Self {
+        ArchiveLimits {
+            max_entries: 250_000,
+            max_total_bytes: 64 << 30,
+            max_entry_ratio: 100,
+            max_total_ratio: 100,
+        }
+    }
+}
+
+/// Why an archive couldn't be read, written or created.
+///
+/// [`Display`](fmt::Display) gives a plain-English sentence that the UI can
+/// show as it is.
+#[derive(Debug)]
+pub enum ArchiveError {
+    /// The file isn't an archive, or isn't one of the kinds Gimbal reads.
+    NotAnArchive,
+    /// The archive couldn't be decoded, or its data didn't match its
+    /// checksum. `entry` names the entry when one was in progress.
+    Damaged {
+        entry: Option<OsString>,
+        reason: String,
+    },
+    /// An entry, or the whole archive when `entry` is empty, is encrypted.
+    Encrypted { entry: OsString },
+    /// The entry's stored name would write outside the target folder.
+    UnsafeEntry { entry: OsString },
+    /// No entry of the archive has this path.
+    NotFound { entry: OsString },
+    /// The path names a folder, a link or another entry with no file data.
+    NotAFile { entry: OsString },
+    /// The entry uses a compression method Gimbal can't read.
+    UnsupportedEntry { entry: OsString, method: String },
+    /// Gimbal can't create this kind of archive.
+    CannotCreate { kind: &'static str },
+    /// A limit was reached. `reason` names the limit and what exceeded it.
+    Limit { reason: String },
+    /// A file that should not be overwritten is in the way.
+    AlreadyExists { path: PathBuf },
+    /// A source given to [`create`] isn't inside `base_dir`.
+    NotInsideBase { path: PathBuf },
+    /// A file changed while it was being archived.
+    SourceChanged { path: PathBuf },
+    /// A file couldn't be read or written. `action` says which.
+    Io {
+        action: String,
+        source: Arc<io::Error>,
+    },
+    /// The `cancel` callback asked to stop.
+    Cancelled,
+}
+
+impl ArchiveError {
+    pub(crate) fn damaged(reason: impl fmt::Display) -> Self {
+        ArchiveError::Damaged {
+            entry: None,
+            reason: reason.to_string(),
+        }
+    }
+
+    pub(crate) fn io(action: impl fmt::Display, source: io::Error) -> Self {
+        ArchiveError::Io {
+            action: action.to_string(),
+            source: Arc::new(source),
+        }
+    }
+}
+
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArchiveError::NotAnArchive => {
+                f.write_str("This file is not an archive, or it is in a format Gimbal can't read.")
+            }
+            ArchiveError::Damaged {
+                entry: Some(entry),
+                reason,
+            } => {
+                write!(f, "This archive is damaged ({}: {reason}).", quoted(entry))
+            }
+            ArchiveError::Damaged {
+                entry: None,
+                reason,
+            } => {
+                write!(f, "This archive is damaged ({reason}).")
+            }
+            ArchiveError::Encrypted { entry } if entry.is_empty() => {
+                f.write_str("This archive is password-protected.")
+            }
+            ArchiveError::Encrypted { entry } => {
+                write!(f, "{} is password-protected.", quoted(entry))
+            }
+            ArchiveError::UnsafeEntry { entry } => write!(
+                f,
+                "{} is stored with a path outside the archive, so Gimbal did not extract it.",
+                quoted(entry)
+            ),
+            ArchiveError::NotFound { entry } => {
+                write!(f, "This archive has no entry {}.", quoted(entry))
+            }
+            ArchiveError::NotAFile { entry } => write!(f, "{} is not a file.", quoted(entry)),
+            ArchiveError::UnsupportedEntry { entry, method } => write!(
+                f,
+                "{} uses a compression method Gimbal can't read ({method}).",
+                quoted(entry)
+            ),
+            ArchiveError::CannotCreate { kind } => {
+                write!(f, "Gimbal can't create {kind} archives.")
+            }
+            ArchiveError::Limit { reason } => write!(f, "Gimbal stopped: {reason}"),
+            ArchiveError::AlreadyExists { path } => {
+                write!(f, "{} already exists.", quoted(path.as_os_str()))
+            }
+            ArchiveError::NotInsideBase { path } => {
+                write!(
+                    f,
+                    "{} isn't inside the folder being archived.",
+                    quoted(path.as_os_str())
+                )
+            }
+            ArchiveError::SourceChanged { path } => write!(
+                f,
+                "{} changed while it was being archived.",
+                quoted(path.as_os_str())
+            ),
+            ArchiveError::Io { action, source } => write!(f, "Could not {action}: {source}"),
+            ArchiveError::Cancelled => f.write_str("Cancelled."),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ArchiveError::Io { source, .. } => Some(source.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+/// One progress update from [`extract`] or [`create`]. They fire at most once
+/// per [`PROGRESS_INTERVAL_MS`], plus once at the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub entries_done: usize,
+    pub entries_total: usize,
+    pub bytes_done: u64,
+    /// The total to unpack or pack where the archive or the files say it.
+    pub bytes_total: Option<u64>,
+    /// The entry or file in progress.
+    pub current: OsString,
+}
+
+/// An entry name in double quotes, with bytes that aren't UTF-8 replaced.
+pub(crate) fn quoted(text: &OsStr) -> String {
+    format!("\"{}\"", text.to_string_lossy())
+}
+
+/// Reads `path`'s table of contents.
+///
+/// The kind comes from the file's own first bytes and name, through
+/// [`ArchiveKind::detect`]. Nothing is unpacked. A folder the archive never
+/// lists is added for every entry that needs one.
+pub fn list(
+    path: &Path,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+) -> Result<ArchiveIndex, ArchiveError> {
+    let mut file = source::open(path)?;
+    let kind = source::kind_of(path, &mut file)?;
+    let raw = source::format_for(kind).read_index(&mut file, limits, cancel)?;
+    Ok(ArchiveIndex::build(kind, raw))
+}
+
+/// Streams the bytes of one file inside `path` to `sink`, and returns how
+/// many were written.
+///
+/// `limits` apply to the entry. An encrypted, unsafe or non-file entry is an
+/// error and nothing is written.
+pub fn read_entry(
+    path: &Path,
+    entry_path: impl AsRef<Path>,
+    sink: &mut dyn io::Write,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64, ArchiveError> {
+    let index = list(path, limits, cancel)?;
+    let entry = index
+        .entry(entry_path.as_ref())
+        .ok_or_else(|| ArchiveError::NotFound {
+            entry: entry_path.as_ref().as_os_str().to_os_string(),
+        })?
+        .clone();
+    source::check_readable(&entry)?;
+
+    let file = source::open(path)?;
+    let archive_bytes = source::len_of(&file)?;
+    let mut budget = limit::Budget::new(limits, archive_bytes);
+    budget.check_entry(&entry)?;
+    budget.admit(entry.size)?;
+
+    let mut pump = Pump::new(cancel, &mut budget, None);
+    let mut written = None;
+    source::format_for(index.kind()).for_each(
+        file,
+        &Want::one(entry.ordinal),
+        cancel,
+        &mut |_ordinal, reader| {
+            written = Some(pump.transfer(reader, Some(&mut *sink), &entry)?);
+            Ok(())
+        },
+    )?;
+    pump.finish();
+    written.ok_or_else(|| ArchiveError::damaged("its index and its data disagree"))
+}
