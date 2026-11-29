@@ -284,9 +284,19 @@ pub struct Header {
     search_entry: gtk::Entry,
     search_hint: gtk::Label,
     trash: gtk::Button,
-    float: gtk::Button,
-    minimize: Option<gtk::Button>,
-    close: gtk::Button,
+    /// The window buttons the desktop's layout asks for, before ☰ and after
+    /// Trash. Rebuilt when the layout, the capabilities or the window's
+    /// resizable/deletable state change.
+    win_left: gtk::Box,
+    win_right: gtk::Box,
+    /// How many window buttons are drawn, both sides together, for
+    /// `header_fits`.
+    win_button_total: Cell<usize>,
+    /// The Maximize buttons' buttons and images, so a maximize toggle swaps
+    /// their glyph without rebuilding (and destroying the clicked button).
+    win_maximize: RefCell<Vec<(gtk::Button, gtk::Image)>>,
+    /// Capability notifications are connected once, on the first map.
+    win_caps_watch: Cell<bool>,
     scale: Cell<f64>,
     overflow: Cell<bool>,
     search_open: Cell<bool>,
@@ -315,8 +325,14 @@ pub struct Header {
 
 impl Header {
     pub fn new(window_id: WindowId, scale: f64) -> Rc<Self> {
-        let row = hbox(&["gl-header"]);
+        // The scrolling middle of the header. The window buttons sit outside
+        // it, in `outer`, so a narrow window can never scroll them out of
+        // sight (Kyle, Nov 29). `outer` carries `gl-header` (height and side
+        // insets); the row itself has no padding.
+        let row = hbox(&[]);
         row.set_hexpand(true);
+
+        let win_left = hbox(&["gl-winbtns", "left"]);
 
         let menu_button = icon_button("open-menu-symbolic", "nav");
         row.append(&menu_button);
@@ -347,11 +363,12 @@ impl Header {
         search.set_transition_duration(motion::ms(200));
         search.set_child(Some(&field));
         field.set_visible(false);
-        let search_box = hbox(&["gl-search"]);
+        // `spaced`: it follows the path field, so it keeps the same 24 px gap
+        // from it as the new-tab button does on the other side (Kyle, Nov 29).
+        let search_box = hbox(&["gl-search", "spaced"]);
         search_box.set_valign(gtk::Align::Center);
         search_box.append(&search_icon);
         search_box.append(&search);
-        row.append(&search_box);
 
         let strip = gtk::Fixed::new();
         strip.add_css_class("gl-strip");
@@ -377,30 +394,20 @@ impl Header {
         path.append(&refresh);
         row.append(&path);
 
+        // The search pill sits between the path field and Trash (P2ax); when
+        // its field opens it takes the width from the stretching path bar.
+        row.append(&search_box);
+
         let trash = gtk::Button::new();
         trash.add_css_class("gl-trash");
         trash.set_child(Some(&gtk::Image::from_icon_name("user-trash-symbolic")));
         trash.set_valign(gtk::Align::Center);
         row.append(&trash);
 
-        let controls = platform::controls_here();
-        // The usual minimize-maximize-close run. Appending in this order also
-        // sets the Tab chain, which walks the buttons left to right.
-        let minimize = controls.minimize.then(|| {
-            let button = icon_button("window-minimize-symbolic", "winbtn");
-            row.append(&button);
-            button
-        });
-        let float = crate::look::icons::button(crate::look::icons::MockupIcon::Float);
-        float.add_css_class("winbtn");
-        float.add_css_class("float");
-        float.set_valign(gtk::Align::Center);
-        row.append(&float);
-        let close = crate::look::icons::button(crate::look::icons::MockupIcon::Close);
-        close.add_css_class("winbtn");
-        close.add_css_class("close");
-        close.set_valign(gtk::Align::Center);
-        row.append(&close);
+        // Window buttons are built from the desktop's layout in `wire`, once
+        // the window and its surface exist. The right group is last so the
+        // Tab chain ends on it, after Trash.
+        let win_right = hbox(&["gl-winbtns", "right"]);
 
         // A zero-minimum External scroller lets the header shrink while the
         // path and pills re-flow; the row still receives the viewport width.
@@ -410,7 +417,12 @@ impl Header {
         scroller.set_propagate_natural_width(false);
         scroller.set_has_frame(false);
         scroller.set_child(Some(&row));
-        let handle = gtk::WindowHandle::builder().child(&scroller).build();
+        scroller.set_hexpand(true);
+        let outer = hbox(&["gl-header"]);
+        outer.append(&win_left);
+        outer.append(&scroller);
+        outer.append(&win_right);
+        let handle = gtk::WindowHandle::builder().child(&outer).build();
 
         let header = Rc::new(Self {
             window_id,
@@ -437,9 +449,11 @@ impl Header {
             search_entry,
             search_hint,
             trash,
-            float,
-            minimize,
-            close,
+            win_left,
+            win_right,
+            win_button_total: Cell::new(0),
+            win_maximize: RefCell::new(Vec::new()),
+            win_caps_watch: Cell::new(false),
             scale: Cell::new(scale),
             overflow: Cell::new(false),
             search_open: Cell::new(false),
@@ -654,6 +668,175 @@ impl Header {
         self.ui.borrow().upgrade()
     }
 
+    /// Rebuild both window-button groups from the desktop's layout, the
+    /// compositor's capabilities and the window's own state. `Rc<Self>` is
+    /// needed for the click handlers and for the width relayout.
+    fn rebuild_window_buttons(self: &Rc<Self>, ui: &Rc<WindowUi>) {
+        let window = ui.window().clone();
+        let layout = gtk::Settings::default()
+            .and_then(|settings| settings.gtk_decoration_layout())
+            .map(|layout| layout.to_string());
+        // `None` until GDK has a surface with a configure, and an empty set
+        // means the compositor said nothing: both trust the layout.
+        let caps = window
+            .surface()
+            .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+            .map(|toplevel| toplevel.capabilities())
+            .filter(|caps| !caps.is_empty());
+        let (left, right) = platform::window_buttons(
+            layout.as_deref(),
+            caps,
+            window.is_resizable(),
+            window.is_deletable(),
+            platform::controls_here().float == platform::FloatAction::NiriToggle,
+        );
+        self.clear_window_buttons();
+        self.win_button_total.set(left.len() + right.len());
+        let maximized = window.is_maximized();
+        for (group, buttons, left) in [
+            (self.win_left.clone(), left, true),
+            (self.win_right.clone(), right, false),
+        ] {
+            for button in buttons {
+                let widget = self.make_window_button(ui, button, maximized);
+                if left {
+                    widget.add_css_class("left");
+                }
+                group.append(&widget);
+            }
+        }
+        self.relayout();
+    }
+
+    fn clear_window_buttons(&self) {
+        for group in [&self.win_left, &self.win_right] {
+            while let Some(child) = group.first_child() {
+                group.remove(&child);
+            }
+        }
+        self.win_maximize.borrow_mut().clear();
+    }
+
+    fn make_window_button(
+        self: &Rc<Self>,
+        ui: &Rc<WindowUi>,
+        kind: platform::WindowButton,
+        maximized: bool,
+    ) -> gtk::Button {
+        use crate::look::icons::MockupIcon;
+        match kind {
+            platform::WindowButton::Minimize => {
+                let window = ui.window().clone();
+                let button = icon_button("window-minimize-symbolic", "winbtn");
+                button.set_tooltip_text(Some("Minimize"));
+                button.update_property(&[gtk::accessible::Property::Label("Minimize")]);
+                button.connect_clicked(move |_| window.minimize());
+                button
+            }
+            platform::WindowButton::Maximize => {
+                let (button, image) = self.maximize_button(maximized);
+                let window = ui.window().clone();
+                button.connect_clicked(move |_| {
+                    platform::toggle_float(window.upcast_ref(), platform::FloatAction::Maximize);
+                });
+                self.win_maximize.borrow_mut().push((button.clone(), image));
+                button
+            }
+            platform::WindowButton::Float => {
+                let window = ui.window().clone();
+                let button = crate::look::icons::button(MockupIcon::Float);
+                button.add_css_class("winbtn");
+                button.add_css_class("float");
+                button.set_valign(gtk::Align::Center);
+                button.set_tooltip_text(Some("Toggle Floating"));
+                button.update_property(&[gtk::accessible::Property::Label("Toggle Floating")]);
+                button.connect_clicked(move |_| {
+                    platform::toggle_float(window.upcast_ref(), platform::controls_here().float);
+                });
+                button
+            }
+            platform::WindowButton::Close => {
+                let header = self.clone();
+                let button = crate::look::icons::button(MockupIcon::Close);
+                button.add_css_class("winbtn");
+                button.add_css_class("close");
+                button.set_valign(gtk::Align::Center);
+                button.set_tooltip_text(Some("Close"));
+                button.update_property(&[gtk::accessible::Property::Label("Close")]);
+                button.connect_clicked(move |_| {
+                    if let Some(ui) = header.window_ui() {
+                        ui.dispatch(Caller::Ui, Invocation::new("window.close", Vec::new()));
+                    }
+                });
+                button
+            }
+        }
+    }
+
+    /// The Maximize button's two states. The mockup's Float glyph is the
+    /// familiar two-window restore mark; the new Maximize glyph is one window.
+    fn maximize_button(&self, maximized: bool) -> (gtk::Button, gtk::Image) {
+        use crate::look::icons::MockupIcon;
+        let (icon, class, label) = if maximized {
+            (MockupIcon::Float, "float", "Restore")
+        } else {
+            (MockupIcon::Maximize, "maximize", "Maximize")
+        };
+        let button = crate::look::icons::button(icon);
+        button.add_css_class("winbtn");
+        button.add_css_class(class);
+        button.set_valign(gtk::Align::Center);
+        button.set_tooltip_text(Some(label));
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        let image = button
+            .child()
+            .and_then(|child| child.downcast::<gtk::Image>().ok())
+            .expect("an icon button's child is its image");
+        (button, image)
+    }
+
+    /// Swap Maximize/Restore in place: a rebuild from inside the clicked
+    /// button's own handler would destroy it mid-signal.
+    fn sync_maximize_glyph(&self, maximized: bool) {
+        use crate::look::icons::MockupIcon;
+        for (button, image) in self.win_maximize.borrow().iter() {
+            let (icon, class, label) = if maximized {
+                (MockupIcon::Float, "float", "Restore")
+            } else {
+                (MockupIcon::Maximize, "maximize", "Maximize")
+            };
+            image.set_paintable(Some(&crate::look::icons::svg(icon)));
+            button.remove_css_class("float");
+            button.remove_css_class("maximize");
+            button.add_css_class(class);
+            button.set_tooltip_text(Some(label));
+            button.update_property(&[gtk::accessible::Property::Label(label)]);
+        }
+    }
+
+    /// Capabilities arrive with the surface's first configure, after the
+    /// window is mapped, so watch them from then on.
+    fn watch_capabilities(self: &Rc<Self>, window: &impl IsA<gtk::Window>) {
+        let window = window.upcast_ref::<gtk::Window>();
+        if self.win_caps_watch.get() {
+            return;
+        }
+        let Some(toplevel) = window
+            .surface()
+            .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+        else {
+            return;
+        };
+        self.win_caps_watch.set(true);
+        let weak = Rc::downgrade(self);
+        let weak_ui = self.ui.borrow().clone();
+        toplevel.connect_capabilities_notify(move |_| {
+            if let (Some(header), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
+                header.rebuild_window_buttons(&ui);
+            }
+        });
+    }
+
     pub fn set_scale(self: &Rc<Self>, ui: &Rc<WindowUi>, scale: f64) {
         self.scale.set(scale);
         self.path.set_width_request(scaled(PATH_MIN, scale));
@@ -758,14 +941,16 @@ impl Header {
         } else {
             0
         };
-        let desktop = if platform::controls_here().minimize {
-            crate::look::css::window_button_width(scale)
-        } else {
-            0
-        };
+        // `available` is the scroller's width: the header minus its side
+        // insets and the pinned window buttons. `header_fits` budgets the
+        // whole header, so add those back.
+        let whole = self.available.get()
+            + 2 * scaled(HEADER_INSET, scale)
+            + self.win_button_total.get() as i32 * crate::look::css::window_button_width(scale);
         let fit = crate::look::css::header_fits(
-            self.available.get() - search - desktop,
+            whole - search,
             view.pills.len(),
+            self.win_button_total.get(),
             scale,
         );
         self.path.set_width_request(scaled(PATH_MIN, scale));
@@ -1088,6 +1273,7 @@ impl Header {
     fn make_accordion(self: &Rc<Self>, view: &HeaderView) -> gtk::Widget {
         let pill = gtk::CenterBox::new();
         pill.add_css_class("gl-pill");
+        pill.add_css_class("accordion");
         let label = gtk::Label::new(Some(&format!("{} tabs", view.tab_count)));
         pill.set_center_widget(Some(&label));
         let popover = gtk::Popover::new();
@@ -1124,19 +1310,9 @@ impl Header {
         // pill/popover/widget cycle keep itself alive after an expand.
         let weak_header = Rc::downgrade(self);
         let weak_accordion = Rc::downgrade(&accordion);
-        let motion = gtk::EventControllerMotion::new();
-        let weak_header_motion = weak_header.clone();
-        let weak_accordion_motion = weak_accordion.clone();
-        motion.connect_enter(move |_, _, _| {
-            if let (Some(header), Some(accordion)) = (
-                weak_header_motion.upgrade(),
-                weak_accordion_motion.upgrade(),
-            ) && accordion.popover.parent().is_some()
-            {
-                header.open_accordion(&accordion);
-            }
-        });
-        pill.add_controller(motion);
+        // The pill opens on a click or from the keyboard only. Hovering just
+        // changes its colour (`.gl-pill.accordion:hover`, P2ax); there is no
+        // close-on-leave or hover timer to remove.
         let click = gtk::GestureClick::new();
         click.set_button(1);
         let weak_header_click = weak_header.clone();
@@ -1150,6 +1326,30 @@ impl Header {
             }
         });
         pill.add_controller(click);
+
+        // With the hover-open gone, the pill itself must be reachable by Tab
+        // and open with Enter or Space (P2ax).
+        pill.set_can_focus(true);
+        let pill_key = gtk::EventControllerKey::new();
+        pill_key.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak_header_pill = Rc::downgrade(self);
+        let weak_accordion_pill = Rc::downgrade(&accordion);
+        pill_key.connect_key_pressed(move |_, keyval, _, _| {
+            let opens = matches!(
+                keyval,
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+            );
+            if opens
+                && let (Some(header), Some(accordion)) =
+                    (weak_header_pill.upgrade(), weak_accordion_pill.upgrade())
+                && accordion.popover.parent().is_some()
+            {
+                header.open_accordion(&accordion);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        pill.add_controller(pill_key);
 
         let key = gtk::EventControllerKey::new();
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1949,7 +2149,9 @@ impl Header {
         let anchor = self.menu_button.clone();
         self.menu_button.connect_clicked(move |_| {
             if let Some(ui) = header_menu.window_ui() {
-                open_main_menu(&ui, &anchor);
+                // ☰ opens Settings in one click (P2ax); New Window and Quit
+                // are its first rows.
+                open_settings_menu(&ui, &anchor);
             }
         });
 
@@ -2063,20 +2265,41 @@ impl Header {
         }
 
         let window = ui.window().clone();
-        let float_action = platform::controls_here().float;
-        self.float.connect_clicked(move |_| {
-            platform::toggle_float(window.upcast_ref(), float_action);
+        self.rebuild_window_buttons(ui);
+        let weak = Rc::downgrade(self);
+        let weak_ui = Rc::downgrade(ui);
+        window.connect_map(move |window| {
+            let (Some(header), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) else {
+                return;
+            };
+            header.rebuild_window_buttons(&ui);
+            header.watch_capabilities(window);
         });
-        if let Some(minimize) = &self.minimize {
-            let window = ui.window().clone();
-            minimize.connect_clicked(move |_| window.minimize());
-        }
-        let header_close = self.clone();
-        self.close.connect_clicked(move |_| {
-            if let Some(ui) = header_close.window_ui() {
-                ui.dispatch(Caller::Ui, Invocation::new("window.close", Vec::new()));
+
+        let weak = Rc::downgrade(self);
+        window.connect_maximized_notify(move |window| {
+            if let Some(header) = weak.upgrade() {
+                header.sync_maximize_glyph(window.is_maximized());
             }
         });
+        for property in ["resizable", "deletable"] {
+            let weak = Rc::downgrade(self);
+            let weak_ui = Rc::downgrade(ui);
+            window.connect_notify_local(Some(property), move |_, _| {
+                if let (Some(header), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
+                    header.rebuild_window_buttons(&ui);
+                }
+            });
+        }
+        if let Some(settings) = gtk::Settings::default() {
+            let weak = Rc::downgrade(self);
+            let weak_ui = Rc::downgrade(ui);
+            settings.connect_gtk_decoration_layout_notify(move |_| {
+                if let (Some(header), Some(ui)) = (weak.upgrade(), weak_ui.upgrade()) {
+                    header.rebuild_window_buttons(&ui);
+                }
+            });
+        }
     }
 }
 
@@ -2094,32 +2317,6 @@ fn pill_revealer(pill: &impl IsA<gtk::Widget>) -> gtk::Revealer {
     revealer
 }
 
-fn open_main_menu(ui: &Rc<WindowUi>, anchor: &gtk::Button) {
-    let popover = gtk::Popover::new();
-    popover.set_parent(anchor);
-    let menu = vbox(&["gl-menu"]);
-    let ui_new = ui.clone();
-    menu_item(&popover, &menu, "New Window", true, move || {
-        ui_new.dispatch(Caller::Ui, Invocation::new("window.new", Vec::new()));
-    });
-    let ui_settings = ui.clone();
-    let settings_anchor = anchor.clone();
-    menu_item(&popover, &menu, "Settings", true, move || {
-        // Open the submenu after this click and the closing main menu are
-        // done, never from inside the popover being torn down (see popup.rs).
-        let ui = ui_settings.clone();
-        let anchor = settings_anchor.clone();
-        gtk::glib::idle_add_local_once(move || open_settings_menu(&ui, &anchor));
-    });
-    let ui_quit = ui.clone();
-    menu_item(&popover, &menu, "Quit", true, move || {
-        ui_quit.dispatch(Caller::Ui, Invocation::new("app.quit", Vec::new()));
-    });
-    popover.set_child(Some(&menu));
-    close_on_closed(&popover);
-    crate::popup::show_named("main menu", &popover);
-}
-
 /// The Settings submenu. The switch is the only path to `agent.set-enabled`
 /// and it dispatches as `Caller::Ui`; the command's registry row refuses every
 /// other caller before a handler or config write.
@@ -2127,6 +2324,18 @@ fn open_settings_menu(ui: &Rc<WindowUi>, anchor: &gtk::Button) {
     let popover = gtk::Popover::new();
     popover.set_parent(anchor);
     let menu = vbox(&["gl-menu"]);
+
+    // ☰ opens this menu directly (P2ax). New Window comes first because Kyle
+    // uses it more often than Quit; both were the old main menu's rows.
+    let ui_new = ui.clone();
+    menu_item(&popover, &menu, "New Window", true, move || {
+        ui_new.dispatch(Caller::Ui, Invocation::new("window.new", Vec::new()));
+    });
+    let ui_quit = ui.clone();
+    menu_item(&popover, &menu, "Quit", true, move || {
+        ui_quit.dispatch(Caller::Ui, Invocation::new("app.quit", Vec::new()));
+    });
+    menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
     let heading = gtk::Label::builder()
         .label("Settings")

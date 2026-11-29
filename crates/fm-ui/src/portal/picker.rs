@@ -575,6 +575,12 @@ impl Picker {
         // slide in, as it does in the header.
         let search_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         search_box.add_css_class("gl-search");
+        // Straight after the path field (Open), keep the main header's gap.
+        // In Save the New Folder button sits between them and already has its
+        // own right margin.
+        if new_folder.is_none() {
+            search_box.add_css_class("spaced");
+        }
         search_box.set_valign(gtk::Align::Center);
         let search_icon = icon_button("system-search-symbolic");
         search_icon.add_css_class("searchbtn");

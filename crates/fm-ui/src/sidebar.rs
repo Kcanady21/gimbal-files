@@ -1471,6 +1471,16 @@ pub fn drive_fullness(total: u64, free: u64) -> f64 {
     }
 }
 
+/// The drive bar's hover text: the free space and the total, both through
+/// `glib::format_size` so it matches the capacity label beside the bar.
+pub fn free_space_text(total: u64, free: u64) -> String {
+    format!(
+        "{} free of {}",
+        glib::format_size(free),
+        glib::format_size(total)
+    )
+}
+
 struct DriveRow {
     root: gtk::Box,
     name: gtk::Label,
@@ -1650,6 +1660,15 @@ impl DriveRow {
         self.percent.add_css_class(label_class);
         self.percent
             .set_text(&format!("{}% Full", (fullness * 100.0).round() as i32));
+        // The bar and its "% Full" label are one hover target. A tooltip on
+        // the bar wins over the row's own (`build_internal_row`), because GTK
+        // takes the innermost widget with a tooltip.
+        if total > 0 {
+            self.bar
+                .set_tooltip_text(Some(&free_space_text(total, free)));
+        } else {
+            self.bar.set_tooltip_text(None::<&str>);
+        }
         if self.main {
             self.fill.add_css_class("main");
         }
@@ -2555,6 +2574,19 @@ mod tests {
         assert_eq!(fullness_class(1000, 50), ("bar-full", "bar-label-err"));
         assert_eq!(fullness_class(1000, 0), ("bar-full", "bar-label-err"));
         assert_eq!(drive_fullness(0, 0), 0.0);
+    }
+
+    #[test]
+    fn the_drive_tooltip_shows_free_of_total() {
+        assert_eq!(
+            free_space_text(964_200_000_000, 123_400_000_000),
+            "123.4\u{a0}GB free of 964.2\u{a0}GB"
+        );
+        assert_eq!(
+            free_space_text(1_000_000_000, 500_000_000),
+            "500.0\u{a0}MB free of 1.0\u{a0}GB"
+        );
+        assert_eq!(free_space_text(0, 0), "0 bytes free of 0 bytes");
     }
 
     #[test]

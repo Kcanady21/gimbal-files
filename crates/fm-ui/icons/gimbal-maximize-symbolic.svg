@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="28.08" height="28.08" viewBox="0 0 28.08 28.08" gpa:version="1">
+<!-- Drawn for P2ax from float.svg's front window (group 77 "Float Window", Nov 1, 2026):
+     the same rounded rectangle and 3 px foreground stroke, shifted 2.35 px right so the
+     single window is centred in the square view box. The Float glyph is the Restore mark. -->
+  <path id="window" d="M 7.63 4.28 L 20.42 4.28 C 22.51 4.28, 24.20 5.97, 24.20 8.06 L 24.20 19.84 C 24.20 21.93, 22.51 23.62, 20.42 23.62 L 7.63 23.62 C 5.54 23.62, 3.85 21.93, 3.85 19.84 L 3.85 8.06 C 3.85 5.97, 5.54 4.28, 7.63 4.28 Z" fill="none" gpa:stroke="foreground" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

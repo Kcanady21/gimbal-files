@@ -117,10 +117,13 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-icon-button.nav {{ padding: 0 {gs}px; min-width: {inav}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {inav}px; margin-right: {gl}px; }}
 .gl-icon-button.searchbtn {{ padding: 0 {gs}px; min-width: {isearch}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {isearch}px; }}
 .gl-icon-button.winbtn {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gl}px; }}
+.gl-icon-button.winbtn.left {{ margin-left: 0; margin-right: {gl}px; }}
 .gl-icon-button.float {{ -gtk-icon-palette: {float_palette}; }}
 .gl-icon-button.float image {{ -gtk-icon-size: {ismall}px; }}
+.gl-icon-button.maximize image {{ -gtk-icon-size: {ismall}px; }}
 .gl-icon-button.close image {{ -gtk-icon-size: {ismall}px; }}
 .gl-search {{ margin-right: {gl}px; }}
+.gl-search.spaced {{ margin-left: {gl}px; }}
 .gl-strip {{ margin-right: {gxl}px; }}
 .gl-field {{ min-height: {pill_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
 .gl-field:focus-within {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
@@ -138,6 +141,8 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill {{ all: unset; min-height: {pill_h}px; padding: 0 {gm}px; border: {mid}px solid {OUTLINE}; border-radius: {rp}px; background-color: {pill_bg}; color: {FG}; transition: background-color {hover_ms}ms; }}
 .gl-pill.tab, .gl-pill.group {{ min-width: {pill_w}px; }}
 .gl-pill.active {{ background-color: {pill_active}; color: {RAISED_FG}; }}
+.gl-pill.accordion:hover {{ background-color: {HOVER}; }}
+.gl-pill.accordion:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-pill.selected {{ background-color: {pill_selected}; }}
 .gl-pill.active.selected {{ background-color: {pill_selected_active}; }}
 .gl-pill.admin {{ background-color: @error_bg_color; color: @error_fg_color; border-color: @error_bg_color; }}
@@ -373,11 +378,11 @@ pub struct Fit {
     pub path_width: i32,
 }
 
-/// The outer width of one header window-control button (Float / Maximize,
-/// Minimize, Close): the small glyph, the horizontal padding and the left
-/// margin `.gl-icon-button.winbtn` gives it. `header_fits` counts two of them
-/// and `Header::update_layout` adds a third when the desktop shows Minimize,
-/// so both estimates are built from this one function.
+/// The outer width of one header window-control button (Minimize, Maximize /
+/// Restore, Close): the small glyph, the horizontal padding and the margin
+/// `.gl-icon-button.winbtn` gives it. `header_fits` charges this width for
+/// every button the desktop's layout asks for, on either side of the header,
+/// so its estimate and the stylesheet cannot drift apart.
 pub fn window_button_width(scale: f64) -> i32 {
     scaled(ICON_HEADER_SMALL, scale) + 2 * scaled(GAP_S, scale) + scaled(GAP_L, scale)
 }
@@ -392,12 +397,15 @@ pub fn nav_button_width(scale: f64) -> i32 {
     scaled(ICON_NAV, scale) + 2 * scaled(GAP_S, scale) + scaled(GAP_L, scale)
 }
 
-pub fn header_fits(available: i32, pills: usize, scale: f64) -> Fit {
+pub fn header_fits(available: i32, pills: usize, window_buttons: usize, scale: f64) -> Fit {
     let p = |token: f64| scaled(token, scale);
     let insets = 2 * p(HEADER_INSET);
     let nav = 4 * nav_button_width(scale);
-    let search = p(ICON_SEARCH) + 2 * p(GAP_S) + p(GAP_L);
-    let right = p(TRASH) + p(GAP_L) + 2 * window_button_width(scale);
+    // The search button, its padding, and a GAP_L on each side: it sits
+    // between the path field and Trash (P2ax), as far from the path field as
+    // the new-tab button is.
+    let search = p(ICON_SEARCH) + 2 * p(GAP_S) + 2 * p(GAP_L);
+    let right = p(TRASH) + p(GAP_L) + window_buttons as i32 * window_button_width(scale);
     let new_tab = nav_button_width(scale);
     let strip = if pills == 0 {
         0
@@ -766,35 +774,35 @@ mod tests {
             + 4 * nav_button_width(1.0)
             + scaled(ICON_SEARCH, 1.0)
             + 2 * scaled(GAP_S, 1.0)
-            + scaled(GAP_L, 1.0)
+            + 2 * scaled(GAP_L, 1.0)
             + right
             + scaled(GAP_XL, 1.0)
             + nav_button_width(1.0);
-        assert_eq!(header_fits(2000, 0, 1.0).path_width, 2000 - fixed);
+        assert_eq!(header_fits(2000, 0, 2, 1.0).path_width, 2000 - fixed);
     }
 
     #[test]
     fn the_new_tab_button_costs_its_own_nav_width() {
         // Two pills used to fit at 1524 px; with the button they collapse
-        // there, and 1596 px is the new last width that keeps the path at
-        // PATH_MIN.
-        assert!(!header_fits(1524, 2, 1.0).fits);
+        // there. 1620 px is the last width that keeps the path at PATH_MIN
+        // (1596 before P2ax gave the search box its own 24 px left gap).
+        assert!(!header_fits(1524, 2, 2, 1.0).fits);
         assert_eq!(
-            header_fits(1596, 2, 1.0),
+            header_fits(1620, 2, 2, 1.0),
             Fit {
                 fits: true,
                 path_width: 320
             }
         );
-        assert!(!header_fits(1595, 2, 1.0).fits);
+        assert!(!header_fits(1619, 2, 2, 1.0).fits);
         // At a fixed width the path loses exactly the button plus its gap.
-        let with = header_fits(2000, 2, 1.0).path_width;
+        let with = header_fits(2000, 2, 2, 1.0).path_width;
         let without = 2000
             - (2 * scaled(HEADER_INSET, 1.0)
                 + 4 * nav_button_width(1.0)
                 + scaled(ICON_SEARCH, 1.0)
                 + 2 * scaled(GAP_S, 1.0)
-                + scaled(GAP_L, 1.0)
+                + 2 * scaled(GAP_L, 1.0)
                 + scaled(TRASH, 1.0)
                 + scaled(GAP_L, 1.0)
                 + 2 * window_button_width(1.0)
@@ -802,6 +810,23 @@ mod tests {
                 + 2 * scaled(PILL_W, 1.0)
                 + scaled(GAP_L, 1.0));
         assert_eq!(without - with, nav_button_width(1.0));
+    }
+
+    #[test]
+    fn the_window_button_count_comes_from_the_layout() {
+        // Kyle's layout draws three (Minimize, Maximize, Close); the mockup's
+        // two-button run leaves one more button's worth of path.
+        let two = header_fits(2000, 0, 2, 1.0).path_width;
+        let three = header_fits(2000, 0, 3, 1.0).path_width;
+        assert_eq!(two - three, window_button_width(1.0));
+        // No window buttons gives their space back to the path.
+        let none = header_fits(2000, 0, 0, 1.0).path_width;
+        assert_eq!(none - two, 2 * window_button_width(1.0));
+        // Left or right, a button costs the same: `header_fits` only counts them.
+        assert_eq!(
+            header_fits(2000, 0, 1, 1.0).path_width,
+            two + window_button_width(1.0)
+        );
     }
 
     #[test]
@@ -827,50 +852,50 @@ mod tests {
 
     #[test]
     fn header_fits_stretches_then_collapses() {
-        let wide = header_fits(2560, 2, 1.0);
+        let wide = header_fits(2560, 2, 2, 1.0);
         assert!(
             wide.fits && wide.path_width > 960,
             "the path must stretch past 960: {wide:?}"
         );
-        for available in 1596..=2560 {
-            let fit = header_fits(available, 2, 1.0);
+        for available in 1620..=2560 {
+            let fit = header_fits(available, 2, 2, 1.0);
             assert!(fit.fits && fit.path_width >= 320, "at {available}: {fit:?}");
         }
         assert_eq!(
-            header_fits(1600, 2, 1.0),
+            header_fits(1624, 2, 2, 1.0),
             Fit {
                 fits: true,
                 path_width: 324
             }
         );
         assert_eq!(
-            header_fits(1596, 2, 1.0),
+            header_fits(1620, 2, 2, 1.0),
             Fit {
                 fits: true,
                 path_width: 320
             }
         );
-        let collapsed = header_fits(1595, 2, 1.0);
+        let collapsed = header_fits(1619, 2, 2, 1.0);
         assert!(
             !collapsed.fits && collapsed.path_width == 320,
             "{collapsed:?}"
         );
         assert_eq!(
-            header_fits(800, 2, 0.5),
+            header_fits(812, 2, 2, 0.5),
             Fit {
                 fits: true,
                 path_width: 162
             }
         );
         assert_eq!(
-            header_fits(798, 2, 0.5),
+            header_fits(810, 2, 2, 0.5),
             Fit {
                 fits: true,
                 path_width: 160
             }
         );
-        assert!(!header_fits(797, 2, 0.5).fits);
-        assert!(header_fits(1600, 2, 0.5).path_width > 480);
+        assert!(!header_fits(809, 2, 2, 0.5).fits);
+        assert!(header_fits(1600, 2, 2, 0.5).path_width > 480);
     }
 
     #[test]

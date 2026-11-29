@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The look's seven SVGs as shared `gtk::Svg` paintables.
+//! The look's eight SVGs as shared `gtk::Svg` paintables.
 //!
-//! Six come from the mockup; the new-tab plus (P2aq) is drawn here until the
-//! mockup has one. Loading a `-symbolic.svg` by name through the icon theme
+//! Seven come from the mockup; the new-tab plus (P2aq) and the Maximize glyph
+//! (P2ax) are drawn here until the mockup has them. Loading a `-symbolic.svg` by name through the icon theme
 //! sends it down GTK's older symbolic path, which ignores the `gpa:` slots and
 //! paints everything in the text colour. `GtkSvg` implements
 //! `GtkSymbolicPaintable`, so an image built with `Image::from_paintable`
@@ -37,6 +37,8 @@ pub enum MockupIcon {
     SaveAs,
     Discard,
     Float,
+    /// One window: Maximize. Float itself is the Restore mark.
+    Maximize,
     Close,
     NewTab,
 }
@@ -49,6 +51,7 @@ impl MockupIcon {
             Self::SaveAs => include_bytes!("../../icons/gimbal-save-as-symbolic.svg"),
             Self::Discard => include_bytes!("../../icons/gimbal-discard-symbolic.svg"),
             Self::Float => include_bytes!("../../icons/float.svg"),
+            Self::Maximize => include_bytes!("../../icons/gimbal-maximize-symbolic.svg"),
             Self::Close => include_bytes!("../../icons/close.svg"),
             Self::NewTab => include_bytes!("../../icons/gimbal-new-tab-symbolic.svg"),
         }
@@ -91,13 +94,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_seven_icons_are_embedded() {
+    fn all_eight_icons_are_embedded() {
         for icon in [
             MockupIcon::Folder,
             MockupIcon::Save,
             MockupIcon::SaveAs,
             MockupIcon::Discard,
             MockupIcon::Float,
+            MockupIcon::Maximize,
             MockupIcon::Close,
             MockupIcon::NewTab,
         ] {
