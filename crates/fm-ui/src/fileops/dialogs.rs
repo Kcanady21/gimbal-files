@@ -557,11 +557,30 @@ fn compress_format(kind: ArchiveKind) -> &'static str {
 
 /// `Copy To…` / `Move To…`: choose a folder, then run the command with `to=`.
 fn choose_folder(ui: &Rc<WindowUi>, command: &'static str, paths: &[PathBuf]) {
-    let initial = ui.focused_folder();
-    let title = if command == "file.copy" {
-        "Copy To…"
+    // Extract To… opens on the archive's own folder, even from a row inside
+    // the archive whose through-path is not a real folder. Copy To… from such
+    // a row runs an extract, so it gets the same start. Move To… keeps the
+    // focused folder it always used.
+    let archive_folder = paths.first().and_then(|path| {
+        fm_core::archive::split_path(path)
+            .filter(|(_, inner)| !inner.as_os_str().is_empty())
+            .and_then(|(archive, _)| archive.parent().map(Path::to_path_buf))
+    });
+    let initial = if command == "file.extract" {
+        archive_folder.or_else(|| {
+            paths
+                .first()
+                .and_then(|path| path.parent().map(Path::to_path_buf))
+        })
+    } else if command == "file.copy" {
+        archive_folder.or_else(|| ui.focused_folder())
     } else {
-        "Move To…"
+        ui.focused_folder()
+    };
+    let title = match command {
+        "file.copy" => "Copy To…",
+        "file.extract" => "Extract To…",
+        _ => "Move To…",
     };
     let mut builder = gtk::FileDialog::builder().modal(true).title(title);
     if let Some(folder) = &initial {

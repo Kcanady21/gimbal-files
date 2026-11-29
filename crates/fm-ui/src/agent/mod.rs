@@ -1288,6 +1288,8 @@ fn run_prepare(
                 | FileRequest::Copy { .. }
                 | FileRequest::Move { .. }
                 | FileRequest::Compress { .. }
+                | FileRequest::Extract { .. }
+                | FileRequest::OpenArchiveEntry { .. }
                 | FileRequest::Rename { .. }
                 | FileRequest::NewFolder { .. }
                 | FileRequest::Restore { .. }

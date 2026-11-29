@@ -240,6 +240,7 @@ fn payload(mode: ClipboardMode, paths: &[PathBuf]) -> Result<ClipboardPayload, S
     Ok(ClipboardPayload {
         mode,
         uris: paths.iter().map(file_uri).collect(),
+        archive_entries: false,
     })
 }
 
@@ -895,6 +896,7 @@ fn same_cycle_paste_failures_update_only_their_own_job() {
         Ok(ClipboardPayload {
             mode: ClipboardMode::Copy,
             uris: Vec::new(),
+            archive_entries: false,
         }),
     ]);
     let harness = Harness::with_reader("paste-failures", Rc::new(reader));

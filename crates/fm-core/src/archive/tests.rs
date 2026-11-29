@@ -371,12 +371,18 @@ fn zip_bomb_trips_the_ratio_and_leaves_nothing() {
     let out = scratch.join("out");
     let cancel = || false;
     let mut progress = |_progress: Progress| {};
+    // A scaled-down bomb: 16 MiB stands in for gigabytes, so the floor the
+    // ratios start at is scaled down with it.
+    let limits = ArchiveLimits {
+        ratio_floor: 1 << 20,
+        ..ArchiveLimits::default()
+    };
     let error = extract(
         &dest,
         &[],
         &out,
         ConflictPolicy::Skip,
-        &ArchiveLimits::default(),
+        &limits,
         &cancel,
         &mut progress,
     )
@@ -915,4 +921,46 @@ fn the_filesystem_wrappers_tell_an_archive_from_a_name_that_looks_like_one() {
         split_path(&plain.join("inside")),
         Some((plain, PathBuf::from("inside")))
     );
+}
+
+#[test]
+fn a_dot_slash_root_entry_is_the_root_not_a_refused_entry() {
+    // P2bf live run: `tar czf a.tar.gz -C dir .` stores `./` first, and every
+    // extract reported it as "stored with a path outside the archive".
+    let scratch = Scratch::new("dot-slash-root");
+    let path = scratch.join("dot.tar");
+    {
+        let file = File::create(&path).unwrap();
+        let mut builder = Builder::new(file);
+        let mut root = Header::new_gnu();
+        root.set_entry_type(EntryType::Directory);
+        root.set_size(0);
+        root.set_mode(0o755);
+        root.set_mtime(0);
+        root.as_old_mut().name[..2].copy_from_slice(b"./");
+        root.set_cksum();
+        builder.append(&root, &[][..]).unwrap();
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(2);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        builder
+            .append_data(&mut header, "./a.txt", &b"ok"[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+
+    let index = index_of(&path);
+    let names: Vec<_> = index
+        .children("")
+        .iter()
+        .map(|entry| entry.name().to_os_string())
+        .collect();
+    assert_eq!(names, vec![OsString::from("a.txt")]);
+
+    let out = scratch.join("out");
+    let report = extract_all(&path, &out);
+    assert_eq!(report.refused(), 0, "{:?}", report.items);
+    assert_eq!(read(&out.join("a.txt")), b"ok");
 }

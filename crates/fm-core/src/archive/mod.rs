@@ -47,9 +47,11 @@ use std::time::SystemTime;
 
 pub use create::{
     CompressionLevel, CreateOptions, CreateReport, SkippedSource, create, free_archive_name,
+    free_folder_name,
 };
 pub use extract::{
     ConflictChoice, ConflictPolicy, ExtractReport, ItemOutcome, Outcome, SkipReason, extract,
+    extract_from_index, extract_one, extract_one_from_index,
 };
 use source::{Pump, Want};
 
@@ -173,6 +175,11 @@ pub struct ArchiveLimits {
     /// The most one operation may unpack, as a multiple of the whole archive
     /// file's size. Default 100.
     pub max_total_ratio: u64,
+    /// The ratio limits only apply past this many unpacked bytes, for one
+    /// entry and for the whole operation. Small text compresses far beyond
+    /// 100 times (a 3 KB file of repeated lines is a few dozen bytes packed),
+    /// and a bomb needs gigabytes to do harm. Default 64 MiB.
+    pub ratio_floor: u64,
 }
 
 impl Default for ArchiveLimits {
@@ -182,6 +189,7 @@ impl Default for ArchiveLimits {
             max_total_bytes: 64 << 30,
             max_entry_ratio: 100,
             max_total_ratio: 100,
+            ratio_floor: 64 << 20,
         }
     }
 }
@@ -364,6 +372,19 @@ pub fn read_entry(
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, ArchiveError> {
     let index = list(path, limits, cancel)?;
+    read_entry_from_index(path, &index, entry_path, sink, limits, cancel)
+}
+
+/// [`read_entry`] with an index the caller already read from `path`; see
+/// [`extract_from_index`].
+pub fn read_entry_from_index(
+    path: &Path,
+    index: &ArchiveIndex,
+    entry_path: impl AsRef<Path>,
+    sink: &mut dyn io::Write,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64, ArchiveError> {
     let entry = index
         .entry(entry_path.as_ref())
         .ok_or_else(|| ArchiveError::NotFound {

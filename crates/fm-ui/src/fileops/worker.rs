@@ -433,7 +433,7 @@ fn begin_execution(
 
 fn finish_operation(
     id: u64,
-    request: Request,
+    _request: Request,
     plan: Plan,
     result: Result<Report, ExecuteError>,
     operations: &mut FileOperations,
@@ -442,6 +442,9 @@ fn finish_operation(
     // The undo state goes before the final event, so the client's poll
     // sees it before it can decide the worker is idle.
     send_undo_state(operations, events);
+    // Planning fills the smart wrap name into an Extract request; the report
+    // and summary must see the plan's request, not the caller's copy.
+    let request = plan.request().clone();
 
     match result {
         Ok(report) => {

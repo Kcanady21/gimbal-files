@@ -113,6 +113,29 @@ impl FileOps {
     }
 
     fn build(process: &Rc<Process>, pause: Option<WorkerPause>, manual_poll: bool) -> Rc<Self> {
+        // The archive-open cache is swept once per process, off the GTK
+        // thread. The worker sweeps again after each open. Tests skip the
+        // startup sweep so they never touch the user's real cache; the pure
+        // sweep has its own scratch-directory test.
+        #[cfg(not(test))]
+        {
+            use std::sync::Once;
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                let _ = std::thread::Builder::new()
+                    .name("gimbal-archive-cache".to_string())
+                    .spawn(|| {
+                        let removed = fm_core::fileops::clean_archive_open_cache(
+                            &fm_core::fileops::archive_open_cache_root(),
+                            std::time::SystemTime::now(),
+                        );
+                        crate::log!(
+                            "archive",
+                            "removed {removed} old archive-open cache folder(s)"
+                        );
+                    });
+            });
+        }
         let (event_tx, event_rx) = std::sync::mpsc::channel();
         let senders = worker::spawn_with_pause(event_tx, pause);
         let baobab = menu::find_on_path("baobab", std::env::var_os("PATH").as_deref()).is_some();
@@ -477,12 +500,41 @@ impl FileOps {
                     request.summary(),
                     report.lines().join(" | ")
                 );
-                let archive = match &request {
+                let created = match &request {
                     Request::Compress { .. } => report
                         .items
                         .iter()
                         .find(|item| {
                             item.action == fm_core::fileops::Action::Compress
+                                && item.outcome == fm_core::fileops::ItemOutcome::Done
+                        })
+                        .and_then(|item| item.target.clone())
+                        .and_then(|target| {
+                            let folder = target.parent()?.to_path_buf();
+                            Some((folder, vec![target.file_name()?.to_os_string()]))
+                        }),
+                    Request::Extract { to, .. } => {
+                        let names: Vec<std::ffi::OsString> = report
+                            .items
+                            .iter()
+                            .filter(|item| {
+                                item.action == fm_core::fileops::Action::Extract
+                                    && item.outcome == fm_core::fileops::ItemOutcome::Done
+                            })
+                            .filter_map(|item| item.target.as_deref())
+                            .filter_map(|target| target.file_name())
+                            .map(std::ffi::OsStr::to_os_string)
+                            .collect();
+                        (!names.is_empty()).then(|| (to.clone(), names))
+                    }
+                    _ => None,
+                };
+                let opened = match &request {
+                    Request::OpenArchiveEntry { .. } => report
+                        .items
+                        .iter()
+                        .find(|item| {
+                            item.action == fm_core::fileops::Action::Open
                                 && item.outcome == fm_core::fileops::ItemOutcome::Done
                         })
                         .and_then(|item| item.target.clone()),
@@ -494,8 +546,11 @@ impl FileOps {
                     if current.clear_clipboard && moved {
                         process.fileop_clear_clipboard(current.window);
                     }
-                    if let Some(archive) = archive {
-                        reveal_created_archive(&process, current.window, &archive);
+                    if let Some((folder, names)) = created {
+                        reveal_created(&process, current.window, &folder, &names);
+                    }
+                    if let Some(copy) = opened {
+                        process.archive_opened(current.window, &request, &copy);
                     }
                 }
                 self.start_next();
@@ -755,28 +810,31 @@ impl FileOps {
     }
 }
 
-/// Select and scroll to a just-written archive, but only when the job's window
+/// Select and scroll to what a job just wrote, but only when the job's window
 /// still shows the folder it landed in. If the user navigated away, leave the
 /// new selection and scroll position alone.
-fn reveal_created_archive(process: &Rc<Process>, window: WindowId, archive: &Path) {
+fn reveal_created(
+    process: &Rc<Process>,
+    window: WindowId,
+    folder: &Path,
+    names: &[std::ffi::OsString],
+) {
     let Some(ui) = process.window(window) else {
         return;
     };
-    if ui.focused_folder().as_deref() != archive.parent() {
+    if ui.focused_folder().as_deref() != Some(folder) {
         return;
     }
-    let Some(name) = archive.file_name() else {
-        return;
-    };
-    process.selection_all(window, &[name.to_os_string()]);
-    if ui.reveal_name(name) {
+    process.selection_all(window, names);
+    if names.iter().any(|name| ui.reveal_name(name)) {
         return;
     }
-    // The job finishes before the folder's monitor lists the new file. The
-    // selection is by name and lands when it does; the scroll is retried
+    // The job finishes before the folder's monitor lists the new files. The
+    // selection is by name and lands when they do; the scroll is retried
     // briefly, and only while the window still shows that folder.
     let weak = Rc::downgrade(process);
-    let archive = archive.to_path_buf();
+    let folder = folder.to_path_buf();
+    let names = names.to_vec();
     let tries = Cell::new(0u32);
     glib::timeout_add_local(Duration::from_millis(REVEAL_RETRY_MS), move || {
         let Some(process) = weak.upgrade() else {
@@ -785,21 +843,18 @@ fn reveal_created_archive(process: &Rc<Process>, window: WindowId, archive: &Pat
         let Some(ui) = process.window(window) else {
             return glib::ControlFlow::Break;
         };
-        if ui.focused_folder().as_deref() != archive.parent() {
+        if ui.focused_folder().as_deref() != Some(folder.as_path()) {
             return glib::ControlFlow::Break;
         }
-        let Some(name) = archive.file_name() else {
-            return glib::ControlFlow::Break;
-        };
-        if ui.reveal_name(name) {
+        if names.iter().any(|name| ui.reveal_name(name)) {
             return glib::ControlFlow::Break;
         }
         tries.set(tries.get() + 1);
         if tries.get() >= REVEAL_RETRIES {
             crate::log!(
                 "fileops",
-                "the new archive {} was not listed in time to scroll to",
-                archive.display()
+                "the new item(s) in {} were not listed in time to scroll to",
+                folder.display()
             );
             return glib::ControlFlow::Break;
         }
@@ -825,6 +880,8 @@ fn request_touches_root(request: &Request, root: &Path) -> bool {
             in_folder.starts_with(root)
         }
         Request::Compress { paths, .. } => paths.iter().any(|path| path.starts_with(root)),
+        Request::Extract { archive, to, .. } => archive.starts_with(root) || to.starts_with(root),
+        Request::OpenArchiveEntry { archive, .. } => archive.starts_with(root),
         Request::Restore { items } | Request::DeleteSelected { items } => items
             .iter()
             .filter_map(|item| item.original())

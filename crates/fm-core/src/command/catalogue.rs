@@ -452,6 +452,23 @@ pub const COMMANDS: &[CommandSpec] = &[
             },
         ],
     },
+    // P2bf: pull an archive's contents out. Without `to` it is Extract Here;
+    // with it, Extract To…. A required `paths` keeps it off the hotkey list.
+    CommandSpec {
+        name: "file.extract",
+        summary: "Extract an archive's contents into a folder.",
+        effect: Effect::Files,
+        undo: true,
+        arguments: &[
+            REQUIRED_PATHS,
+            ArgSpec {
+                name: "to",
+                kind: ArgKind::Path,
+                presence: Presence::Optional,
+                default: None,
+            },
+        ],
+    },
     CommandSpec {
         name: "file.rename",
         summary: "Rename one file in place.",
@@ -1156,6 +1173,21 @@ mod tests {
         assert!(!toggle.undo);
         assert!(toggle.arguments.is_empty());
         assert!(!toggle.summary.is_empty());
+    }
+
+    #[test]
+    fn extract_is_a_files_command_with_an_optional_destination_and_no_hotkey() {
+        let spec = drive_command("file.extract");
+        assert_eq!(spec.effect, Effect::Files);
+        assert!(spec.undo);
+        assert_eq!(spec.arguments.len(), 2);
+        assert_eq!(spec.arguments[0].name, "paths");
+        assert!(matches!(spec.arguments[0].kind, ArgKind::Paths));
+        assert!(matches!(spec.arguments[0].presence, Presence::Required));
+        assert_eq!(spec.arguments[1].name, "to");
+        assert!(matches!(spec.arguments[1].kind, ArgKind::Path));
+        assert!(matches!(spec.arguments[1].presence, Presence::Optional));
+        assert!(!is_bindable("file.extract"));
     }
 
     #[test]

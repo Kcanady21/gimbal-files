@@ -24,8 +24,8 @@ pub const CACHE_LIMIT: usize = 4;
 
 /// The message every write command inside an archive gets.
 pub const READ_ONLY: &str = "Archives are read-only in Gimbal.";
-/// Copy, drag out and opening a file inside belong to A3.
-pub const EXTRACT_LATER: &str = "Extracting from archives comes in a later update.";
+/// A command that only makes sense for a real file or folder.
+pub const NOT_AVAILABLE: &str = "Not available inside an archive.";
 /// The full Properties window reads real paths; A2 refuses it.
 pub const PROPERTIES_LATER: &str = "Properties of archive entries comes in a later update.";
 /// Search over an index is not wired yet.
@@ -216,17 +216,13 @@ pub fn route(command: &str) -> Route {
         // Never edit in place.
         "file.trash" | "file.rename" | "file.new-folder" | "file.new-file" | "file.cut"
         | "file.move" | "file.compress" | "file.paste" => Route::Refuse(READ_ONLY),
-        // Getting things out is A3.
-        "file.copy" | "file.copy-to-clipboard" => Route::Refuse(EXTRACT_LATER),
         // A1's index can answer a name match, but the search page is built
         // around the filesystem walker; A2 disables it instead of starting a
         // second search shape.
         "search.open" => Route::Refuse(SEARCH_LATER),
-        // These read or write real paths; none can work on a row inside an
-        // archive yet.
-        "file.open-with" | "file.set-default-app" | "file.open-as-admin" => {
-            Route::Refuse(EXTRACT_LATER)
-        }
+        // These read or write real paths and have no archive meaning even
+        // after A3. Copy, Copy To… and Open With now work on rows.
+        "file.set-default-app" | "file.open-as-admin" => Route::Refuse(NOT_AVAILABLE),
         "file.properties" => Route::Refuse(PROPERTIES_LATER),
         _ => Route::Allow,
     }
@@ -440,13 +436,16 @@ mod tests {
         ] {
             assert_eq!(route(command), Route::Refuse(READ_ONLY), "{command}");
         }
-        for command in ["file.copy", "file.copy-to-clipboard"] {
-            assert_eq!(route(command), Route::Refuse(EXTRACT_LATER), "{command}");
+        for command in ["file.set-default-app", "file.open-as-admin"] {
+            assert_eq!(route(command), Route::Refuse(NOT_AVAILABLE), "{command}");
         }
         assert_eq!(route("file.properties"), Route::Refuse(PROPERTIES_LATER));
         assert_eq!(route("search.open"), Route::Refuse(SEARCH_LATER));
         for command in [
+            "file.copy",
+            "file.copy-to-clipboard",
             "file.open",
+            "file.open-with",
             "nav.go",
             "nav.back",
             "nav.up",

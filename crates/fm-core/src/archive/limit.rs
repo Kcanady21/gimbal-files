@@ -9,6 +9,8 @@ pub(crate) struct Budget {
     ceiling: u64,
     charged: u64,
     max_entry_ratio: u64,
+    /// Below this many unpacked bytes the ratio limits don't apply.
+    ratio_floor: u64,
     /// Whether the ceiling is set by the ratio against the archive's size,
     /// rather than by [`ArchiveLimits::max_total_bytes`].
     ratio_limited: bool,
@@ -18,7 +20,9 @@ pub(crate) struct Budget {
 
 impl Budget {
     pub(crate) fn new(limits: &ArchiveLimits, archive_bytes: u64) -> Self {
-        let by_ratio = archive_bytes.saturating_mul(limits.max_total_ratio);
+        let by_ratio = archive_bytes
+            .saturating_mul(limits.max_total_ratio)
+            .max(limits.ratio_floor);
         let ratio_limited = archive_bytes > 0 && by_ratio < limits.max_total_bytes;
         let ceiling = if ratio_limited {
             by_ratio
@@ -29,6 +33,7 @@ impl Budget {
             ceiling,
             charged: 0,
             max_entry_ratio: limits.max_entry_ratio,
+            ratio_floor: limits.ratio_floor,
             ratio_limited,
             max_total_ratio: limits.max_total_ratio,
             max_total_bytes: limits.max_total_bytes,
@@ -40,6 +45,7 @@ impl Budget {
     /// actually arrive.
     pub(crate) fn check_entry(&self, entry: &Entry) -> Result<(), ArchiveError> {
         if let Some(packed) = entry.packed_size.filter(|&packed| packed > 0)
+            && entry.size > self.ratio_floor
             && entry.size > packed.saturating_mul(self.max_entry_ratio)
         {
             return Err(ArchiveError::Limit {
@@ -143,7 +149,10 @@ mod tests {
 
     #[test]
     fn a_ratio_over_the_limit_is_refused() {
-        let limits = ArchiveLimits::default();
+        let limits = ArchiveLimits {
+            ratio_floor: 0,
+            ..ArchiveLimits::default()
+        };
         let budget = Budget::new(&limits, 1 << 20);
         assert!(budget.check_entry(&entry(1000, Some(10))).is_ok());
         let error = budget.check_entry(&entry(1001, Some(10))).unwrap_err();
@@ -151,10 +160,31 @@ mod tests {
     }
 
     #[test]
+    fn small_entries_and_archives_pass_the_ratio_limits_below_the_floor() {
+        // P2bf live run: a 3,000-byte text file packed to a few dozen bytes
+        // was refused as a bomb. Below the floor neither ratio applies.
+        let limits = ArchiveLimits::default();
+        let mut budget = Budget::new(&limits, 1271);
+        assert!(budget.check_entry(&entry(3000, Some(20))).is_ok());
+        assert!(budget.charge(3027).is_ok());
+        // Past the floor the entry ratio is enforced again.
+        let big = limits.ratio_floor + 1;
+        let error = budget
+            .check_entry(&entry(big, Some(big / 1000)))
+            .unwrap_err();
+        assert!(matches!(error, ArchiveError::Limit { .. }));
+        // And a tiny archive may unpack to the floor, not past it.
+        let mut budget = Budget::new(&limits, 1271);
+        assert!(budget.charge(limits.ratio_floor).is_ok());
+        assert!(budget.charge(1).is_err());
+    }
+
+    #[test]
     fn the_total_ceiling_is_the_smaller_of_the_two() {
         let limits = ArchiveLimits {
             max_total_bytes: 1 << 40,
             max_total_ratio: 2,
+            ratio_floor: 0,
             ..ArchiveLimits::default()
         };
         let mut budget = Budget::new(&limits, 100);

@@ -1460,6 +1460,702 @@ fn compress_undo_is_refused_after_the_archive_changed() {
     assert_eq!(changed.steps()[0].conflict, Some(Conflict::Changed));
 }
 
+// ---------------------------------------------------------------------------
+// P2bf: extraction
+// ---------------------------------------------------------------------------
+
+fn make_zip(base: &Path, name: &str, sources: &[PathBuf]) -> PathBuf {
+    let dest = base.join(name);
+    crate::archive::create(
+        ArchiveKind::Zip,
+        sources,
+        base,
+        &dest,
+        crate::archive::CreateOptions::default(),
+        &|| false,
+        &mut |_| {},
+    )
+    .expect("create the test archive");
+    dest
+}
+
+fn extract_request(archive: &Path, to: &Path) -> Request {
+    Request::Extract {
+        archive: archive.to_path_buf(),
+        entries: Vec::new(),
+        to: to.to_path_buf(),
+        wrap: None,
+        scope: Scope::User,
+    }
+}
+
+fn all(plan: &Plan, decision: Decision) -> Decisions {
+    let mut decisions = Decisions::from_plan(plan);
+    for step in plan.decisions() {
+        if let Some(key) = step.decision_key() {
+            decisions.answer(key, decision, true);
+        }
+    }
+    decisions
+}
+
+fn temp_files_under(directory: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(".gimbal-extract-"))
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn file_extract_and_copy_sources_build_the_requests_the_brief_names() {
+    let scratch = Scratch::new("extract-requests");
+    let source = scratch.join("photos");
+    fs::create_dir_all(&source).unwrap();
+    write(&source.join("a.txt"), "one");
+    let archive = make_zip(&scratch.path, "photos.zip", std::slice::from_ref(&source));
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+
+    let archive_text = archive.to_string_lossy().into_owned();
+    let dest_text = dest.to_string_lossy().into_owned();
+    let here = request_for(&check("file.extract", &[("paths", &archive_text)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(here, extract_request(&archive, &scratch.path));
+
+    let to = request_for(&check(
+        "file.extract",
+        &[("paths", &archive_text), ("to", &dest_text)],
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(to, extract_request(&archive, &dest));
+
+    // A copy whose sources are rows inside the archive is an Extract with
+    // those inner paths and no wrap.
+    let inside = archive.join("photos/a.txt");
+    let inside_text = inside.to_string_lossy().into_owned();
+    let request = request_for(&check(
+        "file.copy",
+        &[("paths", &inside_text), ("to", &dest_text)],
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        request,
+        Request::Extract {
+            archive: archive.clone(),
+            entries: vec![OsString::from("photos/a.txt")],
+            to: dest.clone(),
+            wrap: None,
+            scope: Scope::User,
+        }
+    );
+
+    // Extract To… on a row inside the archive extracts that one entry.
+    let row = request_for(&check(
+        "file.extract",
+        &[("paths", &inside_text), ("to", &dest_text)],
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        row,
+        Request::Extract {
+            archive: archive.clone(),
+            entries: vec![OsString::from("photos/a.txt")],
+            to: dest.clone(),
+            wrap: None,
+            scope: Scope::User,
+        }
+    );
+
+    // Two archives, and a mix, are one sentence.
+    let second = make_zip(&scratch.path, "second.zip", std::slice::from_ref(&source));
+    let second_inside = second.join("photos/a.txt");
+    let second_inside_text = second_inside.to_string_lossy().into_owned();
+    let error = request_for(&check(
+        "file.copy",
+        &[
+            ("paths", &inside_text),
+            ("paths", &second_inside_text),
+            ("to", &dest_text),
+        ],
+    ))
+    .unwrap_err();
+    assert!(error.to_string().contains("one archive"));
+    let real = scratch.join("real.txt");
+    write(&real, "real");
+    let real_text = real.to_string_lossy().into_owned();
+    let error = request_for(&check(
+        "file.copy",
+        &[
+            ("paths", &inside_text),
+            ("paths", &real_text),
+            ("to", &dest_text),
+        ],
+    ))
+    .unwrap_err();
+    assert!(error.to_string().contains("one archive"));
+}
+
+#[test]
+fn the_smart_rule_wraps_only_when_the_archive_has_several_roots() {
+    let scratch = Scratch::new("extract-smart-rule");
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let operations = FileOperations::new();
+
+    let folder = scratch.join("photos");
+    fs::create_dir_all(&folder).unwrap();
+    write(&folder.join("a.txt"), "one");
+    let one_folder = make_zip(&scratch.path, "photos.zip", &[folder]);
+    let plan = operations.plan(&extract_request(&one_folder, &dest));
+    assert!(plan.problem().is_none(), "{:?}", plan.problem());
+    assert_eq!(plan.steps().len(), 1);
+    assert_eq!(
+        plan.steps()[0].target.as_deref(),
+        Some(dest.join("photos").as_path())
+    );
+    assert_eq!(
+        plan.request(),
+        &extract_request(&one_folder, &dest),
+        "one root item is not wrapped"
+    );
+
+    let file = scratch.join("one.txt");
+    write(&file, "one");
+    let one_file = make_zip(&scratch.path, "one.zip", &[file]);
+    let plan = operations.plan(&extract_request(&one_file, &dest));
+    assert_eq!(
+        plan.steps()[0].target.as_deref(),
+        Some(dest.join("one.txt").as_path())
+    );
+
+    let a = scratch.join("a.txt");
+    let b = scratch.join("b.txt");
+    write(&a, "a");
+    write(&b, "b");
+    let several = make_zip(&scratch.path, "a.tar.gz", &[a, b]);
+    let plan = operations.plan(&extract_request(&several, &dest));
+    assert_eq!(plan.steps().len(), 1, "the wrap folder is one step");
+    assert_eq!(
+        plan.steps()[0].target.as_deref(),
+        Some(dest.join("a").as_path())
+    );
+    assert_eq!(
+        plan.request(),
+        &Request::Extract {
+            archive: several.clone(),
+            entries: Vec::new(),
+            to: dest.clone(),
+            wrap: Some(OsString::from("a")),
+            scope: Scope::User,
+        }
+    );
+
+    // A taken wrap name gets `a (2)`.
+    fs::create_dir_all(dest.join("a")).unwrap();
+    let plan = operations.plan(&extract_request(&several, &dest));
+    assert_eq!(
+        plan.steps()[0].target.as_deref(),
+        Some(dest.join("a (2)").as_path())
+    );
+}
+
+#[test]
+fn extract_planning_refuses_admin_inside_archives_and_bad_archives() {
+    let scratch = Scratch::new("extract-refusals");
+    let source = scratch.join("a.txt");
+    write(&source, "one");
+    let archive = make_zip(&scratch.path, "a.zip", &[source]);
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let operations = FileOperations::new();
+
+    let admin = operations.plan(&Request::Extract {
+        archive: archive.clone(),
+        entries: Vec::new(),
+        to: dest.clone(),
+        wrap: None,
+        scope: Scope::Admin,
+    });
+    assert!(admin.problem().unwrap().contains("administrator tab"));
+
+    let inside = operations.plan(&extract_request(&archive, &archive.join("dest")));
+    assert!(inside.problem().unwrap().contains("inside an archive"));
+
+    let damaged = scratch.join("damaged.zip");
+    write(&damaged, "not a zip");
+    let damaged_plan = operations.plan(&extract_request(&damaged, &dest));
+    assert!(damaged_plan.problem().is_some());
+
+    let missing = operations.plan(&extract_request(&scratch.join("missing.zip"), &dest));
+    assert!(missing.problem().unwrap().contains("missing"));
+}
+
+#[test]
+fn extract_here_and_extract_to_write_the_contents_a1_lists() {
+    let scratch = Scratch::new("extract-run");
+    let photos = scratch.join("photos");
+    fs::create_dir_all(&photos).unwrap();
+    write(&photos.join("a.txt"), "alpha");
+    write(&photos.join("b.txt"), "beta");
+    let archive = make_zip(&scratch.path, "photos.zip", &[photos]);
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let mut operations = FileOperations::new();
+
+    let report = run(
+        &mut operations,
+        &extract_request(&archive, &dest),
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&dest.join("photos/a.txt")), "alpha");
+    assert_eq!(read(&dest.join("photos/b.txt")), "beta");
+
+    // Several roots wrap in a folder named after the archive.
+    let a = scratch.join("one.txt");
+    let b = scratch.join("two.txt");
+    write(&a, "1");
+    write(&b, "2");
+    let several = make_zip(&scratch.path, "mixed.tar.gz", &[a, b]);
+    let report = run(
+        &mut operations,
+        &extract_request(&several, &dest),
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&dest.join("mixed/one.txt")), "1");
+    assert_eq!(read(&dest.join("mixed/two.txt")), "2");
+
+    // Extract To… uses the same rule elsewhere.
+    let elsewhere = scratch.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let report = run(
+        &mut operations,
+        &extract_request(&several, &elsewhere),
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded());
+    assert_eq!(read(&elsewhere.join("mixed/one.txt")), "1");
+    assert!(temp_files_under(&dest).is_empty());
+    assert!(temp_files_under(&elsewhere).is_empty());
+}
+
+#[test]
+fn copying_two_entries_out_uses_their_own_names_not_the_archive_path() {
+    let scratch = Scratch::new("extract-copy-entries");
+    let source = scratch.join("src");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    write(&source.join("a.txt"), "a");
+    write(&source.join("sub/b.txt"), "b");
+    let archive = scratch.join("a.zip");
+    crate::archive::create(
+        ArchiveKind::Zip,
+        &[source.join("a.txt"), source.join("sub/b.txt")],
+        &source,
+        &archive,
+        crate::archive::CreateOptions::default(),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let mut operations = FileOperations::new();
+    let request = Request::Extract {
+        archive: archive.clone(),
+        entries: vec![OsString::from("a.txt"), OsString::from("sub/b.txt")],
+        to: dest.clone(),
+        wrap: None,
+        scope: Scope::User,
+    };
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&dest.join("a.txt")), "a");
+    assert_eq!(read(&dest.join("b.txt")), "b");
+    assert!(!dest.join("sub").exists());
+}
+
+#[test]
+fn extract_skip_and_keep_both_answer_a_top_level_item_conflict() {
+    let scratch = Scratch::new("extract-conflicts");
+    let source = scratch.join("a.txt");
+    write(&source, "new");
+    let archive = make_zip(&scratch.path, "a.zip", &[source]);
+
+    let skip_dest = scratch.join("skip");
+    fs::create_dir_all(&skip_dest).unwrap();
+    write(&skip_dest.join("a.txt"), "old");
+    let mut operations = FileOperations::new();
+    let request = extract_request(&archive, &skip_dest);
+    let plan = operations.plan(&request);
+    assert_eq!(plan.steps()[0].conflict, Some(Conflict::TargetExists));
+    let report = run(
+        &mut operations,
+        &request,
+        &all(&plan, Decision::Skip),
+        &gio::Cancellable::new(),
+    );
+    assert_eq!(read(&skip_dest.join("a.txt")), "old");
+    assert_eq!(report.items[0].outcome, ItemOutcome::Skipped);
+
+    let both_dest = scratch.join("both");
+    fs::create_dir_all(&both_dest).unwrap();
+    write(&both_dest.join("a.txt"), "old");
+    let request = extract_request(&archive, &both_dest);
+    let plan = operations.plan(&request);
+    let report = run(
+        &mut operations,
+        &request,
+        &all(&plan, Decision::KeepBoth),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&both_dest.join("a.txt")), "old");
+    assert_eq!(read(&both_dest.join("a (copy).txt")), "new");
+}
+
+#[test]
+fn an_encrypted_entry_is_refused_with_a1s_sentence() {
+    let scratch = Scratch::new("extract-encrypted");
+    let archive = scratch.join("enc.zip");
+    fs::write(&archive, include_bytes!("../archive/fixtures/enc.zip")).unwrap();
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let mut operations = FileOperations::new();
+    let report = run(
+        &mut operations,
+        &extract_request(&archive, &dest),
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(!report.cancelled);
+    assert!(
+        report.items.iter().any(|item| matches!(
+            &item.outcome,
+            ItemOutcome::Refused(reason) if reason.contains("password-protected")
+        )),
+        "{:?}",
+        report.lines()
+    );
+    assert!(fs::read_dir(&dest).unwrap().next().is_none());
+}
+
+#[test]
+fn a_hostile_archive_is_refused_and_writes_nothing_outside() {
+    use std::io::Write as _;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
+    let scratch = Scratch::new("extract-zip-slip");
+    let archive = scratch.join("hostile.zip");
+    {
+        let file = fs::File::create(&archive).unwrap();
+        let mut zip = ZipWriter::new(file);
+        for (name, body) in [(&b"../evil"[..], &b"evil"[..]), (b"good.txt", b"good")] {
+            zip.start_file_with_options(SimpleFileOptions::default().name(name))
+                .unwrap();
+            zip.write_all(body).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let mut operations = FileOperations::new();
+    let report = run(
+        &mut operations,
+        &extract_request(&archive, &dest),
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(
+        report.items.iter().any(|item| matches!(
+            &item.outcome,
+            ItemOutcome::Refused(reason) if reason.contains("outside the archive")
+        )),
+        "{:?}",
+        report.lines()
+    );
+    assert!(!scratch.join("evil").exists());
+    assert!(dest.join("hostile/good.txt").is_file());
+}
+
+#[test]
+fn the_archive_open_cache_sweep_is_old_direct_children_only() {
+    let scratch = Scratch::new("archive-open-cache");
+    let root = scratch.join("archive-open");
+    let outside = scratch.join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    write(&outside.join("keep.txt"), "keep");
+    let old = root.join("100-1-0");
+    let recent = root.join("100-2-1");
+    // An old folder that Gimbal didn't name is never removed.
+    let foreign = root.join("notes");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&recent).unwrap();
+    write(&old.join("copy.txt"), "old");
+    write(&recent.join("copy.txt"), "new");
+    // A symlink inside the cache must never let the sweep leave it.
+    symlink(&outside, &root.join("link"));
+
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+    fs::File::open(&old)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    fs::File::open(&foreign)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let removed = clean_archive_open_cache(&root, std::time::SystemTime::now());
+    assert_eq!(removed, 1);
+    assert!(!old.exists());
+    assert!(recent.exists());
+    assert!(foreign.exists());
+    assert!(outside.join("keep.txt").is_file());
+    assert!(root.join("link").exists());
+
+    // A cache root that is itself a symlink is refused, even when the folder
+    // it points at holds old, Gimbal-shaped names.
+    let user = scratch.join("user-folder");
+    let victim = user.join("200-1-0");
+    fs::create_dir_all(&victim).unwrap();
+    fs::File::open(&victim)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let linked_root = scratch.join("linked-archive-open");
+    symlink(&user, &linked_root);
+    assert_eq!(
+        clean_archive_open_cache(&linked_root, std::time::SystemTime::now()),
+        0
+    );
+    assert!(victim.exists());
+}
+
+#[test]
+fn an_extract_cancel_leaves_finished_entries_and_no_temp_files() {
+    use std::io::Write as _;
+    let scratch = Scratch::new("extract-cancel");
+    let source = scratch.join("big");
+    fs::create_dir_all(&source).unwrap();
+    // Incompressible bytes make the cancel land inside the decode, as in the
+    // compress cancel test.
+    let mut state = 0x9e37_79b9u32;
+    for index in 0..6 {
+        let mut bytes = vec![0u8; 8 << 20];
+        for byte in &mut bytes {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        fs::write(source.join(format!("{index}.bin")), &bytes).unwrap();
+    }
+    let archive = make_zip(&scratch.path, "big.zip", &[source]);
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let request = extract_request(&archive, &dest);
+    let plan = FileOperations::new().plan(&request);
+    let cancellable = gio::Cancellable::new();
+    let from_thread = cancellable.clone();
+    let cancelled = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        from_thread.cancel();
+    });
+    let mut operations = FileOperations::new();
+    let report = operations
+        .execute(&plan, &Decisions::new(Vec::new()), &cancellable, |_| {})
+        .unwrap();
+    cancelled.join().unwrap();
+    assert!(report.cancelled);
+    assert!(temp_files_under(&dest).is_empty(), "a temp file was left");
+    // Any file that did land is complete; A1 never leaves a half write.
+    if let Ok(entries) = fs::read_dir(&dest) {
+        for entry in entries.flatten() {
+            if entry.path().is_file() {
+                assert_eq!(entry.metadata().unwrap().len(), 8 << 20);
+            }
+        }
+    }
+    // Whatever landed is in the undo record, so Ctrl+Z would trash the wrap
+    // folder (the child trash test proves the actual trash).
+    if dest.join("big").is_dir() && temp_files_under(&dest).is_empty() {
+        let undo = operations.plan(&Request::Undo);
+        assert!(
+            undo.steps().iter().any(|step| {
+                step.action == Action::Trash
+                    && step.source.as_deref() == Some(dest.join("big").as_path())
+            }),
+            "undo after a cancel names the wrap folder it wrote: {:?}",
+            undo.lines()
+        );
+    }
+    let _ = std::io::stdout().flush();
+}
+
+const EXTRACT_CHILD_ENV: &str = "GIMBAL_P2BF_EXTRACT_CHILD";
+static EXTRACT_CHILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn extract_replace_and_undo_use_a_scratch_trash() {
+    let before = real_trash_entries();
+    let number = EXTRACT_CHILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
+        .join(".cache/gimbal-tests")
+        .join(format!("p2bf-extract-{}-{number}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("data")).unwrap();
+    fs::create_dir_all(base.join("scratch")).unwrap();
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fileops::tests::child_extract_replace_and_undo",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(EXTRACT_CHILD_ENV, "1")
+        .env("GIO_USE_VFS", "local")
+        .env("XDG_DATA_HOME", base.join("data"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir(base.parent().unwrap());
+
+    assert!(
+        output.status.success(),
+        "child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    assert_eq!(
+        before,
+        real_trash_entries(),
+        "Kyle's real Trash changed during the extract undo test"
+    );
+}
+
+#[test]
+#[ignore]
+fn child_extract_replace_and_undo() {
+    assert_eq!(
+        std::env::var(EXTRACT_CHILD_ENV).ok().as_deref(),
+        Some("1"),
+        "this test only runs as a child of its parent"
+    );
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME is set"));
+    let base = data
+        .parent()
+        .expect("XDG_DATA_HOME points inside the harness");
+    let scratch = base.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+
+    let source = scratch.join("a.txt");
+    write(&source, "new");
+    let archive = make_zip(&scratch, "a.zip", &[source]);
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    write(&dest.join("a.txt"), "old");
+
+    let mut operations = FileOperations::new();
+    let request = extract_request(&archive, &dest);
+    let plan = operations.plan(&request);
+    assert_eq!(plan.steps()[0].conflict, Some(Conflict::TargetExists));
+    let report = operations
+        .execute(
+            &plan,
+            &all(&plan, Decision::Replace),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&dest.join("a.txt")), "new");
+    assert_eq!(
+        fs::read_dir(data.join("Trash/files")).unwrap().count(),
+        1,
+        "Replace trashed the old target"
+    );
+
+    let undo = operations.plan(&Request::Undo);
+    assert!(
+        undo.steps()
+            .iter()
+            .any(|step| step.action == Action::Restore)
+    );
+    let report = operations
+        .execute(
+            &undo,
+            &Decisions::new(Vec::new()),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&dest.join("a.txt")), "old", "undo restored the victim");
+    assert_eq!(
+        fs::read_dir(data.join("Trash/files")).unwrap().count(),
+        1,
+        "undo restored the old file and trashed the extracted copy, never deleted it"
+    );
+
+    // Undo after a wrap extraction removes the new folder through the trash.
+    let one = scratch.join("one.txt");
+    let two = scratch.join("two.txt");
+    write(&one, "1");
+    write(&two, "2");
+    let several = make_zip(&scratch, "mixed.zip", &[one, two]);
+    let wrap_dest = scratch.join("wrap-dest");
+    fs::create_dir_all(&wrap_dest).unwrap();
+    let request = extract_request(&several, &wrap_dest);
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(wrap_dest.join("mixed/one.txt").is_file());
+    let report = run(
+        &mut operations,
+        &Request::Undo,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(!wrap_dest.join("mixed").exists());
+    assert!(temp_files_under(&scratch).is_empty());
+}
+
 const COMPRESS_CHILD_ENV: &str = "GIMBAL_P2BE_COMPRESS_CHILD";
 static COMPRESS_CHILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2999,4 +3695,39 @@ fn administrator_undo_never_plans_a_trash() {
     assert_eq!(admin.steps()[0].conflict, Some(Conflict::NoAdminTrash));
     let user = undo_of(copied(), Scope::User, Scope::User);
     assert_eq!(user.steps()[0].conflict, None);
+}
+
+#[test]
+fn an_archive_changed_after_planning_is_read_again_not_from_the_plan() {
+    // The job reuses the index its plan read (one decode of a big tar.xz, not
+    // three), but only while the file is the one the plan saw.
+    let scratch = Scratch::new("extract-index-cache");
+    let source = scratch.join("one");
+    fs::create_dir_all(&source).unwrap();
+    write(&source.join("a.txt"), "first");
+    let archive = make_zip(&scratch.path, "one.zip", std::slice::from_ref(&source));
+    let dest = scratch.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let mut operations = FileOperations::new();
+
+    let plan = operations.plan(&extract_request(&archive, &dest));
+    assert!(plan.problem().is_none(), "{:?}", plan.problem());
+
+    // Replace the archive between plan and run: different size, so the
+    // planned index would point at the wrong bytes.
+    write(&source.join("a.txt"), "second, and longer");
+    fs::remove_file(&archive).unwrap();
+    let rebuilt = make_zip(&scratch.path, "one.zip", std::slice::from_ref(&source));
+    assert_eq!(rebuilt, archive);
+
+    let report = operations
+        .execute(
+            &plan,
+            &Decisions::new(Vec::new()),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&dest.join("one/a.txt")), "second, and longer");
 }

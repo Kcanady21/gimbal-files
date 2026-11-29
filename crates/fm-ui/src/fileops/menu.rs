@@ -53,6 +53,9 @@ pub struct ItemInfo {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_file: bool,
+    /// A real archive file A1 can read. A `.rar` or a file with an archive
+    /// name but different bytes is not one.
+    pub is_archive: bool,
     /// The target's owner, following a symlink. `None` means missing or broken.
     pub owner_uid: Option<u32>,
 }
@@ -101,12 +104,26 @@ pub fn item_menu(items: &[ItemInfo], current_uid: Option<u32>) -> Vec<MenuItem> 
 /// The same menu, with the tab's scope and whether Baobab is installed.
 /// Administrator tabs never offer an administrator entry: the current location
 /// already is one.
+#[cfg(test)]
 pub fn item_menu_in_scope(
     items: &[ItemInfo],
     current_uid: Option<u32>,
     in_admin: bool,
     baobab: bool,
     in_trash: bool,
+) -> Vec<MenuItem> {
+    item_menu_for(items, current_uid, in_admin, baobab, in_trash, false)
+}
+
+/// The same menu with whether this is the file chooser, which must not offer
+/// an archive extraction.
+pub fn item_menu_for(
+    items: &[ItemInfo],
+    current_uid: Option<u32>,
+    in_admin: bool,
+    baobab: bool,
+    in_trash: bool,
+    in_portal: bool,
 ) -> Vec<MenuItem> {
     if items.is_empty() {
         return Vec::new();
@@ -149,6 +166,28 @@ pub fn item_menu_in_scope(
         );
         admin.icon = Some(ADMIN_LOCK_ICON);
         menu.push(admin);
+    }
+
+    // P2bf: right after the Open / Open With group. Every selected item must
+    // be a real archive file A1 reads; a mixed selection shows neither.
+    if !in_admin
+        && !in_trash
+        && !in_portal
+        && items.iter().all(|item| item.is_file && item.is_archive)
+    {
+        menu.push(item(
+            "Extract Here",
+            "file.extract",
+            MenuAction::Command(path_args(&paths)),
+        ));
+        menu.push(item(
+            "Extract To…",
+            "file.extract",
+            MenuAction::ChooseFolder {
+                command: "file.extract",
+                paths: paths.clone(),
+            },
+        ));
     }
 
     if items.len() >= 2 && items.iter().all(|item| item.is_dir) {
@@ -419,26 +458,60 @@ pub fn background_menu_in_scope(
     menu
 }
 
-/// The item menu for one row inside an archive (P2bd).
+/// The item menu for one row inside an archive (P2bd, extended by P2bf).
 ///
-/// Only a folder has an action: Open enters it. A3 adds Extracting and the
-/// read-only Properties; until then a file row has no menu rather than a
-/// misleading command.
-pub fn archive_item_menu(is_folder: bool) -> Vec<MenuItem> {
+/// A folder opens and copies out; a file also opens with a chosen app. Both
+/// offer Extract To…, which copies that one row into a folder. Properties
+/// still stays out.
+pub fn archive_item_menu(is_folder: bool, paths: &[PathBuf]) -> Vec<MenuItem> {
+    let mut menu = vec![item(
+        "Open",
+        "file.open",
+        MenuAction::Command(path_args(paths)),
+    )];
     if !is_folder {
-        return Vec::new();
+        menu.push(item(
+            "Open With",
+            "file.open-with",
+            MenuAction::Command(path_args(paths)),
+        ));
     }
-    vec![item("Open", "file.open", MenuAction::Command(Vec::new()))]
+    menu.push(item(
+        "Copy",
+        "file.copy-to-clipboard",
+        MenuAction::Command(path_args(paths)),
+    ));
+    menu.push(item(
+        "Extract To…",
+        "file.extract",
+        MenuAction::ChooseFolder {
+            command: "file.extract",
+            paths: paths.to_vec(),
+        },
+    ));
+    menu
 }
 
-/// The empty-space menu inside an archive (P2bd): navigation, the view and
-/// sort settings, and Refresh. No New Folder, New File, Paste, Pin, Disk Usage
-/// or Properties: all of those act on a real folder.
-pub fn archive_background_menu(show_hidden: bool, list_mode: bool) -> Vec<MenuItem> {
+/// The empty-space menu inside an archive (P2bd): Extract All To…, then
+/// navigation and the view settings. No New Folder, New File, Paste, Pin,
+/// Disk Usage or Properties: all of those act on a real folder.
+pub fn archive_background_menu(
+    show_hidden: bool,
+    list_mode: bool,
+    archive: &Path,
+) -> Vec<MenuItem> {
     vec![
         item("New Tab", "tab.new", MenuAction::Command(Vec::new())),
         item("New Window", "window.new", MenuAction::Command(Vec::new())),
         separator(),
+        item(
+            "Extract All To…",
+            "file.extract",
+            MenuAction::ChooseFolder {
+                command: "file.extract",
+                paths: vec![archive.to_path_buf()],
+            },
+        ),
         item("Refresh", "nav.refresh", MenuAction::Command(Vec::new())),
         item(
             if list_mode {
@@ -494,6 +567,7 @@ mod tests {
             path: PathBuf::from(format!("/tmp/{name}")),
             is_dir: false,
             is_file: true,
+            is_archive: false,
             owner_uid: Some(CURRENT_UID),
         }
     }
@@ -503,7 +577,18 @@ mod tests {
             path: PathBuf::from(format!("/tmp/{name}")),
             is_dir: false,
             is_file: true,
+            is_archive: false,
             owner_uid: Some(0),
+        }
+    }
+
+    fn archive_file(name: &str) -> ItemInfo {
+        ItemInfo {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            is_dir: false,
+            is_file: true,
+            is_archive: true,
+            owner_uid: Some(CURRENT_UID),
         }
     }
 
@@ -512,6 +597,7 @@ mod tests {
             path: PathBuf::from(format!("/tmp/{name}")),
             is_dir: true,
             is_file: false,
+            is_archive: false,
             owner_uid: Some(CURRENT_UID),
         }
     }
@@ -654,6 +740,7 @@ mod tests {
             path: PathBuf::from("/tmp/broken-link"),
             is_dir: false,
             is_file: false,
+            is_archive: false,
             owner_uid: None,
         };
         let menu = item_menu(&[broken], Some(CURRENT_UID));
@@ -1047,19 +1134,77 @@ mod tests {
     }
 
     #[test]
-    fn an_archive_row_offers_only_open_for_a_folder_and_nothing_for_a_file() {
-        assert_eq!(labels(&archive_item_menu(true)), ["Open"]);
-        assert!(archive_item_menu(false).is_empty());
+    fn extract_here_and_to_are_offered_on_archives_only_and_after_the_open_group() {
+        let menu = item_menu(&[archive_file("a.zip")], Some(CURRENT_UID));
+        let shown = labels(&menu);
+        let open = shown
+            .iter()
+            .position(|label| *label == "Open With")
+            .unwrap();
+        let here = shown
+            .iter()
+            .position(|label| *label == "Extract Here")
+            .unwrap();
+        let to = shown
+            .iter()
+            .position(|label| *label == "Extract To…")
+            .unwrap();
+        assert!(here == open + 1, "{shown:?}");
+        assert!(to == here + 1, "{shown:?}");
+
+        let mixed = item_menu(
+            &[archive_file("a.zip"), owned_file("b.txt")],
+            Some(CURRENT_UID),
+        );
+        let shown = labels(&mixed);
+        assert!(!shown.contains(&"Extract Here"));
+        assert!(!shown.contains(&"Extract To…"));
+
+        for (admin, trash, portal) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let menu = item_menu_for(
+                &[archive_file("a.zip")],
+                Some(CURRENT_UID),
+                admin,
+                true,
+                trash,
+                portal,
+            );
+            let shown = labels(&menu);
+            assert!(!shown.contains(&"Extract Here"), "{shown:?}");
+            assert!(!shown.contains(&"Extract To…"), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn an_archive_row_opens_copies_and_extracts() {
+        let paths = vec![PathBuf::from("/tmp/a.zip/docs")];
+        assert_eq!(
+            labels(&archive_item_menu(true, &paths)),
+            ["Open", "Copy", "Extract To…"]
+        );
+        assert_eq!(
+            labels(&archive_item_menu(false, &paths)),
+            ["Open", "Open With", "Copy", "Extract To…"]
+        );
     }
 
     #[test]
     fn the_archive_background_menu_has_refresh_and_the_view_items_without_writes() {
         assert_eq!(
-            shape(&archive_background_menu(false, false)),
+            shape(&archive_background_menu(
+                false,
+                false,
+                Path::new("/tmp/a.zip")
+            )),
             [
                 "New Tab",
                 "New Window",
                 "|",
+                "Extract All To…",
                 "Refresh",
                 "Switch to List View",
                 "Show Hidden Files",
@@ -1067,7 +1212,7 @@ mod tests {
                 "Settings…"
             ]
         );
-        let menu = archive_background_menu(true, true);
+        let menu = archive_background_menu(true, true, Path::new("/tmp/a.zip"));
         let labels = labels(&menu);
         assert!(labels.contains(&"Hide Hidden Files"));
         assert!(labels.contains(&"Switch to Grid View"));
@@ -1095,10 +1240,10 @@ mod tests {
             item_menu(&[folder("docs")], Some(CURRENT_UID)),
             item_menu(&[owned_file("a.txt"), folder("docs")], Some(CURRENT_UID)),
             background_menu(Path::new("/tmp"), Some("restored 1 item"), true, true),
-            archive_item_menu(true),
-            archive_item_menu(false),
-            archive_background_menu(false, false),
-            archive_background_menu(true, true),
+            archive_item_menu(true, &[PathBuf::from("/tmp/a.zip/docs")]),
+            archive_item_menu(false, &[PathBuf::from("/tmp/a.zip/a.txt")]),
+            archive_background_menu(false, false, Path::new("/tmp/a.zip")),
+            archive_background_menu(true, true, Path::new("/tmp/a.zip")),
         ];
         for menu in menus {
             for item in menu.into_iter().filter(|item| !item.separator) {

@@ -25,6 +25,10 @@ use gtk::prelude::*;
 pub const GNOME: &str = "x-special/gnome-copied-files";
 pub const KDE: &str = "application/x-kde-cutselection";
 pub const URI_LIST: &str = "text/uri-list";
+/// Gimbal's private clipboard and drag type for rows inside an archive. It
+/// carries through-paths, which are not real files, so no other application
+/// gets a `text/uri-list` it would try to open.
+pub const ARCHIVE_ENTRIES: &str = "application/x-gimbal-archive-entries";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardMode {
@@ -45,6 +49,33 @@ impl ClipboardMode {
 pub struct ClipboardPayload {
     pub mode: ClipboardMode,
     pub uris: Vec<String>,
+    /// The URIs are through-paths into one archive, from Gimbal's private
+    /// type. A paste turns them into an Extract job.
+    pub archive_entries: bool,
+}
+
+/// The private type's text: one through-path URI per line.
+pub fn archive_entries_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| gio::File::for_path(path).uri().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parse the private type. Blank lines are ignored; at least one URI is
+/// required. Nothing here reads the filesystem.
+pub fn parse_archive_entries(text: &str) -> Result<Vec<String>, String> {
+    let uris: Vec<String> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if uris.is_empty() {
+        return Err("the clipboard holds no archive entries".to_string());
+    }
+    Ok(uris)
 }
 
 /// The Nautilus format: `cut`/`copy`, then one URI per line.
@@ -80,7 +111,11 @@ pub fn parse_gnome_copied_files(text: &str) -> Result<ClipboardPayload, String> 
         }
         uris.push(line.trim_end_matches('\r').to_string());
     }
-    Ok(ClipboardPayload { mode, uris })
+    Ok(ClipboardPayload {
+        mode,
+        uris,
+        archive_entries: false,
+    })
 }
 
 /// Parse `text/uri-list`: blank lines and `#` comments are ignored.
@@ -106,6 +141,7 @@ pub fn dolphin_payload(uris: Vec<String>, cut: bool) -> ClipboardPayload {
             ClipboardMode::Copy
         },
         uris,
+        archive_entries: false,
     }
 }
 
@@ -129,6 +165,7 @@ pub fn clear_after_cut(mode: ClipboardMode) -> bool {
 pub fn formats_have_files<'a>(mime_types: impl IntoIterator<Item = &'a str>) -> bool {
     let mut uri = false;
     let mut file_list = false;
+    let mut archive_entries = false;
     for mime in mime_types {
         if mime == URI_LIST || mime == GNOME || mime == "application/x-kde4-urilist" {
             uri = true;
@@ -136,8 +173,11 @@ pub fn formats_have_files<'a>(mime_types: impl IntoIterator<Item = &'a str>) -> 
         if mime == "application/vnd.portal.files" {
             file_list = true;
         }
+        if mime == ARCHIVE_ENTRIES {
+            archive_entries = true;
+        }
     }
-    uri || file_list
+    uri || file_list || archive_entries
 }
 
 /// Put files on a live clipboard in all three formats.
@@ -154,6 +194,22 @@ pub fn write(display: &gdk::Display, mode: ClipboardMode, paths: &[PathBuf]) -> 
         gdk::ContentProvider::for_bytes(KDE, &glib::Bytes::from_owned(kde.as_bytes().to_vec())),
     ];
     let provider = gdk::ContentProvider::new_union(&providers);
+    display
+        .clipboard()
+        .set_content(Some(&provider))
+        .map_err(|error| error.to_string())
+}
+
+/// Put archive rows on a live clipboard in the private type only.
+///
+/// No `text/uri-list`, GNOME or KDE format is offered: other applications
+/// must see nothing they can paste, rather than paths that do not exist.
+pub fn write_archive_entries(display: &gdk::Display, paths: &[PathBuf]) -> Result<(), String> {
+    let text = archive_entries_text(paths);
+    let provider = gdk::ContentProvider::for_bytes(
+        ARCHIVE_ENTRIES,
+        &glib::Bytes::from_owned(text.into_bytes()),
+    );
     display
         .clipboard()
         .set_content(Some(&provider))
@@ -243,6 +299,21 @@ where
     let has_gnome = formats.contain_mime_type(GNOME);
     let has_kde = formats.contain_mime_type(KDE);
 
+    // Gimbal's own archive rows win over every foreign format.
+    if formats.contain_mime_type(ARCHIVE_ENTRIES) {
+        read_text(&clipboard, ARCHIVE_ENTRIES, move |text| {
+            done(match text {
+                Some(text) => parse_archive_entries(&text).map(|uris| ClipboardPayload {
+                    mode: ClipboardMode::Copy,
+                    uris,
+                    archive_entries: true,
+                }),
+                None => Err("the clipboard could not be read".to_string()),
+            });
+        });
+        return;
+    }
+
     if has_gnome {
         read_text(&clipboard, GNOME, move |text| match text {
             Some(text) => done(parse_gnome_copied_files(&text)),
@@ -276,6 +347,7 @@ where
             done(Ok(ClipboardPayload {
                 mode: decide_mode(None, None),
                 uris,
+                archive_entries: false,
             }));
         }
     });
@@ -335,6 +407,7 @@ mod tests {
         let payload = ClipboardPayload {
             mode: decide_mode(None, None),
             uris: parse_uri_list(&format!("{ONE}\n{TWO}")),
+            archive_entries: false,
         };
         assert_eq!(payload.mode, ClipboardMode::Copy);
         assert_eq!(payload.uris.len(), 2);
@@ -384,6 +457,7 @@ mod tests {
             result: Ok(ClipboardPayload {
                 mode: ClipboardMode::Cut,
                 uris: vec![ONE.to_string()],
+                archive_entries: false,
             }),
         };
         let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -406,6 +480,28 @@ mod tests {
             Box::new(move |result| *slot.borrow_mut() = Some(result)),
         );
         assert!(seen.borrow_mut().take().expect("result").is_err());
+    }
+
+    #[test]
+    fn archive_entries_use_the_private_type_and_no_foreign_format() {
+        let paths = vec![
+            PathBuf::from("/tmp/a.zip/docs/x.txt"),
+            PathBuf::from("/tmp/a.zip/photos"),
+        ];
+        let text = archive_entries_text(&paths);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("file:///tmp/a.zip/docs/x.txt"));
+        let parsed = parse_archive_entries(&text).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], lines[0]);
+        assert!(parse_archive_entries("").is_err());
+        assert_eq!(
+            parse_archive_entries("\nfile:///a.zip/x\n\r\n").unwrap(),
+            ["file:///a.zip/x"]
+        );
+        assert!(formats_have_files([ARCHIVE_ENTRIES]));
+        assert!(!ARCHIVE_ENTRIES.contains("uri-list"));
     }
 
     #[test]

@@ -52,6 +52,18 @@ pub(crate) fn place(raw: &[u8], rules: NameRules) -> Placement {
     Placement::Safe(OsString::from_vec(parts.join(&b'/')))
 }
 
+/// Whether a stored folder name only names the archive's own root: `.`,
+/// `./` or `././`, as `tar -C dir .` writes. Such an entry is the root that
+/// the index always has, not an entry of its own, so it is neither listed nor
+/// reported as unsafe. A leading `/` is absolute and never counts.
+pub(crate) fn names_the_root(raw: &[u8]) -> bool {
+    !raw.is_empty()
+        && raw[0] != b'/'
+        && raw
+            .split(|byte| *byte == b'/')
+            .all(|part| part.is_empty() || part == b".")
+}
+
 fn has_drive_letter(raw: &[u8], rules: NameRules) -> bool {
     rules == NameRules::WindowsLike
         && raw.len() >= 2
@@ -95,6 +107,16 @@ pub(crate) fn ancestors(path: &OsStr) -> impl Iterator<Item = &OsStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dot_names_name_the_root() {
+        for raw in [&b"."[..], b"./", b"././", b".//"] {
+            assert!(names_the_root(raw), "{raw:?}");
+        }
+        for raw in [&b""[..], b"/", b"/.", b"..", b"./..", b"a", b"./a"] {
+            assert!(!names_the_root(raw), "{raw:?}");
+        }
+    }
 
     fn safe(raw: &[u8], rules: NameRules) -> OsString {
         match place(raw, rules) {

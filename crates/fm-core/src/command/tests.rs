@@ -61,6 +61,7 @@ fn the_v1_catalogue_has_every_reviewed_command_in_order() {
         "file.copy",
         "file.move",
         "file.compress",
+        "file.extract",
         "file.rename",
         "file.new-folder",
         "file.new-file",

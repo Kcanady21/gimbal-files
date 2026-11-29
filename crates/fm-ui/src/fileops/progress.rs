@@ -26,6 +26,8 @@ pub enum OpKind {
     NewFolder,
     NewFile,
     Compress,
+    Extract,
+    Open,
     Restore,
     EmptyTrash,
     DeleteSelected,
@@ -43,6 +45,8 @@ impl OpKind {
             Request::NewFolder { .. } => OpKind::NewFolder,
             Request::NewFile { .. } => OpKind::NewFile,
             Request::Compress { .. } => OpKind::Compress,
+            Request::Extract { .. } => OpKind::Extract,
+            Request::OpenArchiveEntry { .. } => OpKind::Open,
             Request::Restore { .. } => OpKind::Restore,
             Request::EmptyTrash => OpKind::EmptyTrash,
             Request::DeleteSelected { .. } => OpKind::DeleteSelected,
@@ -60,6 +64,8 @@ impl OpKind {
             OpKind::NewFolder => "Creating a folder",
             OpKind::NewFile => "Creating a file",
             OpKind::Compress => "Compressing",
+            OpKind::Extract => "Extracting",
+            OpKind::Open => "Opening",
             OpKind::Restore => "Restoring",
             OpKind::EmptyTrash => "Deleting",
             OpKind::DeleteSelected => "Deleting permanently",
@@ -270,6 +276,48 @@ pub fn summary(request: &Request, report: &Report) -> String {
                 format!("Compressed 0 items into {name}{}", tail(counts))
             }
         }
+        Request::Extract {
+            archive, to, wrap, ..
+        } => {
+            let archive_name = archive
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "the archive".to_string());
+            if counts.done > 0 {
+                match wrap {
+                    Some(wrap) => {
+                        format!(
+                            "Extracted {archive_name} to {}{}",
+                            Path::new(wrap).display(),
+                            tail(counts)
+                        )
+                    }
+                    None => format!(
+                        "Extracted {} to {}{}",
+                        items(counts.done),
+                        to.display(),
+                        tail(counts)
+                    ),
+                }
+            } else if report.cancelled && counts.cancelled == total {
+                "Extraction cancelled".to_string()
+            } else {
+                format!("Extracted 0 items to {}{}", to.display(), tail(counts))
+            }
+        }
+        Request::OpenArchiveEntry { entry, .. } => {
+            let name = Path::new(entry)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.to_string_lossy().into_owned());
+            if counts.done > 0 {
+                format!("Opened a read-only copy of {name}")
+            } else if report.cancelled {
+                "Opening cancelled".to_string()
+            } else {
+                format!("Could not open {name}{}", tail(counts))
+            }
+        }
         Request::Restore { .. } => {
             if counts.not_done() == 0 {
                 format!("Restored {}", items(counts.done))
@@ -382,6 +430,8 @@ pub fn undo_summary(plan: &Plan) -> Option<String> {
             | Action::NewFolder
             | Action::NewFile
             | Action::Compress
+            | Action::Extract
+            | Action::Open
             | Action::Empty
             | Action::DeleteSelected
             | Action::PermanentDelete => {}

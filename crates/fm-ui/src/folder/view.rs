@@ -1215,20 +1215,12 @@ impl FolderView {
         {
             let icon_widget = icon_widget.clone();
             let scale = scale.clone();
+            let actions = source.clone();
             source.connect_prepare(move |_, _, _| {
                 dnd::prepare_drag();
                 icon_widget.borrow_mut().take();
                 let view = weak.upgrade()?;
                 if view.tab_admin() {
-                    return None;
-                }
-                if view.archive.borrow().is_some() {
-                    crate::log!("archive", "dragging out of an archive is an A3 job, not A2");
-                    if let Some(process) = view.process.upgrade()
-                        && let Some(ui) = process.window(view.window)
-                    {
-                        ui.show_summary(crate::folder::archive::EXTRACT_LATER, None);
-                    }
                     return None;
                 }
                 let item = item.upgrade()?;
@@ -1254,7 +1246,13 @@ impl FolderView {
                 dnd::set_internal_drag(items.clone());
                 let widget = dnd::drag_icon(icon.as_ref(), items.len(), scale.get());
                 *icon_widget.borrow_mut() = Some(widget);
-                let content = dnd::content_for(&paths);
+                let content = if view.archive.borrow().is_some() {
+                    actions.set_actions(gdk::DragAction::COPY);
+                    dnd::archive_content_for(&paths)
+                } else {
+                    actions.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
+                    dnd::content_for(&paths)
+                };
                 if content.is_none() {
                     icon_widget.borrow_mut().take();
                 }
@@ -2951,21 +2949,13 @@ impl FolderView {
         {
             let icon_widget = icon_widget.clone();
             let scale = scale.clone();
+            let actions = source.clone();
             source.connect_prepare(move |_, _, _| {
                 dnd::prepare_drag();
                 icon_widget.borrow_mut().take();
                 let view = weak.upgrade()?;
                 if view.tab_admin() {
                     crate::log!("dnd", "dragging out is off in an administrator tab");
-                    return None;
-                }
-                if view.archive.borrow().is_some() {
-                    crate::log!("archive", "dragging out of an archive is an A3 job, not A2");
-                    if let Some(process) = view.process.upgrade()
-                        && let Some(ui) = process.window(view.window)
-                    {
-                        ui.show_summary(crate::folder::archive::EXTRACT_LATER, None);
-                    }
                     return None;
                 }
                 let item = item.upgrade()?;
@@ -3001,7 +2991,13 @@ impl FolderView {
                         .map(|item| item.path.display().to_string())
                         .unwrap_or_default()
                 );
-                let content = dnd::content_for(&paths);
+                let content = if view.archive.borrow().is_some() {
+                    actions.set_actions(gdk::DragAction::COPY);
+                    dnd::archive_content_for(&paths)
+                } else {
+                    actions.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
+                    dnd::content_for(&paths)
+                };
                 if content.is_none() {
                     icon_widget.borrow_mut().take();
                 }
@@ -3467,7 +3463,10 @@ impl FolderView {
                     ),
                 );
             } else if let Some(ui) = process.window(self.window) {
-                ui.show_summary(crate::folder::archive::EXTRACT_LATER, None);
+                ui.show_summary(
+                    "This entry's name isn't valid UTF-8, so Gimbal can't open it.",
+                    None,
+                );
             }
             return;
         }
@@ -5196,6 +5195,42 @@ mod tests {
         assert!(
             !view.error.text().is_empty(),
             "the error sentence is visible"
+        );
+
+        // A drag out of an archive offers Gimbal's private type and no
+        // `text/uri-list`, so another app cannot take through-paths.
+        let content =
+            crate::dnd::archive_content_for(&[zip.join("a.txt")]).expect("archive content");
+        let mimes: Vec<String> = content
+            .formats()
+            .mime_types()
+            .iter()
+            .map(|mime| mime.to_string())
+            .collect();
+        assert!(
+            mimes
+                .iter()
+                .any(|mime| mime == crate::fileops::clipboard::ARCHIVE_ENTRIES),
+            "{mimes:?}"
+        );
+        assert!(
+            !mimes.iter().any(|mime| mime == "text/uri-list"),
+            "{mimes:?}"
+        );
+        // What another app is offered is the formats plus every type GTK can
+        // serialize them to. The private boxed type has no serializer, so the
+        // offer is the private MIME type alone (no text/plain either).
+        let offered: Vec<String> = content
+            .formats()
+            .union_serialize_mime_types()
+            .mime_types()
+            .iter()
+            .map(|mime| mime.to_string())
+            .collect();
+        assert_eq!(
+            offered,
+            [crate::fileops::clipboard::ARCHIVE_ENTRIES.to_string()],
+            "the drag offers only Gimbal's own type"
         );
 
         window.destroy();

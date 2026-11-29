@@ -1873,6 +1873,37 @@ impl Process {
         }
         let count = paths.len();
         let action = intent.action();
+        // Archive rows are a private type and always a copy: the archive is
+        // read-only, so a MOVE request can never move its source.
+        match fm_core::fileops::classify_copy_sources(&paths) {
+            Ok(fm_core::fileops::CopySources::Archive { archive, entries }) => {
+                if let Some(fileops) = self.fileops() {
+                    let id = fileops.submit(
+                        window,
+                        Request::Extract {
+                            archive,
+                            entries,
+                            to: target.clone(),
+                            wrap: None,
+                            scope: fm_core::admin::Scope::User,
+                        },
+                        false,
+                        None,
+                    );
+                    crate::log!(
+                        "dnd",
+                        "drop {count} archive entr(y/ies) into {} -> extract job {id}",
+                        target.display()
+                    );
+                }
+                return;
+            }
+            Ok(fm_core::fileops::CopySources::Files(_)) => {}
+            Err(reason) => {
+                self.show_drop_reason(window, &reason);
+                return;
+            }
+        }
         let operation =
             dnd::operation_for_action(&dnd::Target::Grid(target.clone()), &paths, action);
         let (request, chosen) = match operation {
@@ -1920,6 +1951,13 @@ impl Process {
     /// ignored.
     pub fn drop_on_trash(self: &Rc<Self>, window: WindowId, paths: Vec<PathBuf>) {
         if paths.is_empty() {
+            return;
+        }
+        if paths.iter().any(|path| {
+            fm_core::archive::split_path(path)
+                .is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+        }) {
+            self.show_drop_reason(window, crate::folder::archive::READ_ONLY);
             return;
         }
         let count = paths.len();
@@ -2390,6 +2428,40 @@ impl Process {
             crate::log!("admin", "opened administrator tab at {}", folder.display());
         }
         self.finish(result)
+    }
+
+    /// Open one file inside an archive through the fileops worker: it writes a
+    /// read-only copy into Gimbal's cache, then the window launches it.
+    fn open_archive_entry(
+        self: &Rc<Self>,
+        window: WindowId,
+        path: &Path,
+        app: Option<String>,
+        chooser: bool,
+    ) -> Result<(), String> {
+        let Some((archive, inner)) = fm_core::archive::split_path(path) else {
+            return Err("this file is not inside an archive".to_string());
+        };
+        if inner.as_os_str().is_empty() {
+            return Err("this path is the archive itself".to_string());
+        }
+        let Some(fileops) = self.fileops() else {
+            return Err("the file-operation worker is unavailable".to_string());
+        };
+        let scope = if self.focused_admin(window) {
+            fm_core::admin::Scope::Admin
+        } else {
+            fm_core::admin::Scope::User
+        };
+        let request = Request::OpenArchiveEntry {
+            archive,
+            entry: inner.into_os_string(),
+            app,
+            chooser,
+            scope,
+        };
+        fileops.submit(window, request, false, None);
+        Ok(())
     }
 
     /// The one launch path, shared by `file.open` and a double-click. The
@@ -4045,13 +4117,42 @@ impl Process {
                             self.nav_go_path(window, path.clone());
                             return Outcome::Done;
                         }
-                        return Outcome::Failed(crate::folder::archive::EXTRACT_LATER.to_string());
+                        return match self.open_archive_entry(window, path, None, false) {
+                            Ok(()) => Outcome::Done,
+                            Err(error) => Outcome::Failed(error),
+                        };
                     }
-                } else if paths.iter().any(|path| {
-                    fm_core::archive::locate(path)
-                        .is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
-                }) {
-                    return Outcome::Failed(crate::folder::archive::EXTRACT_LATER.to_string());
+                } else {
+                    let entries: Vec<PathBuf> = paths
+                        .iter()
+                        .filter(|path| {
+                            fm_core::archive::split_path(path)
+                                .is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+                        })
+                        .cloned()
+                        .collect();
+                    if !entries.is_empty() {
+                        if entries.len() != paths.len() {
+                            return Outcome::Failed(
+                                "Open archive entries and real files separately.".to_string(),
+                            );
+                        }
+                        let mut failures = Vec::new();
+                        for path in &entries {
+                            if self.archive_folder_at(path) {
+                                self.nav_go_path(window, path.clone());
+                            } else if let Err(error) =
+                                self.open_archive_entry(window, path, None, false)
+                            {
+                                failures.push(error);
+                            }
+                        }
+                        return if failures.is_empty() {
+                            Outcome::Done
+                        } else {
+                            Outcome::Failed(failures.join("; "))
+                        };
+                    }
                 }
             }
             let current_uid = fm_core::admin::current_uid().ok();
@@ -4089,6 +4190,42 @@ impl Process {
                 .unwrap_or_else(|| self.selected_paths(window));
             if paths.is_empty() {
                 return Outcome::Failed("file.open-with has nothing selected".to_string());
+            }
+            let archive_entries: Vec<PathBuf> = paths
+                .iter()
+                .filter(|path| {
+                    fm_core::archive::split_path(path)
+                        .is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+                })
+                .cloned()
+                .collect();
+            if !archive_entries.is_empty() {
+                if archive_entries.len() != paths.len() {
+                    return Outcome::Failed(
+                        "Open archive entries and real files separately.".to_string(),
+                    );
+                }
+                // With an app chosen, extract the read-only copy and launch
+                // it. Without one, fall through to the ordinary submenu: it
+                // lists apps by the entry's name (the through-path has no
+                // file to query) and dispatches again with `app`. Asking
+                // first means the list opens where the menu was, before any
+                // extraction, instead of after the job with no anchor.
+                if let Some(app) = argument_text(command, "app") {
+                    let mut failures = Vec::new();
+                    for path in &archive_entries {
+                        if let Err(error) =
+                            self.open_archive_entry(window, path, Some(app.clone()), false)
+                        {
+                            failures.push(error);
+                        }
+                    }
+                    return if failures.is_empty() {
+                        Outcome::Done
+                    } else {
+                        Outcome::Failed(failures.join("; "))
+                    };
+                }
             }
             if let Some(folder) =
                 fm_core::openwith::folder_in_selection(&paths, |path| path.is_dir())
@@ -4674,6 +4811,55 @@ impl Process {
         caller: Caller,
         command: &CheckedCommand,
     ) -> Option<Outcome> {
+        // Several archives are one job each, queued in order. A `Request`
+        // names one archive, so the UI splits them before the worker; the CLI
+        // and agent are given the one-archive rule by `request_for`.
+        if command.name() == "file.extract" && caller == Caller::Ui && !command.dry_run() {
+            let archives = argument_paths(command, "paths").unwrap_or_default();
+            if archives.len() > 1 {
+                let to = argument_path(command, "to");
+                let scope = if self.focused_admin(window) {
+                    fm_core::admin::Scope::Admin
+                } else {
+                    fm_core::admin::Scope::User
+                };
+                let mut submitted = 0;
+                for archive in archives {
+                    let destination = to.clone().or_else(|| {
+                        archive
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .or_else(|| Some(PathBuf::from("/")))
+                    });
+                    let Some(destination) = destination else {
+                        continue;
+                    };
+                    if self
+                        .submit_request(
+                            window,
+                            Request::Extract {
+                                archive,
+                                entries: Vec::new(),
+                                to: destination,
+                                wrap: None,
+                                scope,
+                            },
+                            false,
+                        )
+                        .is_some()
+                    {
+                        submitted += 1;
+                    }
+                }
+                crate::log!("fileops", "queued {submitted} archive extraction(s)");
+                return Some(if submitted > 0 {
+                    Outcome::Done
+                } else {
+                    Outcome::Failed("the file-operation worker is unavailable".to_string())
+                });
+            }
+        }
+
         let request = if command.name() == "trash.delete-permanently" {
             match self.take_trash_delete_for(command) {
                 Ok(items) => Request::DeleteSelected { items },
@@ -4877,6 +5063,24 @@ impl Process {
         let Some(ui) = self.window(window) else {
             return Outcome::Failed("the target window is gone".to_string());
         };
+        // Inside an archive a copy is a private Gimbal type: other apps must
+        // see nothing they can paste, and a Gimbal paste becomes an Extract.
+        if self.focused_archive(window).is_some() {
+            return match clipboard::write_archive_entries(&ui.display(), &paths) {
+                Ok(()) => {
+                    crate::log!(
+                        "fileops",
+                        "put {} archive entr(y/ies) on the clipboard",
+                        paths.len()
+                    );
+                    Outcome::Done
+                }
+                Err(error) => {
+                    crate::log!("fileops", "clipboard: {error}");
+                    Outcome::Failed(error)
+                }
+            };
+        }
         match clipboard::write(&ui.display(), mode, &paths) {
             Ok(()) => {
                 crate::log!(
@@ -4923,6 +5127,10 @@ impl Process {
             fail("file.paste has no folder".to_string());
             return;
         };
+        if fm_core::archive::split_path(&folder).is_some() {
+            fail(crate::folder::archive::READ_ONLY.to_string());
+            return;
+        }
         if caller == Caller::Agent && authorization.is_none() {
             fail("local automation is off".to_string());
             return;
@@ -4969,6 +5177,56 @@ impl Process {
                     .collect();
                 if paths.is_empty() {
                     fail("the clipboard has no local files".to_string());
+                    return;
+                }
+                if payload.archive_entries {
+                    let admin = process
+                        .window_snapshot(window)
+                        .and_then(|window| {
+                            let tab = window.focused_tab;
+                            window.tab(tab).map(|tab| tab.admin)
+                        })
+                        .unwrap_or(false);
+                    let scope = if admin {
+                        fm_core::admin::Scope::Admin
+                    } else {
+                        fm_core::admin::Scope::User
+                    };
+                    let request = match fm_core::fileops::classify_copy_sources(&paths) {
+                        Ok(fm_core::fileops::CopySources::Archive { archive, entries }) => {
+                            Request::Extract {
+                                archive,
+                                entries,
+                                to: folder.clone(),
+                                wrap: None,
+                                scope,
+                            }
+                        }
+                        Ok(fm_core::fileops::CopySources::Files(_)) => {
+                            fail(
+                                "the clipboard's archive entries are no longer inside an archive"
+                                    .to_string(),
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            fail(error);
+                            return;
+                        }
+                    };
+                    if process
+                        .submit_paste_job(
+                            window,
+                            request,
+                            clipboard::ClipboardMode::Copy,
+                            dry_run,
+                            authorization.clone(),
+                            reserved.clone(),
+                        )
+                        .is_none()
+                    {
+                        fail("the file-operation worker is unavailable".to_string());
+                    }
                     return;
                 }
                 let paste_names: Vec<String> = paths
@@ -5117,6 +5375,7 @@ impl Process {
                         path: path.clone(),
                         is_dir,
                         is_file: !is_dir,
+                        is_archive: false,
                         owner_uid: None,
                     }
                 })
@@ -5130,6 +5389,7 @@ impl Process {
                         path: path.clone(),
                         is_dir,
                         is_file,
+                        is_archive: is_file && !is_dir && fm_core::archive::is_archive_file(path),
                         owner_uid,
                     }
                 })
@@ -5142,14 +5402,15 @@ impl Process {
                 .is_some_and(|fileops| fileops.baobab_available());
             *self.openwith_anchor.borrow_mut() = Some(anchor.clone());
             let menu = if in_archive {
-                menus::archive_item_menu(items.len() == 1 && items[0].is_dir)
+                menus::archive_item_menu(items.len() == 1 && items[0].is_dir, &paths)
             } else {
-                menus::item_menu_in_scope(
+                menus::item_menu_for(
                     &items,
                     fm_core::admin::current_uid().ok(),
                     self.focused_admin(window),
                     baobab,
                     ui.trash_active(),
+                    self.portal,
                 )
             };
             dialogs::show_menu(&ui, "item menu", anchor, &menu, None);
@@ -5181,9 +5442,13 @@ impl Process {
             current_uid.is_some_and(|uid| fm_core::admin::folder_needs_admin(&folder, uid));
         let in_archive = self.focused_archive(window).is_some();
         let items = if in_archive {
+            let archive = self
+                .focused_archive(window)
+                .unwrap_or_else(|| folder.clone());
             menus::archive_background_menu(
                 self.show_hidden(),
                 self.view_mode() == fm_core::config::ViewMode::List,
+                &archive,
             )
         } else {
             menus::background_menu_in_scope(
@@ -5318,12 +5583,38 @@ impl Process {
         }
     }
 
+    /// The read-only copy of an archive entry is ready: launch it with the
+    /// default app, the chosen app, or the Open With submenu.
+    pub fn archive_opened(&self, window: WindowId, request: &Request, copy: &Path) {
+        let Request::OpenArchiveEntry { app, chooser, .. } = request else {
+            return;
+        };
+        let Some(ui) = self.window(window) else {
+            return;
+        };
+        if *chooser {
+            let anchor = ui.window().clone().upcast::<gtk::Widget>();
+            openwith::show_submenu(&ui, &anchor, vec![copy.to_path_buf()]);
+            return;
+        }
+        let result = match app {
+            Some(app_id) => openwith::launch_with(&ui, app_id, &[copy.to_path_buf()]),
+            None => self.launch_file(copy),
+        };
+        if let Err(error) = result {
+            ui.show_summary(&error, None);
+        }
+    }
+
     pub fn fileop_refused(&self, window: WindowId, id: u64, request: &Request, message: &str) {
         crate::agent::job_failed(self, id, message.to_string());
         crate::log!("fileops", "refused: {message}");
         if let Some(ui) = self.window(window) {
             if matches!(request, Request::Undo) && message.contains("nothing to undo") {
                 ui.show_nothing_to_undo();
+            } else if matches!(request, Request::OpenArchiveEntry { .. }) {
+                // A1's sentence is the whole answer for a refused entry.
+                ui.show_summary(message, None);
             } else {
                 ui.show_summary(&format!("{}: {message}", request.summary()), None);
             }

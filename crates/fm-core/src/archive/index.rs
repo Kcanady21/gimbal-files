@@ -71,7 +71,14 @@ impl RawEntry {
 }
 
 impl ArchiveIndex {
-    pub(crate) fn build(kind: ArchiveKind, raw: Vec<RawEntry>) -> Self {
+    pub(crate) fn build(kind: ArchiveKind, mut raw: Vec<RawEntry>) -> Self {
+        // `./` (from `tar -C dir .`) is the root itself; without this it is
+        // listed as an unsafe entry and every extract reports it refused.
+        raw.retain(|entry| {
+            !(entry.kind == EntryKind::Folder
+                && matches!(&entry.placement, Placement::Unsafe(name)
+                    if path::names_the_root(name.as_bytes())))
+        });
         // Every folder the archive names, plus the root. Synthesised folders
         // are added for any missing ancestor below.
         let mut folders: BTreeMap<OsString, RawEntry> = BTreeMap::new();

@@ -122,6 +122,16 @@ pub fn check_request(
                 check_destination(&parent.join(name), resolved)?;
             }
         }
+        // An extract reads the archive and writes the destination, like a
+        // copy. Opening an archive entry only reads the archive; the copy it
+        // writes lives in Gimbal's own cache.
+        Request::Extract { archive, to, .. } => {
+            check_source(archive, resolved)?;
+            check_destination(to, resolved)?;
+        }
+        Request::OpenArchiveEntry { archive, .. } => {
+            check_source(archive, resolved)?;
+        }
         Request::Rename { path, name, .. } => {
             check_source(path, resolved)?;
             let parent = path.parent().unwrap_or_else(|| Path::new("/"));

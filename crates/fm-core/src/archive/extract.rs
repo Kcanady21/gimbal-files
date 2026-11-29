@@ -104,21 +104,169 @@ pub fn extract(
     path: &Path,
     entries: &[OsString],
     target_dir: &Path,
-    mut policy: ConflictPolicy<'_>,
+    policy: ConflictPolicy<'_>,
     limits: &ArchiveLimits,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractReport, ArchiveError> {
     let index = super::list(path, limits, cancel)?;
-    let wanted = select(&index, entries)?;
+    extract_from_index(
+        path, &index, entries, target_dir, policy, limits, cancel, progress,
+    )
+}
 
+/// [`extract`] with an index the caller already read from `path`, so a
+/// planner that listed the archive doesn't make the job list it again (a
+/// tar.xz has no table of contents: listing it decodes the whole stream).
+/// The caller must know the file hasn't changed since; fileops checks its
+/// size and modification time.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_from_index(
+    path: &Path,
+    index: &ArchiveIndex,
+    entries: &[OsString],
+    target_dir: &Path,
+    policy: ConflictPolicy<'_>,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExtractReport, ArchiveError> {
+    let wanted = select(index, entries)?;
+    extract_indexed(
+        path,
+        index.kind(),
+        &index.entries,
+        wanted,
+        target_dir,
+        policy,
+        limits,
+        cancel,
+        progress,
+    )
+}
+
+/// Writes one entry (and, for a folder, everything under it) so that it lands
+/// at exactly `dest`, keeping its own name and dropping the folders above it.
+///
+/// [`extract`] preserves an entry's whole archive path, which is right for a
+/// whole archive and wrong for copying one row out of a subfolder: a copy of
+/// `docs/report.txt` belongs at `to/report.txt`, not `to/docs/report.txt`.
+/// Everything else, including every safety check, is the same work.
+pub fn extract_one(
+    path: &Path,
+    entry: impl AsRef<Path>,
+    dest: &Path,
+    policy: ConflictPolicy<'_>,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExtractReport, ArchiveError> {
+    let index = super::list(path, limits, cancel)?;
+    extract_one_from_index(path, &index, entry, dest, policy, limits, cancel, progress)
+}
+
+/// [`extract_one`] with an index the caller already read; see
+/// [`extract_from_index`].
+#[allow(clippy::too_many_arguments)]
+pub fn extract_one_from_index(
+    path: &Path,
+    index: &ArchiveIndex,
+    entry: impl AsRef<Path>,
+    dest: &Path,
+    policy: ConflictPolicy<'_>,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExtractReport, ArchiveError> {
+    let wanted_entry = entry.as_ref();
+    let root = index
+        .entry(wanted_entry)
+        .ok_or_else(|| ArchiveError::NotFound {
+            entry: wanted_entry.as_os_str().to_os_string(),
+        })?;
+    let Some(dest_name) = dest.file_name() else {
+        return Err(ArchiveError::io(
+            format!("use {} as an extraction target", quoted(dest.as_os_str())),
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "it has no file name"),
+        ));
+    };
+
+    let root_position = index
+        .entries
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, root))
+        .expect("the entry comes from this index");
+    let mut positions = vec![root_position];
+    if root.kind == EntryKind::Folder && !root.unsafe_path {
+        let mut prefix = root.path.clone();
+        prefix.push("/");
+        let prefix = prefix.as_os_str().as_encoded_bytes();
+        for (position, candidate) in index.entries.iter().enumerate() {
+            if candidate
+                .path
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(prefix)
+            {
+                positions.push(position);
+            }
+        }
+    }
+    positions.sort_unstable();
+
+    let base = Path::new(&root.path);
+    let mut prepared = Vec::with_capacity(positions.len());
+    let mut wanted = Vec::with_capacity(positions.len());
+    for position in positions {
+        let mut cloned = index.entries[position].clone();
+        let relative = Path::new(&cloned.path)
+            .strip_prefix(base)
+            .unwrap_or_else(|_| Path::new(""));
+        let mut path = dest_name.to_os_string();
+        if !relative.as_os_str().is_empty() {
+            path.push("/");
+            path.push(relative.as_os_str());
+        }
+        cloned.path = path;
+        wanted.push(prepared.len());
+        prepared.push(cloned);
+    }
+
+    let target_dir = dest.parent().unwrap_or_else(|| Path::new("/"));
+    extract_indexed(
+        path,
+        index.kind(),
+        &prepared,
+        wanted,
+        target_dir,
+        policy,
+        limits,
+        cancel,
+        progress,
+    )
+}
+
+/// The shared body of [`extract`] and [`extract_one`]; the two public
+/// entry points are the only callers.
+#[allow(clippy::too_many_arguments)]
+fn extract_indexed(
+    path: &Path,
+    kind: super::ArchiveKind,
+    entries: &[Entry],
+    wanted: Vec<usize>,
+    target_dir: &Path,
+    mut policy: ConflictPolicy<'_>,
+    limits: &ArchiveLimits,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<ExtractReport, ArchiveError> {
     fs::create_dir_all(target_dir).map_err(|error| {
         ArchiveError::io(format!("create {}", quoted(target_dir.as_os_str())), error)
     })?;
 
     let total_bytes = wanted
         .iter()
-        .map(|&position| index.entries[position].size)
+        .map(|&position| entries[position].size)
         .fold(0u64, u64::saturating_add);
     let mut reporter = Reporter::new(wanted.len(), Some(total_bytes), progress);
     let mut budget = Budget::new(limits, source::file_len(path)?);
@@ -134,7 +282,7 @@ pub fn extract(
         if cancel() {
             return Err(ArchiveError::Cancelled);
         }
-        let entry = &index.entries[position];
+        let entry = &entries[position];
         reporter.current(&entry.path);
         let outcome = match classify(entry) {
             Some(outcome) => outcome,
@@ -175,7 +323,7 @@ pub fn extract(
         let want = Want::many(by_ordinal.keys().copied());
         let mut sink_error: Option<ArchiveError> = None;
 
-        let result = source::format_for(index.kind()).for_each(
+        let result = source::format_for(kind).for_each(
             source::reopen(path)?,
             &want,
             cancel,

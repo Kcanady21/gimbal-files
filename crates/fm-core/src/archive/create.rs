@@ -176,6 +176,21 @@ pub fn free_archive_name(dir: &Path, stem: &str, kind: ArchiveKind) -> PathBuf {
     candidate
 }
 
+/// The first free folder name in `dir`: `photos`, `photos (2)`, … A dangling
+/// symlink counts as taken, like [`free_archive_name`].
+pub fn free_folder_name(dir: &Path, stem: &str) -> PathBuf {
+    let mut candidate = dir.join(stem);
+    let mut number = 2;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        candidate = dir.join(format!("{stem} ({number})"));
+        number += 1;
+        if number > 10_000 {
+            break;
+        }
+    }
+    candidate
+}
+
 fn create_temp(parent: &Path, name: &std::ffi::OsStr) -> Result<(PathBuf, File), ArchiveError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
