@@ -5149,6 +5149,7 @@ impl Process {
                     fm_core::admin::current_uid().ok(),
                     self.focused_admin(window),
                     baobab,
+                    ui.trash_active(),
                 )
             };
             dialogs::show_menu(&ui, "item menu", anchor, &menu, None);

@@ -477,11 +477,25 @@ impl FileOps {
                     request.summary(),
                     report.lines().join(" | ")
                 );
+                let archive = match &request {
+                    Request::Compress { .. } => report
+                        .items
+                        .iter()
+                        .find(|item| {
+                            item.action == fm_core::fileops::Action::Compress
+                                && item.outcome == fm_core::fileops::ItemOutcome::Done
+                        })
+                        .and_then(|item| item.target.clone()),
+                    _ => None,
+                };
                 if let Some(process) = self.process.borrow().upgrade() {
                     process.fileop_finished(current.window, id, &request, &plan, &report);
                     let moved = progress::counts(&report).done > 0;
                     if current.clear_clipboard && moved {
                         process.fileop_clear_clipboard(current.window);
+                    }
+                    if let Some(archive) = archive {
+                        reveal_created_archive(&process, current.window, &archive);
                     }
                 }
                 self.start_next();
@@ -741,6 +755,63 @@ impl FileOps {
     }
 }
 
+/// Select and scroll to a just-written archive, but only when the job's window
+/// still shows the folder it landed in. If the user navigated away, leave the
+/// new selection and scroll position alone.
+fn reveal_created_archive(process: &Rc<Process>, window: WindowId, archive: &Path) {
+    let Some(ui) = process.window(window) else {
+        return;
+    };
+    if ui.focused_folder().as_deref() != archive.parent() {
+        return;
+    }
+    let Some(name) = archive.file_name() else {
+        return;
+    };
+    process.selection_all(window, &[name.to_os_string()]);
+    if ui.reveal_name(name) {
+        return;
+    }
+    // The job finishes before the folder's monitor lists the new file. The
+    // selection is by name and lands when it does; the scroll is retried
+    // briefly, and only while the window still shows that folder.
+    let weak = Rc::downgrade(process);
+    let archive = archive.to_path_buf();
+    let tries = Cell::new(0u32);
+    glib::timeout_add_local(Duration::from_millis(REVEAL_RETRY_MS), move || {
+        let Some(process) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        let Some(ui) = process.window(window) else {
+            return glib::ControlFlow::Break;
+        };
+        if ui.focused_folder().as_deref() != archive.parent() {
+            return glib::ControlFlow::Break;
+        }
+        let Some(name) = archive.file_name() else {
+            return glib::ControlFlow::Break;
+        };
+        if ui.reveal_name(name) {
+            return glib::ControlFlow::Break;
+        }
+        tries.set(tries.get() + 1);
+        if tries.get() >= REVEAL_RETRIES {
+            crate::log!(
+                "fileops",
+                "the new archive {} was not listed in time to scroll to",
+                archive.display()
+            );
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// How often, and how many times, the scroll to a new archive is retried
+/// while the folder's monitor catches up (2 s in all).
+const REVEAL_RETRY_MS: u64 = 100;
+const REVEAL_RETRIES: u32 = 20;
+
 fn request_touches_root(request: &Request, root: &Path) -> bool {
     match request {
         Request::Trash { paths, .. } | Request::DeletePermanent { paths, .. } => {
@@ -753,6 +824,7 @@ fn request_touches_root(request: &Request, root: &Path) -> bool {
         Request::NewFolder { in_folder, .. } | Request::NewFile { in_folder, .. } => {
             in_folder.starts_with(root)
         }
+        Request::Compress { paths, .. } => paths.iter().any(|path| path.starts_with(root)),
         Request::Restore { items } | Request::DeleteSelected { items } => items
             .iter()
             .filter_map(|item| item.original())

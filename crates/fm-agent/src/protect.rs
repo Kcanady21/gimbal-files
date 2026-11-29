@@ -114,6 +114,14 @@ pub fn check_request(
             }
             check_destination(to, resolved)?;
         }
+        Request::Compress { paths, name, .. } => {
+            for path in paths {
+                check_source(path, resolved)?;
+            }
+            if let Some(parent) = paths.first().and_then(|path| path.parent()) {
+                check_destination(&parent.join(name), resolved)?;
+            }
+        }
         Request::Rename { path, name, .. } => {
             check_source(path, resolved)?;
             let parent = path.parent().unwrap_or_else(|| Path::new("/"));

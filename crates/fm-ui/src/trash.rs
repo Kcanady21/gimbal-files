@@ -110,6 +110,7 @@ pub fn route_on_trash_page(command: &str, trash_active: bool) -> PageRoute {
         | "file.copy-to-clipboard"
         | "file.copy"
         | "file.move"
+        | "file.compress"
         | "file.paste"
         | "file.rename"
         | "file.new-folder"
@@ -1565,6 +1566,7 @@ mod tests {
             "file.copy-to-clipboard",
             "file.copy",
             "file.move",
+            "file.compress",
             "file.paste",
             "file.rename",
             "file.new-folder",

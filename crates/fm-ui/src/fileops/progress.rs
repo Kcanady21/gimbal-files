@@ -25,6 +25,7 @@ pub enum OpKind {
     Rename,
     NewFolder,
     NewFile,
+    Compress,
     Restore,
     EmptyTrash,
     DeleteSelected,
@@ -41,6 +42,7 @@ impl OpKind {
             Request::Rename { .. } => OpKind::Rename,
             Request::NewFolder { .. } => OpKind::NewFolder,
             Request::NewFile { .. } => OpKind::NewFile,
+            Request::Compress { .. } => OpKind::Compress,
             Request::Restore { .. } => OpKind::Restore,
             Request::EmptyTrash => OpKind::EmptyTrash,
             Request::DeleteSelected { .. } => OpKind::DeleteSelected,
@@ -57,6 +59,7 @@ impl OpKind {
             OpKind::Rename => "Renaming",
             OpKind::NewFolder => "Creating a folder",
             OpKind::NewFile => "Creating a file",
+            OpKind::Compress => "Compressing",
             OpKind::Restore => "Restoring",
             OpKind::EmptyTrash => "Deleting",
             OpKind::DeleteSelected => "Deleting permanently",
@@ -132,7 +135,7 @@ pub fn counts(report: &Report) -> Counts {
     for item in &report.items {
         match item.outcome {
             ItemOutcome::Done => counts.done += 1,
-            ItemOutcome::Skipped => counts.skipped += 1,
+            ItemOutcome::Skipped | ItemOutcome::SkippedWith(_) => counts.skipped += 1,
             ItemOutcome::Refused(_) => counts.refused += 1,
             ItemOutcome::Failed(_) => counts.failed += 1,
             ItemOutcome::Cancelled => counts.cancelled += 1,
@@ -246,6 +249,27 @@ pub fn summary(request: &Request, report: &Report) -> String {
                 format!("Created 0 of 1 file{}", tail(counts))
             }
         }
+        Request::Compress { paths, .. } => {
+            let name = report
+                .items
+                .iter()
+                .find(|item| item.action == Action::Compress && item.outcome == ItemOutcome::Done)
+                .and_then(|item| item.target.as_deref())
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "the archive".to_string());
+            if counts.done > 0 {
+                format!(
+                    "Compressed {} into {name}{}",
+                    items(paths.len()),
+                    tail(counts)
+                )
+            } else if report.cancelled && counts.cancelled == total {
+                "Compression cancelled".to_string()
+            } else {
+                format!("Compressed 0 items into {name}{}", tail(counts))
+            }
+        }
         Request::Restore { .. } => {
             if counts.not_done() == 0 {
                 format!("Restored {}", items(counts.done))
@@ -323,9 +347,9 @@ pub fn failure_lines(report: &Report) -> Vec<String> {
         .items
         .iter()
         .filter_map(|item| match &item.outcome {
-            ItemOutcome::Failed(reason) | ItemOutcome::Refused(reason) => {
-                Some(format!("{}: {reason}", subject_of(item)))
-            }
+            ItemOutcome::Failed(reason)
+            | ItemOutcome::Refused(reason)
+            | ItemOutcome::SkippedWith(reason) => Some(format!("{}: {reason}", subject_of(item))),
             // An Empty Trash item that disappeared before the checked delete
             // is skipped, not a failure; tell the user why it remains absent.
             ItemOutcome::Skipped
@@ -357,6 +381,7 @@ pub fn undo_summary(plan: &Plan) -> Option<String> {
             Action::Copy
             | Action::NewFolder
             | Action::NewFile
+            | Action::Compress
             | Action::Empty
             | Action::DeleteSelected
             | Action::PermanentDelete => {}
@@ -666,6 +691,49 @@ mod tests {
         assert_eq!(summary(&file, &made), "Created file “empty.txt”");
         assert_eq!(OpKind::from_request(&file), OpKind::NewFile);
         assert_eq!(OpKind::NewFile.verb(), "Creating a file");
+    }
+
+    #[test]
+    fn a_compress_summary_names_the_archive_and_counts_skipped_sources() {
+        let request = Request::Compress {
+            paths: (0..12)
+                .map(|index| std::path::PathBuf::from(format!("/tmp/item{index}.txt")))
+                .collect(),
+            name: "photos.zip".to_string(),
+            kind: fm_core::archive::ArchiveKind::Zip,
+            scope: fm_core::admin::Scope::User,
+        };
+        let report = Report {
+            cancelled: false,
+            items: vec![
+                ItemResult {
+                    action: Action::Compress,
+                    source: std::path::PathBuf::from("/tmp"),
+                    target: Some(std::path::PathBuf::from("/tmp/photos.zip")),
+                    trash: None,
+                    outcome: ItemOutcome::Done,
+                },
+                ItemResult {
+                    action: Action::Compress,
+                    source: std::path::PathBuf::from("/tmp/link"),
+                    target: None,
+                    trash: None,
+                    outcome: ItemOutcome::SkippedWith(
+                        "7z archives cannot store symbolic links".to_string(),
+                    ),
+                },
+            ],
+        };
+        assert_eq!(
+            summary(&request, &report),
+            "Compressed 12 items into photos.zip: 1 skipped"
+        );
+        assert_eq!(
+            failure_lines(&report),
+            ["/tmp/link: 7z archives cannot store symbolic links"]
+        );
+        assert_eq!(OpKind::from_request(&request), OpKind::Compress);
+        assert_eq!(OpKind::Compress.verb(), "Compressing");
     }
 
     #[test]

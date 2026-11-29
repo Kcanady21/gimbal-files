@@ -989,6 +989,146 @@ fn copy_names_add_copy_then_numbers() {
     assert_eq!(copy_name(OsStr::new("a.tar.gz"), 0), "a.tar (copy).gz");
 }
 
+#[test]
+fn compress_names_add_or_replace_one_archive_extension() {
+    use crate::archive::ArchiveKind;
+    let zip = |name| compress_file_name(name, ArchiveKind::Zip);
+    let sevenz = |name| compress_file_name(name, ArchiveKind::SevenZ);
+    let targz = |name| compress_file_name(name, ArchiveKind::TarGz);
+    let tarxz = |name| compress_file_name(name, ArchiveKind::TarXz);
+
+    assert_eq!(zip("photos"), "photos.zip");
+    assert_eq!(zip("photos.zip"), "photos.zip");
+    assert_eq!(zip("photos.ZIP"), "photos.ZIP");
+    assert_eq!(sevenz("photos"), "photos.7z");
+    assert_eq!(sevenz("photos.zip"), "photos.7z");
+    assert_eq!(targz("photos.tar"), "photos.tar.gz");
+    assert_eq!(targz("photos.tar.gz"), "photos.tar.gz");
+    assert_eq!(targz("photos.tgz"), "photos.tar.gz");
+    assert_eq!(tarxz("photos.tar.gz"), "photos.tar.xz");
+    assert_eq!(tarxz("photos"), "photos.tar.xz");
+    assert_eq!(zip("a.tar.bz2"), "a.zip");
+    assert_eq!(zip(" archive "), " archive .zip");
+
+    // An invalid name is left alone so planning refuses it with the ordinary
+    // name error instead of quietly moving the archive into a subfolder.
+    assert_eq!(zip("a/b"), "a/b");
+    assert_eq!(zip(""), "");
+    assert_eq!(zip("."), ".");
+    assert_eq!(zip(".."), "..");
+}
+
+#[test]
+fn compress_default_names_follow_one_item_or_the_parent() {
+    let scratch = Scratch::new("compress-defaults");
+    let file = scratch.join("report.pdf");
+    let folder = scratch.join("photos");
+    write(&file, "report");
+    fs::create_dir(&folder).unwrap();
+    let nested = folder.join("one.jpg");
+    let second = folder.join("two.jpg");
+    write(&nested, "photo");
+    write(&second, "photo");
+
+    assert_eq!(default_compress_stem(&[file]), "report");
+    assert_eq!(
+        default_compress_stem(std::slice::from_ref(&folder)),
+        "photos"
+    );
+    assert_eq!(
+        default_compress_stem(&[nested.clone(), second.clone()]),
+        "photos"
+    );
+
+    let root_file = PathBuf::from("/report.pdf");
+    assert_eq!(default_compress_stem(&[root_file]), "report");
+    assert_eq!(
+        default_compress_stem(&[PathBuf::from("/one"), PathBuf::from("/two")]),
+        "Archive"
+    );
+
+    // A folder is named as it is, dots included; a file loses only the last
+    // extension, or its whole archive extension.
+    let dotted = scratch.join("notes.2026");
+    fs::create_dir(&dotted).unwrap();
+    assert_eq!(default_compress_stem(&[dotted]), "notes.2026");
+    assert_eq!(
+        default_compress_stem(&[PathBuf::from("/tmp/archive.tar.gz")]),
+        "archive"
+    );
+    assert_eq!(
+        default_compress_stem(&[PathBuf::from("/tmp/Photos.ZIP")]),
+        "Photos"
+    );
+}
+
+#[test]
+fn compress_planning_refuses_mixed_parents_admin_and_a_taken_name() {
+    use crate::archive::ArchiveKind;
+    let scratch = Scratch::new("compress-plan");
+    let one = scratch.join("one");
+    let two = scratch.join("sub/two");
+    fs::create_dir(&one).unwrap();
+    fs::create_dir_all(&two).unwrap();
+    write(&one.join("a.txt"), "a");
+    write(&two.join("b.txt"), "b");
+
+    let operations = FileOperations::new();
+    let mixed = operations.plan(&Request::Compress {
+        paths: vec![one.join("a.txt"), two.join("b.txt")],
+        name: "mix.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    });
+    assert_eq!(
+        mixed.problem(),
+        Some("Compress needs every selected item in one folder.")
+    );
+    assert!(mixed.steps().is_empty());
+
+    let admin = operations.plan(&Request::Compress {
+        paths: vec![one.join("a.txt")],
+        name: "admin.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::Admin,
+    });
+    assert_eq!(
+        admin.problem(),
+        Some("Compress isn't available in an administrator tab.")
+    );
+
+    write(&one.join("taken.zip"), "already here");
+    let taken = operations.plan(&Request::Compress {
+        paths: vec![one.join("a.txt")],
+        name: "taken.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    });
+    assert_eq!(taken.steps().len(), 1);
+    assert_eq!(taken.steps()[0].action, Action::Compress);
+    assert_eq!(taken.steps()[0].conflict, Some(Conflict::NameTaken));
+    assert_eq!(
+        taken.steps()[0].target.as_deref(),
+        Some(one.join("taken.zip").as_path())
+    );
+
+    let missing = operations.plan(&Request::Compress {
+        paths: vec![one.join("gone.txt")],
+        name: "gone.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    });
+    assert_eq!(missing.steps()[0].conflict, Some(Conflict::MissingSource));
+
+    let invalid = operations.plan(&Request::Compress {
+        paths: vec![one.join("a.txt")],
+        name: "bad/name.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    });
+    assert_eq!(invalid.steps()[0].conflict, Some(Conflict::InvalidName));
+}
+
 // ---------------------------------------------------------------------------
 // Request mapping
 // ---------------------------------------------------------------------------
@@ -1032,6 +1172,46 @@ fn every_files_command_maps_to_its_request() {
             to: PathBuf::from("/tmp/b"),
         }
     );
+    assert_eq!(
+        request_for(&check(
+            "file.compress",
+            &[("paths", "/tmp/a"), ("paths", "/tmp/c"), ("name", "photos")]
+        ))
+        .unwrap()
+        .unwrap(),
+        Request::Compress {
+            scope: Scope::User,
+            paths: vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/c")],
+            name: "photos.zip".to_string(),
+            kind: crate::archive::ArchiveKind::Zip,
+        }
+    );
+    for (format, kind) in [
+        ("zip", crate::archive::ArchiveKind::Zip),
+        ("7z", crate::archive::ArchiveKind::SevenZ),
+        ("tar.gz", crate::archive::ArchiveKind::TarGz),
+        ("tar.xz", crate::archive::ArchiveKind::TarXz),
+    ] {
+        assert_eq!(
+            request_for(&check(
+                "file.compress",
+                &[
+                    ("paths", "/tmp/a"),
+                    ("name", "photos.tar"),
+                    ("format", format)
+                ]
+            ))
+            .unwrap()
+            .unwrap(),
+            Request::Compress {
+                scope: Scope::User,
+                paths: vec![PathBuf::from("/tmp/a")],
+                name: format!("photos.{}", kind.extension()),
+                kind,
+            },
+            "{format}"
+        );
+    }
     assert_eq!(
         request_for(&check("file.rename", &[("path", "/tmp/a"), ("name", "b")]))
             .unwrap()
@@ -1112,6 +1292,294 @@ fn request_mapping_refuses_unfilled_context_paths() {
 
     let error = request_for(&check("file.new-file", &[("name", "empty.txt")])).unwrap_err();
     assert_eq!(error, RequestError::MissingArgument("in"));
+}
+
+#[test]
+fn compress_writes_archives_that_a1_lists_back() {
+    use crate::archive::{ArchiveKind, ArchiveLimits, list};
+    let scratch = Scratch::new("compress-run");
+    let base = scratch.join("photos");
+    fs::create_dir_all(base.join("sub")).unwrap();
+    write(&base.join("a.txt"), "hello");
+    write(&base.join("sub/b.txt"), "deeper");
+
+    let mut operations = FileOperations::new();
+    for (kind, name) in [
+        (ArchiveKind::Zip, "photos.zip"),
+        (ArchiveKind::TarGz, "photos.tar.gz"),
+    ] {
+        let request = Request::Compress {
+            paths: vec![base.join("a.txt"), base.join("sub")],
+            name: name.to_string(),
+            kind,
+            scope: Scope::User,
+        };
+        let plan = operations.plan(&request);
+        assert!(plan.problem().is_none(), "{:?}", plan.problem());
+        assert!(plan.steps()[0].conflict.is_none());
+        let report = run(
+            &mut operations,
+            &request,
+            &Decisions::new(Vec::new()),
+            &gio::Cancellable::new(),
+        );
+        assert!(report.all_succeeded(), "{:?}", report.lines());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].action, Action::Compress);
+
+        let dest = base.join(name);
+        assert_eq!(report.items[0].target.as_deref(), Some(dest.as_path()));
+        let index = list(&dest, &ArchiveLimits::default(), &|| false).unwrap();
+        assert_eq!(
+            index.entry(Path::new("a.txt")).map(|entry| entry.size),
+            Some(5),
+            "{name}"
+        );
+        assert_eq!(
+            index.entry(Path::new("sub/b.txt")).map(|entry| entry.size),
+            Some(6),
+            "{name}"
+        );
+    }
+    assert_eq!(operations.undo_len(), 2);
+}
+
+#[test]
+fn a_conflicted_compress_plan_never_writes_through_the_conflict() {
+    use crate::archive::ArchiveKind;
+    let scratch = Scratch::new("compress-conflict-run");
+    let base = scratch.join("docs");
+    fs::create_dir(&base).unwrap();
+    write(&base.join("a.txt"), "hello");
+    write(&base.join("taken.zip"), "keep me");
+
+    let mut operations = FileOperations::new();
+    let request = Request::Compress {
+        paths: vec![base.join("a.txt")],
+        name: "taken.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    };
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert_eq!(
+        report.items[0].outcome,
+        ItemOutcome::Refused("the name is taken".to_string())
+    );
+    assert_eq!(read(&base.join("taken.zip")), "keep me");
+    assert_eq!(operations.undo_len(), 0);
+}
+
+#[test]
+fn a_cancelled_compress_leaves_no_archive_or_temp_file() {
+    use crate::archive::ArchiveKind;
+    let scratch = Scratch::new("compress-cancel");
+    let base = scratch.join("big");
+    fs::create_dir(&base).unwrap();
+
+    // Random bytes do not compress quickly, so the cancel below lands while
+    // the writer is running rather than before it starts.
+    let mut bytes = vec![0u8; 16 << 20];
+    let mut state = 0x1234_5678u32;
+    for byte in &mut bytes {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    fs::write(base.join("random.bin"), &bytes).unwrap();
+
+    let request = Request::Compress {
+        paths: vec![base.join("random.bin")],
+        name: "random.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    };
+    let plan = FileOperations::new().plan(&request);
+    let cancellable = gio::Cancellable::new();
+    let from_thread = cancellable.clone();
+    let cancelled = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        from_thread.cancel();
+    });
+
+    let mut operations = FileOperations::new();
+    let report = operations
+        .execute(&plan, &Decisions::new(Vec::new()), &cancellable, |_| {})
+        .unwrap();
+    cancelled.join().unwrap();
+
+    assert!(report.cancelled);
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| item.outcome == ItemOutcome::Cancelled)
+    );
+    assert!(!base.join("random.zip").exists());
+    for entry in fs::read_dir(&base).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().contains("gimbal-part"),
+            "temp archive left: {name:?}"
+        );
+    }
+}
+
+#[test]
+fn compress_undo_is_refused_after_the_archive_changed() {
+    use crate::archive::ArchiveKind;
+    let scratch = Scratch::new("compress-undo-changed");
+    let base = scratch.join("docs");
+    fs::create_dir(&base).unwrap();
+    write(&base.join("a.txt"), "hello");
+
+    let mut operations = FileOperations::new();
+    let request = Request::Compress {
+        paths: vec![base.join("a.txt")],
+        name: "docs.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    };
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded());
+
+    let fresh = operations.plan(&Request::Undo);
+    assert_eq!(fresh.steps()[0].action, Action::Trash);
+    assert!(fresh.steps()[0].conflict.is_none());
+
+    write(&base.join("docs.zip"), "no longer the archive");
+    let changed = operations.plan(&Request::Undo);
+    assert_eq!(changed.steps()[0].conflict, Some(Conflict::Changed));
+}
+
+const COMPRESS_CHILD_ENV: &str = "GIMBAL_P2BE_COMPRESS_CHILD";
+static COMPRESS_CHILD_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn real_trash_entries() -> Vec<(String, String)> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME is set")).join(".local/share")
+        });
+    let trash = data.join("Trash");
+    let mut entries = Vec::new();
+    for subdirectory in ["info", "files"] {
+        let mut names: Vec<String> = fs::read_dir(trash.join(subdirectory))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        entries.extend(
+            names
+                .into_iter()
+                .map(|name| (subdirectory.to_string(), name)),
+        );
+    }
+    entries
+}
+
+/// GIO refuses to trash anything on `/tmp`, and a test must never touch the
+/// real Trash. Re-run one ignored test as a child whose XDG_DATA_HOME and
+/// scratch folder both sit under `~/.cache/gimbal-tests`.
+#[test]
+fn compress_undo_trashes_the_archive_in_a_scratch_trash() {
+    let before = real_trash_entries();
+    let number = COMPRESS_CHILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let base = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"))
+        .join(".cache/gimbal-tests")
+        .join(format!("p2be-compress-{}-{number}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("data")).unwrap();
+    fs::create_dir_all(base.join("scratch")).unwrap();
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fileops::tests::child_compress_undo",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(COMPRESS_CHILD_ENV, "1")
+        .env("GIO_USE_VFS", "local")
+        .env("XDG_DATA_HOME", base.join("data"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = fs::remove_dir_all(&base);
+    let _ = fs::remove_dir(base.parent().unwrap());
+
+    assert!(
+        output.status.success(),
+        "child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    assert_eq!(
+        before,
+        real_trash_entries(),
+        "Kyle's real Trash changed during the compress undo test"
+    );
+}
+
+#[test]
+#[ignore]
+fn child_compress_undo() {
+    use crate::archive::ArchiveKind;
+    assert_eq!(
+        std::env::var(COMPRESS_CHILD_ENV).ok().as_deref(),
+        Some("1"),
+        "this test only runs as a child of its parent"
+    );
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME is set"));
+    let base = data
+        .parent()
+        .expect("XDG_DATA_HOME points inside the harness");
+    let scratch = base.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    write(&scratch.join("a.txt"), "hello");
+    write(&scratch.join("b.txt"), "world");
+
+    let mut operations = FileOperations::new();
+    let request = Request::Compress {
+        paths: vec![scratch.join("a.txt"), scratch.join("b.txt")],
+        name: "pair.zip".to_string(),
+        kind: ArchiveKind::Zip,
+        scope: Scope::User,
+    };
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    let archive = scratch.join("pair.zip");
+    assert!(archive.is_file());
+
+    let undo = operations.plan(&Request::Undo);
+    assert_eq!(undo.steps()[0].action, Action::Trash);
+    assert!(undo.steps()[0].conflict.is_none());
+    let report = run(
+        &mut operations,
+        &Request::Undo,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(!archive.exists());
+    let trashed = fs::read_dir(data.join("Trash/files")).unwrap().count();
+    assert_eq!(trashed, 1, "the archive is in the scratch Trash");
 }
 
 // ---------------------------------------------------------------------------

@@ -13,6 +13,8 @@ const SORT_BY: &[&str] = &["name", "modified", "size", "type", "created"];
 const SORT_ORDER: &[&str] = &["ascending", "descending"];
 const SORT_SCOPE: &[&str] = &["folder", "global"];
 const VIEW_MODES: &[&str] = &["grid", "list"];
+/// The archive formats Compress… offers, in menu order. ZIP is the default.
+const COMPRESS_FORMATS: &[&str] = &["zip", "7z", "tar.gz", "tar.xz"];
 const TITLE_BARS: &[&str] = &["gimbal", "desktop"];
 
 const PATH_FROM_CURRENT_FOLDER: ArgSpec = ArgSpec {
@@ -431,6 +433,24 @@ pub const COMMANDS: &[CommandSpec] = &[
         effect: Effect::Files,
         undo: true,
         arguments: &[PATHS_FROM_SELECTION, REQUIRED_DESTINATION],
+    },
+    // P2be: pack the selection into a new archive beside it. ZIP is the
+    // default; the required `name` keeps it off the hotkey list.
+    CommandSpec {
+        name: "file.compress",
+        summary: "Compress the selected items into a new archive.",
+        effect: Effect::Files,
+        undo: true,
+        arguments: &[
+            PATHS_FROM_SELECTION,
+            REQUIRED_NAME,
+            ArgSpec {
+                name: "format",
+                kind: ArgKind::Choice(COMPRESS_FORMATS),
+                presence: Presence::Optional,
+                default: Some("zip"),
+            },
+        ],
     },
     CommandSpec {
         name: "file.rename",
@@ -1136,6 +1156,34 @@ mod tests {
         assert!(!toggle.undo);
         assert!(toggle.arguments.is_empty());
         assert!(!toggle.summary.is_empty());
+    }
+
+    #[test]
+    fn compress_is_a_files_command_defaulting_to_zip_and_has_no_hotkey() {
+        let spec = drive_command("file.compress");
+        assert_eq!(spec.effect, Effect::Files);
+        assert!(spec.undo);
+        assert_eq!(spec.arguments.len(), 3);
+        assert_eq!(spec.arguments[0].name, "paths");
+        assert!(matches!(spec.arguments[0].kind, ArgKind::Paths));
+        assert!(matches!(
+            spec.arguments[0].presence,
+            Presence::Context(ContextSource::Selection)
+        ));
+        assert_eq!(spec.arguments[1].name, "name");
+        assert!(matches!(spec.arguments[1].kind, ArgKind::Text));
+        assert!(matches!(spec.arguments[1].presence, Presence::Required));
+        assert_eq!(spec.arguments[2].name, "format");
+        assert!(matches!(
+            spec.arguments[2].kind,
+            ArgKind::Choice(COMPRESS_FORMATS)
+        ));
+        assert!(matches!(spec.arguments[2].presence, Presence::Optional));
+        assert_eq!(spec.arguments[2].default, Some("zip"));
+        assert!(!is_bindable("file.compress"));
+        for caller in [Caller::Ui, Caller::Hotkey, Caller::Cli, Caller::Agent] {
+            assert!(caller_allowed(spec.name, spec.effect, caller));
+        }
     }
 
     #[test]

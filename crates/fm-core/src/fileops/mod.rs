@@ -30,6 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use gio::prelude::*;
 
 use crate::admin::{Scope, gfile};
+use crate::archive::{ArchiveKind, CompressionLevel, CreateOptions};
 use crate::command::{CheckedCommand, Outcome, Value};
 
 pub use trash::{
@@ -88,6 +89,14 @@ pub enum Request {
         in_folder: PathBuf,
         scope: Scope,
     },
+    /// Pack the selected paths into a new archive beside them. The name carries
+    /// the format's extension, and `kind` is one A1 can create.
+    Compress {
+        paths: Vec<PathBuf>,
+        name: String,
+        kind: ArchiveKind,
+        scope: Scope,
+    },
     /// Permanently delete native paths. The UI only builds this after its
     /// irreversible-operation confirmation.
     DeletePermanent {
@@ -135,6 +144,9 @@ impl Request {
             } => {
                 format!("create file {name} in {}", in_folder.display())
             }
+            Request::Compress { paths, name, .. } => {
+                format!("compress {} item(s) into {name}", paths.len())
+            }
             Request::DeletePermanent { paths, .. } => {
                 format!("permanently delete {} item(s)", paths.len())
             }
@@ -161,6 +173,7 @@ impl Request {
             | Request::Rename { scope, .. }
             | Request::NewFolder { scope, .. }
             | Request::NewFile { scope, .. }
+            | Request::Compress { scope, .. }
             | Request::DeletePermanent { scope, .. } => *scope,
             Request::Copy { scope, .. } | Request::Move { scope, .. } => *scope,
             Request::Restore { .. }
@@ -188,6 +201,7 @@ impl Request {
             | Request::Rename { scope: source, .. }
             | Request::NewFolder { scope: source, .. }
             | Request::NewFile { scope: source, .. }
+            | Request::Compress { scope: source, .. }
             | Request::DeletePermanent { scope: source, .. } => {
                 *source = scope;
             }
@@ -289,6 +303,21 @@ pub fn request_for(command: &CheckedCommand) -> Result<Option<Request>, RequestE
             in_folder: path("in")?,
             scope: Scope::User,
         },
+        "file.compress" => {
+            let kind = match command.get("format") {
+                Some(Value::Choice("7z")) => ArchiveKind::SevenZ,
+                Some(Value::Choice("tar.gz")) => ArchiveKind::TarGz,
+                Some(Value::Choice("tar.xz")) => ArchiveKind::TarXz,
+                _ => ArchiveKind::Zip,
+            };
+            let name = compress_file_name(&text("name")?, kind);
+            Request::Compress {
+                paths: paths()?,
+                name,
+                kind,
+                scope: Scope::User,
+            }
+        }
         "trash.restore" => Request::Restore {
             items: trash_items()?,
         },
@@ -316,6 +345,87 @@ pub fn is_valid_name(name: &str) -> bool {
         && name != ".."
         && !name.contains('/')
         && !name.contains('\0')
+}
+
+/// Archive extensions a typed name may already carry. The longest compound
+/// forms come first, so `photos.tar.gz` loses the whole suffix rather than
+/// only `.gz`.
+const ARCHIVE_EXTENSIONS: &[&str] = &[
+    "tar.bz2", "tar.zst", "tar.gz", "tar.xz", "tbz2", "tzst", "tgz", "txz", "tar", "zip", "7z",
+];
+
+/// The file name a compress request writes, with exactly one archive
+/// extension.
+///
+/// A name that already ends in the chosen format's extension is left alone
+/// (`a.zip` stays `a.zip`). A name that ends in another archive extension has
+/// that extension replaced (`photos.tar` with tar.gz becomes
+/// `photos.tar.gz`, and `photos.zip` with 7z becomes `photos.7z`) instead of
+/// doubling it. An invalid name is returned untouched so planning can refuse
+/// it with the normal name error.
+pub fn compress_file_name(name: &str, kind: ArchiveKind) -> String {
+    if !is_valid_name(name) {
+        return name.to_string();
+    }
+
+    let extension = kind.extension();
+    let own = format!(".{extension}");
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(&own) {
+        return name.to_string();
+    }
+
+    let stem = ARCHIVE_EXTENSIONS
+        .iter()
+        .find_map(|candidate| {
+            let suffix = format!(".{candidate}");
+            (lower.len() > suffix.len() && lower.ends_with(&suffix))
+                .then(|| &name[..name.len() - suffix.len()])
+        })
+        .unwrap_or(name);
+    format!("{stem}.{extension}")
+}
+
+/// The default name stem for a Compress… selection.
+///
+/// One item uses its own name without the last extension, or without its
+/// whole archive extension (`photos/` becomes `photos`, `report.pdf` becomes
+/// `report`, `a.tar.gz` becomes `a`). Several items use the shared
+/// parent folder's name, or `Archive` when that has none (the root, or a path
+/// with no parent).
+pub fn default_compress_stem(paths: &[PathBuf]) -> String {
+    if let [path] = paths {
+        let is_folder = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
+        if is_folder {
+            return path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Archive".to_string());
+        }
+        // An archive loses its whole archive extension (`a.tar.gz` → `a`), so
+        // the suggestion is never `a.tar.zip`.
+        if let Some(name) = path.file_name().map(|name| name.to_string_lossy()) {
+            let lower = name.to_ascii_lowercase();
+            let archive_stem = ARCHIVE_EXTENSIONS.iter().find_map(|extension| {
+                let suffix = format!(".{extension}");
+                (lower.len() > suffix.len() && lower.ends_with(&suffix))
+                    .then(|| name[..name.len() - suffix.len()].to_string())
+            });
+            if let Some(stem) = archive_stem {
+                return stem;
+            }
+        }
+        if let Some(stem) = path.file_stem() {
+            return stem.to_string_lossy().into_owned();
+        }
+    }
+
+    paths
+        .first()
+        .and_then(|path| path.parent())
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Archive".to_string())
 }
 
 /// The `n`th `KeepBoth` name: `name (copy).ext`, then `name (copy 2).ext`.
@@ -374,6 +484,7 @@ pub enum Action {
     Rename,
     NewFolder,
     NewFile,
+    Compress,
     Restore,
     Empty,
     /// Permanent deletion of one selected Trash item. It is a different
@@ -393,6 +504,7 @@ impl Action {
             Action::Rename => "rename",
             Action::NewFolder => "new-folder",
             Action::NewFile => "new-file",
+            Action::Compress => "compress",
             Action::Restore => "restore",
             Action::Empty => "delete",
             Action::DeleteSelected => "delete selected",
@@ -408,6 +520,7 @@ impl Action {
             Action::Rename => "renamed",
             Action::NewFolder => "created",
             Action::NewFile => "created",
+            Action::Compress => "compressed",
             Action::Restore => "restored",
             Action::Empty => "deleted",
             Action::DeleteSelected => "deleted",
@@ -880,6 +993,9 @@ pub struct Progress {
 pub enum ItemOutcome {
     Done,
     Skipped,
+    /// A source A1 left out of a new archive, with its reason. It counts as
+    /// skipped, but the details dialog can still say why.
+    SkippedWith(String),
     Refused(String),
     Failed(String),
     Cancelled,
@@ -910,6 +1026,7 @@ impl ItemResult {
         match &self.outcome {
             ItemOutcome::Done => format!("{} {subject}", self.action.past()),
             ItemOutcome::Skipped => format!("skipped {subject}"),
+            ItemOutcome::SkippedWith(reason) => format!("skipped {subject}: {reason}"),
             ItemOutcome::Refused(reason) => format!("refused {subject}: {reason}"),
             ItemOutcome::Failed(reason) => format!("failed {subject}: {reason}"),
             ItemOutcome::Cancelled => format!("cancelled {subject}"),
@@ -933,10 +1050,12 @@ impl Report {
     /// Whether every item that was attempted succeeded.
     pub fn all_succeeded(&self) -> bool {
         !self.cancelled
-            && self
-                .items
-                .iter()
-                .all(|item| matches!(item.outcome, ItemOutcome::Done | ItemOutcome::Skipped))
+            && self.items.iter().all(|item| {
+                matches!(
+                    item.outcome,
+                    ItemOutcome::Done | ItemOutcome::Skipped | ItemOutcome::SkippedWith(_)
+                )
+            })
     }
 }
 
@@ -1042,6 +1161,13 @@ enum RecordKind {
     NewFolder {
         path: PathBuf,
     },
+    /// One archive a Compress… wrote. Undo trashes it only while its size and
+    /// modification time are the ones recorded here.
+    Compress {
+        archive: PathBuf,
+        size: u64,
+        modified: Option<SystemTime>,
+    },
     Restore {
         items: Vec<Restored>,
         replaced: Vec<Trashed>,
@@ -1062,7 +1188,9 @@ impl RecordKind {
             RecordKind::Copy { copies, replaced } => copies.is_empty() && replaced.is_empty(),
             RecordKind::Move { pairs, replaced } => pairs.is_empty() && replaced.is_empty(),
             RecordKind::Restore { items, replaced } => items.is_empty() && replaced.is_empty(),
-            RecordKind::Rename { .. } | RecordKind::NewFolder { .. } => false,
+            RecordKind::Rename { .. }
+            | RecordKind::NewFolder { .. }
+            | RecordKind::Compress { .. } => false,
         }
     }
 
@@ -1106,7 +1234,9 @@ impl RecordKind {
             RecordKind::Copy { replaced, .. } => replaced.retain(is_live),
             RecordKind::Move { replaced, .. } => replaced.retain(is_live),
             RecordKind::Restore { replaced, .. } => replaced.retain(is_live),
-            RecordKind::Rename { .. } | RecordKind::NewFolder { .. } => {}
+            RecordKind::Rename { .. }
+            | RecordKind::NewFolder { .. }
+            | RecordKind::Compress { .. } => {}
         }
     }
 }
@@ -1193,6 +1323,12 @@ impl FileOperations {
                 in_folder,
                 scope,
             } => plan_new_file(name, in_folder, *scope),
+            Request::Compress {
+                paths,
+                name,
+                kind,
+                scope,
+            } => plan_compress(paths, name, *kind, *scope),
             Request::DeletePermanent { paths, scope } => plan_delete_permanent(paths, *scope),
             Request::Restore { items } => plan_restore(self.trash.as_ref(), items),
             Request::EmptyTrash => plan_empty(self.trash.as_ref()),
@@ -1471,6 +1607,107 @@ impl FileOperations {
                 continue;
             }
 
+            if step.action == Action::Compress {
+                if let Some(conflict) = step.conflict {
+                    report.items.push(result(
+                        step,
+                        step.target.clone(),
+                        ItemOutcome::Refused(conflict.text().to_string()),
+                    ));
+                    reporter.item_finished();
+                    continue;
+                }
+                let Some(target) = step.target.clone() else {
+                    report
+                        .items
+                        .push(failed_result(step, "the plan has no destination"));
+                    reporter.item_finished();
+                    continue;
+                };
+                let (paths, kind) = match &plan.request {
+                    Request::Compress { paths, kind, .. } => (paths.clone(), *kind),
+                    _ => {
+                        report
+                            .items
+                            .push(failed_result(step, "this is not a compress plan"));
+                        reporter.item_finished();
+                        continue;
+                    }
+                };
+                let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+                let cancel = || cancellable.is_cancelled();
+                let created = {
+                    let mut archive_progress = |update: crate::archive::Progress| {
+                        reporter.items_done = update.entries_done;
+                        reporter.items_total = update.entries_total;
+                        reporter.bytes_done = update.bytes_done;
+                        reporter.bytes_total = update.bytes_total;
+                        reporter.report();
+                    };
+                    crate::archive::create(
+                        kind,
+                        &paths,
+                        parent,
+                        &target,
+                        CreateOptions {
+                            level: CompressionLevel::Default,
+                        },
+                        &cancel,
+                        &mut archive_progress,
+                    )
+                };
+
+                match created {
+                    Ok(created) => {
+                        for skipped in &created.skipped {
+                            report.items.push(ItemResult {
+                                action: Action::Compress,
+                                source: skipped.path.clone(),
+                                target: None,
+                                trash: None,
+                                outcome: ItemOutcome::SkippedWith(skipped.reason.clone()),
+                            });
+                        }
+                        let metadata = fs::metadata(&created.path).ok();
+                        builder.archive = Some(CompressedArchive {
+                            path: created.path.clone(),
+                            size: metadata
+                                .as_ref()
+                                .map(|metadata| metadata.len())
+                                .unwrap_or(0),
+                            modified: metadata.and_then(|metadata| metadata.modified().ok()),
+                        });
+                        reporter.items_done = reporter.items_total;
+                        reporter.bytes_done = reporter.bytes_total.unwrap_or(created.bytes);
+                        reporter.report();
+                        report.items.push(done_result(step, Some(created.path)));
+                    }
+                    Err(crate::archive::ArchiveError::Cancelled) => {
+                        report.cancelled = true;
+                        report
+                            .items
+                            .push(result(step, Some(target), ItemOutcome::Cancelled));
+                        reporter.item_finished();
+                    }
+                    Err(error) => {
+                        report.items.push(result(
+                            step,
+                            Some(target),
+                            ItemOutcome::Failed(error.to_string()),
+                        ));
+                        reporter.item_finished();
+                    }
+                }
+                log_event(
+                    &report
+                        .items
+                        .last()
+                        .map(ItemResult::line)
+                        .unwrap_or_default(),
+                );
+                continue;
+            }
+
             let Some(source) = step.source.clone() else {
                 report
                     .items
@@ -1651,6 +1888,7 @@ impl FileOperations {
                     builder.new_folder = Some(target.clone());
                 }),
                 Action::Trash
+                | Action::Compress
                 | Action::Restore
                 | Action::Empty
                 | Action::DeleteSelected
@@ -2027,6 +2265,73 @@ fn plan_trash(paths: &[PathBuf], scope: Scope) -> Plan {
             scope,
         },
         steps,
+        undo: None,
+        problem: None,
+        scope,
+        target_scope: scope,
+    }
+}
+
+fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope) -> Plan {
+    let request = Request::Compress {
+        paths: paths.to_vec(),
+        name: name.to_string(),
+        kind,
+        scope,
+    };
+    let empty = |problem: String| Plan {
+        request: request.clone(),
+        steps: Vec::new(),
+        undo: None,
+        problem: Some(problem),
+        scope,
+        target_scope: scope,
+    };
+
+    if scope == Scope::Admin {
+        return empty("Compress isn't available in an administrator tab.".to_string());
+    }
+    if !kind.can_create() {
+        return empty(format!("Gimbal can't create {} archives.", kind.label()));
+    }
+
+    let unique = unique_paths(paths);
+    let Some(first) = unique.first() else {
+        return empty("Nothing was selected to compress.".to_string());
+    };
+    let Some(parent) = first.parent().map(Path::to_path_buf) else {
+        return empty("The selected items have no folder to compress into.".to_string());
+    };
+    if unique
+        .iter()
+        .any(|path| path.parent() != Some(parent.as_path()))
+    {
+        return empty("Compress needs every selected item in one folder.".to_string());
+    }
+
+    let target = parent.join(name);
+    let conflict = if !is_valid_name(name) {
+        Some(Conflict::InvalidName)
+    } else if !path_facts(&parent, scope).is_dir {
+        Some(Conflict::MissingDestination)
+    } else if unique.iter().any(|path| !path_exists(path, scope)) {
+        Some(Conflict::MissingSource)
+    } else if path_exists(&target, scope) {
+        Some(Conflict::NameTaken)
+    } else {
+        None
+    };
+
+    Plan {
+        request,
+        steps: vec![Step {
+            action: Action::Compress,
+            source: Some(parent),
+            target: Some(target),
+            conflict,
+            keep_both: false,
+            trash: None,
+        }],
         undo: None,
         problem: None,
         scope,
@@ -2566,6 +2871,34 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
                     trash: None,
                 });
             }
+            RecordKind::Compress {
+                archive,
+                size,
+                modified,
+            } => {
+                let conflict = match fs::symlink_metadata(archive) {
+                    Err(_) => Some(Conflict::MissingSource),
+                    Ok(metadata) => {
+                        let changed =
+                            metadata.len() != *size || metadata.modified().ok() != *modified;
+                        if changed {
+                            Some(Conflict::Changed)
+                        } else if record.target_scope == Scope::Admin {
+                            Some(Conflict::NoAdminTrash)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                steps.push(Step {
+                    action: Action::Trash,
+                    source: Some(archive.clone()),
+                    target: None,
+                    conflict,
+                    keep_both: false,
+                    trash: None,
+                });
+            }
             RecordKind::Restore { items, replaced } => {
                 let mut freed = HashSet::new();
                 for restored in items {
@@ -2646,6 +2979,12 @@ fn restore_step(trashed: &Trashed, freed: &HashSet<PathBuf>) -> Step {
 // Doing it through GIO
 // ---------------------------------------------------------------------------
 
+struct CompressedArchive {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
 #[derive(Default)]
 struct RecordBuilder {
     trashed: Vec<Trashed>,
@@ -2654,6 +2993,7 @@ struct RecordBuilder {
     replaced: Vec<Trashed>,
     rename: Option<(PathBuf, PathBuf)>,
     new_folder: Option<PathBuf>,
+    archive: Option<CompressedArchive>,
     restored: Vec<Restored>,
 }
 
@@ -2687,6 +3027,14 @@ impl RecordBuilder {
             Request::NewFolder { .. } => RecordKind::NewFolder {
                 path: self.new_folder?,
             },
+            Request::Compress { .. } => {
+                let archive = self.archive?;
+                RecordKind::Compress {
+                    archive: archive.path,
+                    size: archive.size,
+                    modified: archive.modified,
+                }
+            }
             Request::Restore { .. } if !self.restored.is_empty() || !self.replaced.is_empty() => {
                 RecordKind::Restore {
                     items: self.restored,

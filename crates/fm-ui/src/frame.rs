@@ -578,6 +578,11 @@ impl WindowUi {
         self.content.listed_names()
     }
 
+    /// Scroll one just-created name into view on the visible folder page.
+    pub fn reveal_name(&self, name: &std::ffi::OsStr) -> bool {
+        self.content.reveal_name(name)
+    }
+
     pub fn focused_folder(&self) -> Option<PathBuf> {
         self.workspace_window()
             .and_then(|window| window.tab(window.focused_tab).map(|tab| tab.folder.clone()))

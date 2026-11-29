@@ -1015,6 +1015,16 @@ impl SplitView {
             .unwrap_or_default()
     }
 
+    /// Scroll one name into view in the focused tile.
+    pub fn reveal_name(&self, name: &std::ffi::OsStr) -> bool {
+        let Some(id) = self.inner.focused.get() else {
+            return false;
+        };
+        self.inner
+            .view_of(id)
+            .is_some_and(|view| view.reveal_name(name))
+    }
+
     pub fn refresh_sort(&self, folder: Option<&Path>) {
         let Some(process) = self.inner.process.upgrade() else {
             return;

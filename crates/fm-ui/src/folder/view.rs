@@ -2861,6 +2861,16 @@ impl FolderView {
         self.size_gen.set(self.size_gen.get() + 1);
     }
 
+    /// Scroll one listed name into view. Returns false when the folder no
+    /// longer lists it, which is the "the user navigated away" case.
+    pub fn reveal_name(&self, name: &std::ffi::OsStr) -> bool {
+        let Some(position) = self.position_of_name(&name.to_os_string()) else {
+            return false;
+        };
+        self.scroll_to_item(position);
+        true
+    }
+
     pub fn listed_names(&self) -> Vec<OsString> {
         (0..self.selection.n_items())
             .filter_map(|position| {

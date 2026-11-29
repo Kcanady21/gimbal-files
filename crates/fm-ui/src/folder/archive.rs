@@ -215,7 +215,7 @@ pub fn route(command: &str) -> Route {
     match command {
         // Never edit in place.
         "file.trash" | "file.rename" | "file.new-folder" | "file.new-file" | "file.cut"
-        | "file.move" | "file.paste" => Route::Refuse(READ_ONLY),
+        | "file.move" | "file.compress" | "file.paste" => Route::Refuse(READ_ONLY),
         // Getting things out is A3.
         "file.copy" | "file.copy-to-clipboard" => Route::Refuse(EXTRACT_LATER),
         // A1's index can answer a name match, but the search page is built
@@ -435,6 +435,7 @@ mod tests {
             "file.new-file",
             "file.cut",
             "file.move",
+            "file.compress",
             "file.paste",
         ] {
             assert_eq!(route(command), Route::Refuse(READ_ONLY), "{command}");

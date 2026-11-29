@@ -275,6 +275,22 @@ impl Content {
         self.folder.listed_names()
     }
 
+    /// Scroll one just-created name into view on the visible folder page. A
+    /// split view asks its focused tile. Trash and search pages have no
+    /// folder row, so they answer false.
+    pub fn reveal_name(&self, name: &std::ffi::OsStr) -> bool {
+        if self.trash_active.get() || self.search_active.get() {
+            return false;
+        }
+        if self.on_split_page() {
+            return self.split.reveal_name(name);
+        }
+        if self.stack.visible_child_name().as_deref() != Some("folder") {
+            return false;
+        }
+        self.folder.reveal_name(name)
+    }
+
     /// Re-read every administrator folder view in this window: the single
     /// view and each split tile. Returns how many were re-read.
     pub fn reload_admin(&self) -> usize {

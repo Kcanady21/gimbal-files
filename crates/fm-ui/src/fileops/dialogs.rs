@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use fm_core::archive::{ArchiveKind, free_archive_name};
 use fm_core::command::{Caller, Invocation};
-use fm_core::fileops::Decision;
+use fm_core::fileops::{Decision, compress_file_name, default_compress_stem, is_valid_name};
 use gtk::{gdk, gio, glib};
 
 use crate::fileops::conflict::ConflictFlow;
@@ -128,6 +129,7 @@ fn run_action(ui: &Rc<WindowUi>, anchor: &gtk::Widget, item: &MenuItem, at: Opti
         MenuAction::Rename { path } => open_rename(ui, anchor, path),
         MenuAction::NewFolder { folder } => open_new_folder(ui, anchor, folder, at),
         MenuAction::NewFile { folder } => open_new_file(ui, anchor, folder, at),
+        MenuAction::Compress { paths } => open_compress(ui, anchor, paths, at),
         MenuAction::ChooseFolder { command, paths } => {
             choose_folder(ui, command, paths);
         }
@@ -355,6 +357,202 @@ fn dispatch_new_name(ui: &Rc<WindowUi>, folder: &str, name: String, kind: NameKi
             ],
         ),
     );
+}
+
+/// "Compress…": a name, a format, and a collision note. ZIP is always the
+/// initial format; the choice is deliberately not remembered between uses.
+fn open_compress(
+    ui: &Rc<WindowUi>,
+    anchor: &gtk::Widget,
+    paths: &[PathBuf],
+    at: Option<(f64, f64)>,
+) {
+    let Some(parent) = paths.first().and_then(|path| path.parent()) else {
+        ui.show_summary("These items have no folder to compress into.", None);
+        return;
+    };
+    let parent = parent.to_path_buf();
+    let stem = default_compress_stem(paths);
+    let suggested = free_archive_name(&parent, &stem, ArchiveKind::Zip);
+    let suggested_name = suggested
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{stem}.zip"));
+    let suggested_stem = suggested_name
+        .chars()
+        .count()
+        .saturating_sub(ArchiveKind::Zip.extension().chars().count() + 1);
+
+    let popover = popover_at(anchor, at);
+    let box_ = vbox(&["gl-menu"]);
+    let entry = gtk::Entry::new();
+    entry.set_text(&suggested_name);
+    entry.set_placeholder_text(Some("Archive name"));
+    box_.append(&entry);
+
+    let format_row = hbox(&["gl-menu-item"]);
+    let format_label = gtk::Label::builder()
+        .label("Format")
+        .halign(gtk::Align::Start)
+        .hexpand(true)
+        .build();
+    let format_button = gtk::MenuButton::new();
+    format_button.add_css_class("gl-menu-item");
+    format_button.set_label("ZIP");
+    let format_popover = gtk::Popover::new();
+    let format_menu = vbox(&["gl-menu"]);
+    format_popover.set_child(Some(&format_menu));
+    format_button.set_popover(Some(&format_popover));
+    format_row.append(&format_label);
+    format_row.append(&format_button);
+    box_.append(&format_row);
+
+    let note = gtk::Label::builder()
+        .halign(gtk::Align::Start)
+        .wrap(true)
+        .xalign(0.0)
+        .visible(false)
+        .build();
+    note.add_css_class("dim-label");
+    box_.append(&note);
+
+    let row = hbox(&[]);
+    let cancel = gtk::Button::with_label("Cancel");
+    cancel.add_css_class("gl-menu-item");
+    let popover_cancel = popover.clone();
+    cancel.connect_clicked(move |_| take_down(&popover_cancel));
+
+    let compress = gtk::Button::with_label("Compress");
+    compress.add_css_class("gl-menu-item");
+    row.append(&cancel);
+    row.append(&compress);
+    box_.append(&row);
+    popover.set_child(Some(&box_));
+
+    let format = Rc::new(std::cell::Cell::new(ArchiveKind::Zip));
+    let update: Rc<dyn Fn()> = {
+        let entry = entry.clone();
+        let note = note.clone();
+        let compress = compress.clone();
+        let parent = parent.clone();
+        let format = format.clone();
+        Rc::new(move || {
+            let text = entry.text().trim().to_string();
+            let kind = format.get();
+            let final_name = compress_file_name(&text, kind);
+            let problem = if text.is_empty() {
+                Some("Enter a name.".to_string())
+            } else if !is_valid_name(&final_name) {
+                Some("That name can't be used.".to_string())
+            } else if std::fs::symlink_metadata(parent.join(&final_name)).is_ok() {
+                Some(format!("{final_name} already exists"))
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                note.set_text(&problem);
+                note.set_visible(true);
+                compress.set_sensitive(false);
+            } else {
+                note.set_text("");
+                note.set_visible(false);
+                compress.set_sensitive(true);
+            }
+        })
+    };
+    entry.connect_changed({
+        let update = update.clone();
+        move |_| update()
+    });
+    update();
+
+    for (kind, label) in [
+        (ArchiveKind::Zip, "ZIP"),
+        (ArchiveKind::SevenZ, "7z"),
+        (ArchiveKind::TarGz, "tar.gz"),
+        (ArchiveKind::TarXz, "tar.xz"),
+    ] {
+        let choice = gtk::Button::with_label(label);
+        choice.add_css_class("gl-menu-item");
+        let clicked_format = format.clone();
+        let clicked_entry = entry.clone();
+        let clicked_button = format_button.clone();
+        let clicked_popover = format_popover.clone();
+        let clicked_update = update.clone();
+        choice.connect_clicked(move |_| {
+            clicked_format.set(kind);
+            clicked_button.set_label(label);
+            let renamed = compress_file_name(&clicked_entry.text(), kind);
+            clicked_entry.set_text(&renamed);
+            let stem = renamed
+                .chars()
+                .count()
+                .saturating_sub(kind.extension().chars().count() + 1);
+            clicked_entry.select_region(0, i32::try_from(stem).unwrap_or(i32::MAX));
+            clicked_update();
+            clicked_popover.popdown();
+        });
+        format_menu.append(&choice);
+    }
+
+    let ui_compress = ui.clone();
+    let popover_compress = popover.clone();
+    let entry_compress = entry.clone();
+    let compress_click = compress.clone();
+    let paths_compress = paths.to_vec();
+    let format_compress = format.clone();
+    compress.connect_clicked(move |_| {
+        if !compress_click.get_sensitive() {
+            return;
+        }
+        let name = entry_compress.text().trim().to_string();
+        take_down(&popover_compress);
+        dispatch_compress(&ui_compress, &paths_compress, name, format_compress.get());
+    });
+
+    let compress_enter = compress.clone();
+    entry.connect_activate(move |_| {
+        if compress_enter.get_sensitive() {
+            compress_enter.emit_clicked();
+        }
+    });
+
+    ui.begin_dialog();
+    ui.set_editing(true);
+    let ui_closed = ui.clone();
+    popover.connect_closed(move |popover| {
+        ui_closed.end_dialog();
+        ui_closed.set_editing(false);
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+    });
+    crate::popup::show_named("compress form", &popover);
+    entry.grab_focus();
+    entry.select_region(0, i32::try_from(suggested_stem).unwrap_or(i32::MAX));
+}
+
+fn dispatch_compress(ui: &Rc<WindowUi>, paths: &[PathBuf], name: String, kind: ArchiveKind) {
+    if name.is_empty() {
+        crate::log!("fileops", "an empty archive name was ignored");
+        return;
+    }
+    let mut arguments: Vec<(String, String)> = paths
+        .iter()
+        .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned()))
+        .collect();
+    arguments.push(("name".to_string(), name));
+    arguments.push(("format".to_string(), compress_format(kind).to_string()));
+    ui.dispatch(Caller::Ui, Invocation::new("file.compress", arguments));
+}
+
+fn compress_format(kind: ArchiveKind) -> &'static str {
+    match kind {
+        ArchiveKind::SevenZ => "7z",
+        ArchiveKind::TarGz => "tar.gz",
+        ArchiveKind::TarXz => "tar.xz",
+        _ => "zip",
+    }
 }
 
 /// `Copy To…` / `Move To…`: choose a folder, then run the command with `to=`.

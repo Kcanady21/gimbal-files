@@ -60,6 +60,7 @@ fn the_v1_catalogue_has_every_reviewed_command_in_order() {
         "file.trash",
         "file.copy",
         "file.move",
+        "file.compress",
         "file.rename",
         "file.new-folder",
         "file.new-file",

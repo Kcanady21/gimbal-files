@@ -1287,6 +1287,7 @@ fn run_prepare(
             FileRequest::Trash { .. }
                 | FileRequest::Copy { .. }
                 | FileRequest::Move { .. }
+                | FileRequest::Compress { .. }
                 | FileRequest::Rename { .. }
                 | FileRequest::NewFolder { .. }
                 | FileRequest::Restore { .. }

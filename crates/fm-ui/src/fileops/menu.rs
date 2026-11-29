@@ -25,6 +25,8 @@ pub enum MenuAction {
     NewFolder { folder: PathBuf },
     /// Open the new-file popover in this folder.
     NewFile { folder: PathBuf },
+    /// Open the Compress… form for this selection.
+    Compress { paths: Vec<PathBuf> },
     /// Choose a folder, then dispatch `command` with these sources and `to=`.
     ChooseFolder {
         command: &'static str,
@@ -93,7 +95,7 @@ pub const BAOBAB_MISSING: &str = "Install baobab to see what uses the space";
 /// uid when it could be read; without it no administrator entry is offered.
 #[cfg(test)]
 pub fn item_menu(items: &[ItemInfo], current_uid: Option<u32>) -> Vec<MenuItem> {
-    item_menu_in_scope(items, current_uid, false, true)
+    item_menu_in_scope(items, current_uid, false, true, false)
 }
 
 /// The same menu, with the tab's scope and whether Baobab is installed.
@@ -104,6 +106,7 @@ pub fn item_menu_in_scope(
     current_uid: Option<u32>,
     in_admin: bool,
     baobab: bool,
+    in_trash: bool,
 ) -> Vec<MenuItem> {
     if items.is_empty() {
         return Vec::new();
@@ -222,6 +225,18 @@ pub fn item_menu_in_scope(
             paths: paths.clone(),
         },
     ));
+    // P2be: right after the copy/move group, before the destructive row.
+    // Compress writes with std::fs, so it is never offered in an
+    // administrator tab, and Trash rows use their own menu and its own page.
+    if !in_admin && !in_trash {
+        menu.push(item(
+            "Compress…",
+            "file.compress",
+            MenuAction::Compress {
+                paths: paths.clone(),
+            },
+        ));
+    }
     menu.push(item(
         if in_admin {
             "Delete Permanently…"
@@ -535,6 +550,7 @@ mod tests {
                 "Copy",
                 "Copy To…",
                 "Move To…",
+                "Compress…",
                 "Move to Trash",
                 "Properties",
             ]
@@ -613,7 +629,7 @@ mod tests {
             MenuAction::Command(vec![("path".to_string(), "/tmp/root-docs".to_string())])
         );
         assert!(
-            !item_menu_in_scope(&[folder("root-docs")], Some(CURRENT_UID), true, true)
+            !item_menu_in_scope(&[folder("root-docs")], Some(CURRENT_UID), true, true, false)
                 .iter()
                 .any(|item| item.command == "tab.open-as-admin"),
             "no administrator entry inside an administrator tab"
@@ -646,7 +662,13 @@ mod tests {
 
     #[test]
     fn an_administrator_tab_hides_open_with_and_the_admin_entry() {
-        let menu = item_menu_in_scope(&[unowned_file("root.txt")], Some(CURRENT_UID), true, true);
+        let menu = item_menu_in_scope(
+            &[unowned_file("root.txt")],
+            Some(CURRENT_UID),
+            true,
+            true,
+            false,
+        );
         assert!(!labels(&menu).contains(&"Open With"));
         assert!(!labels(&menu).contains(&"Open as Administrator"));
     }
@@ -723,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_folder_disk_usage_entry_is_disabled_with_the_reason_when_baobab_is_missing() {
-        let menu = item_menu_in_scope(&[folder("docs")], Some(CURRENT_UID), false, false);
+        let menu = item_menu_in_scope(&[folder("docs")], Some(CURRENT_UID), false, false, false);
         let usage = menu
             .iter()
             .find(|item| item.command == "app.disk-usage")
@@ -751,6 +773,57 @@ mod tests {
                 ("paths".to_string(), "/tmp/b".to_string()),
                 ("paths".to_string(), "/tmp/c".to_string()),
             ])
+        );
+    }
+
+    #[test]
+    fn compress_sits_after_move_to_for_files_and_folders_but_not_in_admin_or_trash() {
+        for selection in [
+            vec![owned_file("a.txt")],
+            vec![folder("docs")],
+            vec![owned_file("a.txt"), folder("docs")],
+        ] {
+            let menu = item_menu(&selection, Some(CURRENT_UID));
+            let names = labels(&menu);
+            let move_to = names
+                .iter()
+                .position(|label| *label == "Move To…")
+                .expect("Move To…");
+            assert_eq!(names.get(move_to + 1), Some(&"Compress…"), "{selection:?}");
+            assert_eq!(names.get(move_to + 2), Some(&"Move to Trash"));
+            let entry = menu
+                .iter()
+                .find(|item| item.command == "file.compress")
+                .expect("Compress…");
+            assert_eq!(
+                entry.action,
+                MenuAction::Compress {
+                    paths: selection.iter().map(|item| item.path.clone()).collect(),
+                }
+            );
+        }
+
+        assert!(
+            !labels(&item_menu_in_scope(
+                &[owned_file("a.txt")],
+                Some(CURRENT_UID),
+                true,
+                true,
+                false
+            ))
+            .contains(&"Compress…"),
+            "an administrator tab writes with std::fs and cannot compress"
+        );
+        assert!(
+            !labels(&item_menu_in_scope(
+                &[owned_file("a.txt")],
+                Some(CURRENT_UID),
+                false,
+                true,
+                true
+            ))
+            .contains(&"Compress…"),
+            "a Trash row has no Compress…"
         );
     }
 
