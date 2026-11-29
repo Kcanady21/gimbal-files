@@ -13,9 +13,10 @@ use gtk::gdk;
 use gtk::gdk::prelude::*;
 use gtk::gio;
 use gtk::glib;
+use gtk::graphene;
 use gtk::prelude::*;
 
-use fm_core::config::{SortBy, SortOrder, SortRule};
+use fm_core::config::{SortBy, SortOrder, SortRule, ViewMode};
 use fm_core::folder_size::RootIdentity;
 use fm_core::preview::{self as core_preview, FileRevision};
 use fm_core::workspace::{FileSelection, TabId, WindowId};
@@ -26,7 +27,7 @@ use crate::file_icon::{self, FileIcon};
 use crate::folder::{
     ClickRequest, GridKey, KeyboardFocus, NavMode, RubberRect, SelectionEntry, StatusLine, cell_at,
     click_request, clip_rect, details_text, drag_passes_threshold, entry_visible, is_hidden_name,
-    keyboard_move, nav_mode, normalize_rect, rubber_hits, size, sort, visible_page_rows,
+    keyboard_move, list, nav_mode, normalize_rect, rubber_hits, size, sort, visible_page_rows,
 };
 use crate::look::icons::{self, MockupIcon};
 use crate::look::tokens::*;
@@ -75,7 +76,23 @@ pub struct FolderView {
     body: gtk::Overlay,
     banner: adw::Banner,
     scroller: gtk::ScrolledWindow,
+    list_scroller: gtk::ScrolledWindow,
+    /// The two presenters of the one model chain. `stack` is the scroller's
+    /// child; the setting decides which page is visible.
+    stack: gtk::Stack,
     grid: gtk::GridView,
+    list: gtk::ColumnView,
+    /// The list's columns, in header order, paired with the sort each asks
+    /// for when it is clicked.
+    list_columns: RefCell<Vec<(SortBy, gtk::ColumnViewColumn)>>,
+    /// The realised list cells and their model positions, so the anchor and
+    /// the drop mask can measure rows without GTK's private row widget.
+    list_cells: RefCell<Vec<(gtk::Widget, u32)>>,
+    /// The app-wide `[view] mode`, as this view last applied it.
+    mode: Cell<ViewMode>,
+    /// Set while `apply_selection` changes the model, so the model's own
+    /// `selection-changed` does not read it as a pointer gesture.
+    applying_selection: Cell<bool>,
     /// GTK's listing of the shown folder. Replaced by a fresh list on reload:
     /// a `GtkDirectoryList` whose event queue has stalled never recovers
     /// (see `watch_folder`).
@@ -154,6 +171,9 @@ pub struct FolderView {
     cursor: RefCell<KeyboardFocus>,
     thumbnails: Rc<RefCell<Thumbnailer>>,
     thumb_bindings: RefCell<HashMap<u64, ThumbBinding>>,
+    /// The list's thumbnails, keyed by the same tokens as the grid's. A list
+    /// icon is a bare `gtk::Image`, not a grid cell.
+    list_thumb_bindings: RefCell<HashMap<u64, ListThumbBinding>>,
     thumb_poll: RefCell<Option<glib::SourceId>>,
 
     size_service: Rc<size::Service>,
@@ -206,6 +226,13 @@ struct SizeActive {
 
 struct ThumbBinding {
     cell: glib::WeakRef<gtk::Widget>,
+    item: glib::WeakRef<gtk::ListItem>,
+    name: OsString,
+    revision: FileRevision,
+}
+
+struct ListThumbBinding {
+    image: glib::WeakRef<gtk::Image>,
     item: glib::WeakRef<gtk::ListItem>,
     name: OsString,
     revision: FileRevision,
@@ -269,16 +296,42 @@ impl FolderView {
             .build();
         grid.add_css_class("gl-grid");
 
-        let scroller = gtk::ScrolledWindow::new();
-        scroller.set_child(Some(&grid));
-        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
-        scroller.set_propagate_natural_width(false);
-        scroller.set_propagate_natural_height(false);
-        scroller.set_vexpand(true);
-        scroller.set_hexpand(true);
+        let list = gtk::ColumnView::new(Some(selection.clone()));
+        list.add_css_class("gl-list");
+        list.set_enable_rubberband(true);
+        list.set_reorderable(false);
+        list.set_show_row_separators(false);
+        list.set_show_column_separators(false);
 
+        // Each presenter keeps its own scroller: a `GtkStack` is not
+        // scrollable, and putting one inside a single scroller would stop the
+        // grid and column view from being the scroller's scrollable child.
+        // External horizontally: the list's minimum column width must never
+        // become the window's minimum (CLAUDE.md's GTK lessons).
+        let grid_scroller = gtk::ScrolledWindow::new();
+        grid_scroller.set_child(Some(&grid));
+        let list_scroller = gtk::ScrolledWindow::new();
+        list_scroller.set_child(Some(&list));
+        for scroller in [&grid_scroller, &list_scroller] {
+            scroller.set_policy(gtk::PolicyType::External, gtk::PolicyType::Automatic);
+            scroller.set_min_content_width(0);
+            scroller.set_propagate_natural_width(false);
+            scroller.set_propagate_natural_height(false);
+            scroller.set_vexpand(true);
+            scroller.set_hexpand(true);
+        }
+
+        let stack = gtk::Stack::new();
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
+        stack.add_named(&grid_scroller, Some("grid"));
+        stack.add_named(&list_scroller, Some("list"));
+        let mode = process.view_mode();
+        stack.set_visible_child_name(mode.as_str());
+
+        let scroller = grid_scroller;
         let body = gtk::Overlay::new();
-        body.set_child(Some(&scroller));
+        body.set_child(Some(&stack));
         let error = gtk::Label::new(None);
         error.add_css_class("gl-title");
         error.set_justify(gtk::Justification::Center);
@@ -321,7 +374,14 @@ impl FolderView {
             body,
             banner,
             scroller,
+            list_scroller,
+            stack,
             grid,
+            list,
+            list_columns: RefCell::new(Vec::new()),
+            list_cells: RefCell::new(Vec::new()),
+            mode: Cell::new(mode),
+            applying_selection: Cell::new(false),
             dir_list: RefCell::new(dir_list),
             dir_list_handlers: RefCell::new(Vec::new()),
             filtered,
@@ -365,6 +425,7 @@ impl FolderView {
             cursor: RefCell::new(KeyboardFocus::default()),
             thumbnails: Rc::new(RefCell::new(Thumbnailer::new())),
             thumb_bindings: RefCell::new(HashMap::new()),
+            list_thumb_bindings: RefCell::new(HashMap::new()),
             thumb_poll: RefCell::new(None),
             size_service: size::service(),
             cell_bindings: RefCell::new(HashMap::new()),
@@ -391,6 +452,9 @@ impl FolderView {
         process.register_folder_view(&this);
         this.wire_factory(&factory);
         this.wire_signals();
+        this.build_list();
+        this.wire_list_signals();
+        this.set_view_mode(mode);
         if !this.read_only {
             this.attach_background_drop_target();
         }
@@ -640,6 +704,615 @@ impl FolderView {
         }
     }
 
+    /// Build the five list columns on the shared selection. The name column
+    /// carries the icon and the row's drag and drop; every column's cell owns
+    /// the same click and context gestures, so a press anywhere on the row
+    /// reaches Gimbal's workspace selection.
+    fn build_list(self: &Rc<Self>) {
+        let columns: Vec<(SortBy, &str, bool)> = vec![
+            (SortBy::Name, "Name", true),
+            (SortBy::Size, "Size", false),
+            (SortBy::Modified, "Modified", false),
+            (SortBy::Type, "Type", false),
+            (SortBy::Created, "Created", false),
+        ];
+        for (by, title, expand) in columns {
+            let factory = gtk::SignalListItemFactory::new();
+            {
+                let weak = Rc::downgrade(self);
+                let scale = self.scale.clone();
+                factory.connect_setup(move |_, object| {
+                    let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                        return;
+                    };
+                    let cell = make_list_cell(by, scale.get());
+                    item.set_child(Some(&cell));
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    // A plain click is GTK's: the column view's row gesture
+                    // updates the shared `MultiSelection`, which this view
+                    // forwards to the workspace (see `wire_list_signals`).
+                    let right = gtk::GestureClick::new();
+                    right.set_button(3);
+                    let right_item = item.downgrade();
+                    let weak = Rc::downgrade(&view);
+                    right.connect_pressed(move |gesture, _, _, _| {
+                        let Some(view) = weak.upgrade() else {
+                            return;
+                        };
+                        if view.read_only {
+                            return;
+                        }
+                        let Some(item) = right_item.upgrade() else {
+                            return;
+                        };
+                        let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
+                            return;
+                        };
+                        view.context_on_item.set(true);
+                        let flag = view.context_on_item.clone();
+                        glib::idle_add_local_once(move || flag.set(false));
+                        view.right_click_item(info.name().into_os_string(), gesture.widget());
+                    });
+                    cell.add_controller(right);
+                    if !view.read_only {
+                        view.setup_list_drag_source(&cell, item.downgrade());
+                        view.setup_list_drop_target(&cell, item.downgrade());
+                    }
+                });
+            }
+            {
+                let weak = Rc::downgrade(self);
+                let scale = self.scale.clone();
+                factory.connect_bind(move |_, object| {
+                    let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                        return;
+                    };
+                    let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
+                        return;
+                    };
+                    let Some(cell) = item.child().and_downcast::<gtk::Box>() else {
+                        return;
+                    };
+                    if is_hidden_name(&info.name()) {
+                        cell.add_css_class("hidden");
+                    } else {
+                        cell.remove_css_class("hidden");
+                    }
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    view.bind_list_cell(&cell, by, &info, item, scale.get());
+                });
+            }
+            {
+                let weak = Rc::downgrade(self);
+                factory.connect_unbind(move |_, object| {
+                    let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+                        return;
+                    };
+                    let Some(cell) = item.child().and_downcast::<gtk::Box>() else {
+                        return;
+                    };
+                    cell.remove_css_class("hidden");
+                    if let Some(view) = weak.upgrade() {
+                        let widget: gtk::Widget = cell.clone().upcast();
+                        view.list_cells
+                            .borrow_mut()
+                            .retain(|(candidate, _)| candidate != &widget);
+                        if let Some(image) = cell.first_child().and_downcast::<gtk::Image>() {
+                            view.cancel_list_thumbnail(&image);
+                        }
+                    }
+                });
+            }
+            let column = gtk::ColumnViewColumn::new(Some(title), Some(factory.clone()));
+            column.set_expand(expand);
+            column.set_resizable(false);
+            // A sorter is what makes GTK draw the header's sort arrow; it is
+            // never attached to a model. Gimbal's own CustomSorter, driven by
+            // the config, remains the one and only sort rule.
+            let sorter = gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal);
+            column.set_sorter(Some(&sorter));
+            self.list.append_column(&column);
+            self.list_columns.borrow_mut().push((by, column));
+        }
+        self.wire_list_headers();
+        self.sync_sort_indicator(self.sort_rule.get());
+    }
+
+    /// Attach a claiming gesture to each real column header. GTK's own header
+    /// gesture would reorder its private sorter; claiming the press first lets
+    /// the same click go through `view.set-sort`, so the Settings Sort rows
+    /// and the column arrow always agree.
+    fn wire_list_headers(self: &Rc<Self>) {
+        let Some(header) = self.list.first_child() else {
+            return;
+        };
+        let mut child = header.first_child();
+        let mut index = 0;
+        while let Some(title) = child {
+            if let Some((by, _)) = self.list_columns.borrow().get(index).cloned() {
+                let gesture = gtk::GestureClick::new();
+                gesture.set_button(1);
+                gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+                gesture.connect_pressed(move |gesture, _, _, _| {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                });
+                let weak = Rc::downgrade(self);
+                gesture.connect_released(move |_, _, _, _| {
+                    if let Some(view) = weak.upgrade() {
+                        view.sort_from_header(by);
+                    }
+                });
+                title.add_controller(gesture);
+            }
+            child = title.next_sibling();
+            index += 1;
+        }
+    }
+
+    /// The sort a header click asks for, dispatched through the same
+    /// `view.set-sort` the Settings menu uses. A per-folder rule stays the
+    /// scope; otherwise the global rule changes.
+    fn sort_from_header(self: &Rc<Self>, by: SortBy) {
+        let Some(folder) = self.current.borrow().clone() else {
+            return;
+        };
+        let Some(process) = self.process.upgrade() else {
+            return;
+        };
+        let scope = {
+            let config = process.config.borrow();
+            if config.config().has_folder_sort(&folder) {
+                "folder"
+            } else {
+                "global"
+            }
+        };
+        // The view's rule is the one on screen; in the file chooser it is the
+        // dialog's local sort, never the config's.
+        let next = list::header_sort(self.sort_rule.get(), by);
+        if let Some(tab) = self.tab {
+            process.focus_tab(self.window, tab);
+        }
+        let arguments = vec![
+            ("by".to_string(), next.by.as_str().to_string()),
+            ("order".to_string(), next.order.as_str().to_string()),
+            ("scope".to_string(), scope.to_string()),
+        ];
+        if let Some(ui) = process.window(self.window) {
+            ui.dispatch(
+                fm_core::command::Caller::Ui,
+                fm_core::command::Invocation::new("view.set-sort", arguments),
+            );
+        } else {
+            process.dispatch_for_window(
+                self.window,
+                fm_core::command::Caller::Ui,
+                fm_core::command::Invocation::new("view.set-sort", arguments),
+            );
+        }
+        // A headless or still-being-built window has no `sort_changed` pass;
+        // apply the same rule here. The app's refresh sees it equal and stops.
+        self.set_sort(next);
+    }
+
+    /// Keep GTK's header arrow on the config's sorted column. The arrow is
+    /// presentation only: the shared `CustomSorter` has already been changed.
+    fn sync_sort_indicator(&self, rule: SortRule) {
+        let direction = match rule.order {
+            SortOrder::Ascending => gtk::SortType::Ascending,
+            SortOrder::Descending => gtk::SortType::Descending,
+        };
+        if let Some((_, column)) = self
+            .list_columns
+            .borrow()
+            .iter()
+            .find(|(by, _)| *by == rule.by)
+        {
+            self.list.sort_by_column(Some(column), direction);
+        }
+        // `GtkColumnViewSorter`'s set_column only notifies the new primary
+        // column (gtkcolumnviewsorter.c:399), so the old title kept its arrow.
+        // Repaint every title's indicator from the config rule.
+        let Some(header) = self.list.first_child() else {
+            return;
+        };
+        let columns = self.list_columns.borrow();
+        for (index, (by, _)) in columns.iter().enumerate() {
+            let Some(title) = nth_header_title(&header, index) else {
+                continue;
+            };
+            let Some(icon) = title.first_child().and_then(|box_| box_.last_child()) else {
+                continue;
+            };
+            for class in ["ascending", "descending", "unsorted"] {
+                icon.remove_css_class(class);
+            }
+            icon.set_visible(true);
+            if *by == rule.by {
+                icon.add_css_class(match rule.order {
+                    SortOrder::Ascending => "ascending",
+                    SortOrder::Descending => "descending",
+                });
+            } else {
+                icon.add_css_class("unsorted");
+            }
+        }
+    }
+
+    fn bind_list_cell(
+        self: &Rc<Self>,
+        cell: &gtk::Box,
+        by: SortBy,
+        info: &gio::FileInfo,
+        item: &gtk::ListItem,
+        scale: f64,
+    ) {
+        let widget: gtk::Widget = cell.clone().upcast();
+        let mut cells = self.list_cells.borrow_mut();
+        if let Some((_, position)) = cells.iter_mut().find(|(candidate, _)| *candidate == widget) {
+            *position = item.position();
+        } else {
+            cells.push((widget.clone(), item.position()));
+        }
+        drop(cells);
+        let details = details_for(info);
+        cell.set_has_tooltip(true);
+        cell.update_property(&[gtk::accessible::Property::Description(&details)]);
+        match by {
+            SortBy::Name => {
+                if let Some(image) = cell.first_child().and_downcast::<gtk::Image>() {
+                    show_type_icon(&image, info);
+                    self.request_list_thumbnail(info, &image, item, scale);
+                }
+                if let Some(label) = cell.last_child().and_downcast::<gtk::Label>() {
+                    label.set_text(&info.display_name());
+                    label.update_property(&[
+                        gtk::accessible::Property::Label(&info.display_name()),
+                        gtk::accessible::Property::Description(&details),
+                    ]);
+                }
+            }
+            SortBy::Size => {
+                let text = list::size_text(
+                    info.file_type() == gio::FileType::Directory,
+                    folder_cached_bytes(self, info),
+                    info.size(),
+                );
+                set_list_text(cell, &text);
+            }
+            SortBy::Modified => {
+                let seconds = info.modification_date_time().map(|date| date.to_unix());
+                set_list_text(cell, &list::date_text(seconds));
+            }
+            SortBy::Type => {
+                set_list_text(
+                    cell,
+                    &list::type_text(
+                        info.file_type() == gio::FileType::Directory,
+                        info.content_type().as_deref(),
+                    ),
+                );
+            }
+            SortBy::Created => {
+                set_list_text(cell, &list::date_text(created_seconds(info)));
+            }
+        }
+    }
+
+    fn wire_list_signals(self: &Rc<Self>) {
+        {
+            let weak = Rc::downgrade(self);
+            self.list.connect_activate(move |_, position| {
+                if let Some(view) = weak.upgrade() {
+                    view.open_position(position);
+                }
+            });
+        }
+        {
+            let key = gtk::EventControllerKey::new();
+            key.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = Rc::downgrade(self);
+            key.connect_key_pressed(move |_, key, _, modifiers| {
+                let Some(view) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                view.key_pressed(key, modifiers)
+            });
+            self.list.add_controller(key);
+        }
+        {
+            // GTK's rubber band edits the shared MultiSelection directly. Feed
+            // its final set to the workspace just as the grid's own band does.
+            let weak = Rc::downgrade(self);
+            self.selection
+                .connect_selection_changed(move |model, changed, _| {
+                    let Some(view) = weak.upgrade() else {
+                        return;
+                    };
+                    if view.applying_selection.get() || !view.list_mode() {
+                        return;
+                    }
+                    let mut names: Vec<OsString> = (0..model.n_items())
+                        .filter(|position| model.is_selected(*position))
+                        .filter_map(|position| {
+                            model
+                                .item(position)
+                                .and_downcast::<gio::FileInfo>()
+                                .map(|info| info.name().into_os_string())
+                        })
+                        .collect();
+                    {
+                        let wanted = view.wanted.borrow();
+                        if names.len() == wanted.len()
+                            && names.iter().all(|name| wanted.contains(name))
+                        {
+                            return;
+                        }
+                    }
+                    let Some(tab) = view.source_tab() else {
+                        return;
+                    };
+                    // The workspace records its focused name, and the status
+                    // and preview read it: keep the model's changed item first.
+                    let changed = model
+                        .item(changed)
+                        .and_downcast::<gio::FileInfo>()
+                        .map(|info| info.name().into_os_string());
+                    if let Some(changed) = changed
+                        && let Some(index) = names.iter().position(|name| *name == changed)
+                    {
+                        let name = names.remove(index);
+                        names.insert(0, name);
+                    }
+                    if let Some(name) = names.first() {
+                        view.cursor.borrow_mut().set(name.clone());
+                    }
+                    if let Some(process) = view.process.upgrade() {
+                        process.selection_drag_tab(view.window, tab, &names, false, false);
+                    }
+                });
+        }
+    }
+
+    pub fn list_mode(&self) -> bool {
+        self.mode.get() == ViewMode::List
+    }
+
+    /// The scroller whose scrollable child is on screen.
+    fn presenter_scroller(&self) -> &gtk::ScrolledWindow {
+        if self.list_mode() {
+            &self.list_scroller
+        } else {
+            &self.scroller
+        }
+    }
+
+    /// Switch which widget presents the shared models. The setting is one per
+    /// app, so `Process::apply_view_mode` calls this on every live view.
+    pub fn set_view_mode(&self, mode: ViewMode) {
+        let anchor = self.first_visible_name();
+        self.mode.set(mode);
+        self.stack.set_visible_child_name(mode.as_str());
+        self.sync_sort_indicator(self.sort_rule.get());
+        if let Some(name) = anchor
+            && let Some(position) = self.position_of_name(&name)
+        {
+            self.scroll_to_item(position);
+        }
+        crate::log!(
+            "folder",
+            "view mode is now {} for {}",
+            mode.as_str(),
+            self.current
+                .borrow()
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        );
+    }
+
+    fn setup_list_drag_source(
+        self: &Rc<Self>,
+        cell: &gtk::Box,
+        item: glib::WeakRef<gtk::ListItem>,
+    ) {
+        let source = gtk::DragSource::new();
+        source.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
+        let weak = Rc::downgrade(self);
+        let scale = self.scale.clone();
+        let icon_widget: Rc<RefCell<Option<gtk::Widget>>> = Rc::new(RefCell::new(None));
+        {
+            let icon_widget = icon_widget.clone();
+            let scale = scale.clone();
+            source.connect_prepare(move |_, _, _| {
+                dnd::prepare_drag();
+                icon_widget.borrow_mut().take();
+                let view = weak.upgrade()?;
+                if view.tab_admin() {
+                    return None;
+                }
+                let item = item.upgrade()?;
+                let info = item.item().and_downcast::<gio::FileInfo>()?;
+                let items = view.drag_items(info.name().into_os_string());
+                if items.is_empty() {
+                    return None;
+                }
+                let first = items
+                    .first()
+                    .and_then(|item| item.path.file_name())
+                    .map(std::ffi::OsString::from);
+                let drag_info = first.and_then(|name| view.info_for_name(&name));
+                let icon =
+                    drag_info
+                        .as_ref()
+                        .and_then(|info| match file_icon::for_file_info(info) {
+                            FileIcon::Folder => info.icon(),
+                            FileIcon::App(icon) => Some(icon),
+                            FileIcon::Placeholder => None,
+                        });
+                let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
+                dnd::set_internal_drag(items.clone());
+                let widget = dnd::drag_icon(icon.as_ref(), items.len(), scale.get());
+                *icon_widget.borrow_mut() = Some(widget);
+                let content = dnd::content_for(&paths);
+                if content.is_none() {
+                    icon_widget.borrow_mut().take();
+                }
+                content
+            });
+        }
+        {
+            let icon_widget = icon_widget.clone();
+            source.connect_drag_begin(move |_, drag| {
+                let Some(widget) = icon_widget.borrow().clone() else {
+                    return;
+                };
+                let drag_icon = gtk::DragIcon::for_drag(drag);
+                drag_icon.set_child(Some(&widget));
+                let hot = scaled(ICON_GRID, scale.get()) / 2;
+                drag.set_hotspot(hot, hot);
+            });
+        }
+        let weak_end = Rc::downgrade(self);
+        let end_icon = icon_widget.clone();
+        source.connect_drag_end(move |_, drag, _| {
+            dnd::clear_internal_drag();
+            end_icon.borrow_mut().take();
+            gtk::DragIcon::for_drag(drag).set_child(None::<&gtk::Widget>);
+            if let Some(view) = weak_end.upgrade()
+                && let Some(process) = view.process.upgrade()
+            {
+                process.drag_finished(view.window);
+            }
+        });
+        let weak_cancel = Rc::downgrade(self);
+        let cancel_icon = icon_widget;
+        source.connect_drag_cancel(move |_, drag, _| {
+            dnd::clear_internal_drag();
+            cancel_icon.borrow_mut().take();
+            gtk::DragIcon::for_drag(drag).set_child(None::<&gtk::Widget>);
+            if let Some(view) = weak_cancel.upgrade()
+                && let Some(process) = view.process.upgrade()
+            {
+                process.drag_finished(view.window);
+            }
+            false
+        });
+        cell.add_controller(source);
+    }
+
+    fn setup_list_drop_target(
+        self: &Rc<Self>,
+        cell: &gtk::Box,
+        item: glib::WeakRef<gtk::ListItem>,
+    ) {
+        let weak = Rc::downgrade(self);
+        let folder: Rc<dyn Fn() -> Option<PathBuf>> = Rc::new(move || {
+            let view = weak.upgrade()?;
+            if view.tab_admin() {
+                return None;
+            }
+            let item = item.upgrade()?;
+            let info = item.item().and_downcast::<gio::FileInfo>()?;
+            if info.file_type() != gio::FileType::Directory {
+                return None;
+            }
+            let folder = view.current.borrow().clone()?;
+            Some(folder.join(info.name()))
+        });
+        dnd::attach_folder_target(
+            cell,
+            self.process.clone(),
+            self.window,
+            folder,
+            Some("only folders are drop targets"),
+            None,
+        );
+    }
+
+    fn request_list_thumbnail(
+        self: &Rc<Self>,
+        info: &gio::FileInfo,
+        image: &gtk::Image,
+        item: &gtk::ListItem,
+        scale: f64,
+    ) {
+        self.cancel_list_thumbnail(image);
+        if self.tab_admin() {
+            return;
+        }
+        let Some(kind) = thumb_kind(info) else {
+            return;
+        };
+        let Some(folder) = self.current.borrow().clone() else {
+            return;
+        };
+        let path = folder.join(info.name());
+        let revision = revision_from_info(info);
+        let device = f64::from(image.scale_factor().max(1));
+        let edge = (f64::from(scaled(ICON_ROW, scale)) * device)
+            .round()
+            .max(32.0) as i32;
+        let target = core_preview::render_plan(edge, edge, 1.0).size;
+        let key = ThumbKey {
+            path: path.clone(),
+            revision: revision.clone(),
+            width: target.width,
+            height: target.height,
+            kind,
+        };
+        if let Some(texture) = thumbs::cached(&key) {
+            image.set_paintable(Some(&texture));
+            return;
+        }
+        let candidates = if kind == ThumbKind::Video {
+            core_preview::thumbnail_candidates_unchecked(info)
+        } else {
+            Vec::new()
+        };
+        if kind == ThumbKind::Video && candidates.is_empty() {
+            return;
+        }
+        let token = {
+            let mut thumbnailer = self.thumbnails.borrow_mut();
+            thumbnailer.request(key, path, candidates)
+        };
+        let Ok((token, _scheduled)) = token else {
+            return;
+        };
+        self.list_thumb_bindings.borrow_mut().insert(
+            token,
+            ListThumbBinding {
+                image: image.downgrade(),
+                item: item.downgrade(),
+                name: info.name().into_os_string(),
+                revision,
+            },
+        );
+        self.ensure_thumb_poll();
+    }
+
+    fn cancel_list_thumbnail(&self, image: &gtk::Image) {
+        let mut remove = Vec::new();
+        for (token, binding) in self.list_thumb_bindings.borrow().iter() {
+            if binding
+                .image
+                .upgrade()
+                .is_some_and(|candidate| candidate == *image)
+            {
+                remove.push(*token);
+            }
+        }
+        for token in remove {
+            self.thumbnails.borrow().cancel(token);
+            self.list_thumb_bindings.borrow_mut().remove(&token);
+        }
+    }
+
     fn wire_signals(self: &Rc<Self>) {
         {
             let weak = Rc::downgrade(self);
@@ -710,7 +1383,7 @@ impl FolderView {
             });
             self.grid.add_controller(focus);
         }
-        {
+        for scroller in [self.scroller.clone(), self.list_scroller.clone()] {
             let right = gtk::GestureClick::new();
             right.set_button(3);
             let weak = Rc::downgrade(self);
@@ -726,12 +1399,10 @@ impl FolderView {
                 };
                 view.background_click(folder, gesture.widget(), (x, y));
             });
-            self.scroller.add_controller(right);
-        }
-        {
+            scroller.add_controller(right);
+
             let weak = Rc::downgrade(self);
-            let adjustment = self.scroller.vadjustment();
-            adjustment.connect_value_changed(move |_| {
+            scroller.vadjustment().connect_value_changed(move |_| {
                 if let Some(view) = weak.upgrade() {
                     view.schedule_anchor();
                 }
@@ -954,8 +1625,10 @@ impl FolderView {
         self.cancel_size_all();
         self.cell_bindings.borrow_mut().clear();
         self.cell_positions.borrow_mut().clear();
+        self.list_cells.borrow_mut().clear();
         self.cursor.borrow_mut().reset();
         self.sort_rule.set(rule);
+        self.sync_sort_indicator(rule);
         self.started.set(Instant::now());
         self.first_logged.set(false);
         self.loaded.set(false);
@@ -1019,6 +1692,7 @@ impl FolderView {
         self.loaded.set(false);
         *self.cell_bindings.borrow_mut() = HashMap::new();
         *self.cell_positions.borrow_mut() = Vec::new();
+        self.list_cells.borrow_mut().clear();
         self.wanted.borrow_mut().clear();
         self.counts.set((0, 0));
         crate::log!(
@@ -1076,6 +1750,7 @@ impl FolderView {
         let old_attributes = sort::attributes(previous);
         let new_attributes = sort::attributes(rule);
         self.sort_rule.set(rule);
+        self.sync_sort_indicator(rule);
         if old_attributes != new_attributes {
             let anchor = self.first_visible_name();
             *self.pending_anchor.borrow_mut() = anchor;
@@ -1227,16 +1902,19 @@ impl FolderView {
             self.scroll_to_item(position);
             return;
         }
-        if self.grid.is_mapped() {
+        if self.grid.is_mapped() || self.list.is_mapped() {
             self.scroll_to_item(0);
+            self.presenter_scroller().vadjustment().set_value(0.0);
         }
-        self.grid
-            .vadjustment()
-            .inspect(|adjustment| adjustment.set_value(0.0));
     }
 
     pub fn apply_scale(self: &Rc<Self>, scale: f64) {
         self.scale.set(scale);
+        for (cell, _) in self.list_cells.borrow().iter() {
+            if let Some(image) = cell.first_child().and_downcast::<gtk::Image>() {
+                image.set_pixel_size(scaled(ICON_ROW, scale));
+            }
+        }
         let children = self.grid.observe_children();
         for position in 0..children.n_items() {
             if let Some(item) = children.item(position).and_downcast::<gtk::Widget>()
@@ -1260,7 +1938,11 @@ impl FolderView {
     /// Give the grid keyboard focus after a tile-frame click. The cell click
     /// already does this; the empty part of a split tile needs the same.
     pub fn grab_grid_focus(&self) {
-        self.grid.grab_focus();
+        if self.list_mode() {
+            self.list.grab_focus();
+        } else {
+            self.grid.grab_focus();
+        }
     }
 
     /// A 500 ms continuous-hover timer per cell. The tooltip may appear
@@ -1978,6 +2660,17 @@ impl FolderView {
     /// accounts for the grid's scroll transform, so the same rectangles work
     /// for a single tab and for a split tile.
     fn cell_rects(&self) -> Vec<dnd::DropRect> {
+        if self.list_mode() {
+            return list_row_bounds(&self.list_cells.borrow()[..], &self.body)
+                .into_iter()
+                .map(|(_, bounds)| dnd::DropRect {
+                    x: f64::from(bounds.x()),
+                    y: f64::from(bounds.y()),
+                    width: f64::from(bounds.width()),
+                    height: f64::from(bounds.height()),
+                })
+                .collect();
+        }
         let mut rects = Vec::new();
         let mut child = self.grid.first_child();
         while let Some(widget) = child {
@@ -2039,6 +2732,11 @@ impl FolderView {
                     return;
                 };
                 view.cancel_rubber();
+                // The column view's own rubber band owns empty-space drags in
+                // list mode; the scroller must not compete with it.
+                if view.list_mode() {
+                    return;
+                }
                 let Some((x, y)) = pointer_in_body(&view.body, gesture.current_event().as_ref())
                 else {
                     return;
@@ -2370,6 +3068,9 @@ impl FolderView {
     }
 
     fn first_visible_name(&self) -> Option<OsString> {
+        if self.list_mode() {
+            return self.list_first_visible_name();
+        }
         let height = self.grid.height().max(1) as f32;
         let mut best: Option<(f32, u32)> = None;
         let positions = self.cell_positions.borrow();
@@ -2397,6 +3098,23 @@ impl FolderView {
         best.and_then(|(_, position)| self.name_at(position))
     }
 
+    /// The first realised row whose bottom is still in the viewport, in the
+    /// same place the grid's cell walk finds it.
+    fn list_first_visible_name(&self) -> Option<OsString> {
+        let height = self.list.height().max(1) as f32;
+        let mut best: Option<(f32, u32)> = None;
+        for (position, bounds) in list_row_bounds(&self.list_cells.borrow()[..], &self.list) {
+            let top = bounds.y();
+            if top + bounds.height() > 0.0
+                && top < height
+                && best.is_none_or(|(best_top, _)| top < best_top)
+            {
+                best = Some((top, position));
+            }
+        }
+        best.and_then(|(_, position)| self.name_at(position))
+    }
+
     fn name_at(&self, position: u32) -> Option<OsString> {
         self.selection
             .item(position)
@@ -2410,8 +3128,13 @@ impl FolderView {
     /// Gtk-CRITICAL).
     fn scroll_to_item(&self, position: u32) {
         if position < self.selection.n_items() {
-            self.grid
-                .scroll_to(position, gtk::ListScrollFlags::NONE, None);
+            if self.list_mode() {
+                self.list
+                    .scroll_to(position, None, gtk::ListScrollFlags::NONE, None);
+            } else {
+                self.grid
+                    .scroll_to(position, gtk::ListScrollFlags::NONE, None);
+            }
         }
     }
 
@@ -2440,13 +3163,9 @@ impl FolderView {
                 name.to_string_lossy()
             );
         }
-        if top || anchor.is_none() {
-            if self.grid.is_mapped() {
-                self.scroll_to_item(0);
-            }
-            self.grid
-                .vadjustment()
-                .inspect(|adjustment| adjustment.set_value(0.0));
+        if (top || anchor.is_none()) && (self.grid.is_mapped() || self.list.is_mapped()) {
+            self.scroll_to_item(0);
+            self.presenter_scroller().vadjustment().set_value(0.0);
         }
     }
 
@@ -2547,10 +3266,12 @@ impl FolderView {
     fn apply_selection(&self) {
         let names = self.wanted.borrow().clone();
         let total = self.selection.n_items();
+        self.applying_selection.set(true);
         if names.is_empty() {
             self.selection.unselect_all();
             self.cursor.borrow_mut().reset();
             self.update_all_label_modes();
+            self.applying_selection.set(false);
             return;
         }
         if total > 0 && names.len() == total as usize {
@@ -2584,6 +3305,7 @@ impl FolderView {
                 }
             }
         }
+        self.applying_selection.set(false);
         // Applying a passive/model selection must not reset an explicit cursor.
         // Keep it by name while the file is still listed; a removed item falls
         // back to the first selected item in visible order (never a name-sorted
@@ -2754,17 +3476,26 @@ impl FolderView {
             .or_else(|| self.selected_position())
             .unwrap_or(0)
             .min(count - 1);
-        let columns = self.column_count().max(1);
+        let columns = if self.list_mode() {
+            1
+        } else {
+            self.column_count().max(1)
+        };
         // Page moves use the visible viewport, not the grid's full scrollable
         // height, and the realised row pitch, which grows when a selected name
         // wraps to several lines.
+        let row_height = if self.list_mode() {
+            self.list_row_height()
+        } else {
+            self.measured_row_height()
+        };
         let rows = visible_page_rows(
-            self.scroller.vadjustment().page_size(),
-            self.measured_row_height(),
+            self.presenter_scroller().vadjustment().page_size(),
+            row_height,
         );
         let move_key = match key {
-            gdk::Key::Left => Some(GridKey::Left),
-            gdk::Key::Right => Some(GridKey::Right),
+            gdk::Key::Left if !self.list_mode() => Some(GridKey::Left),
+            gdk::Key::Right if !self.list_mode() => Some(GridKey::Right),
             gdk::Key::Up => Some(GridKey::Up),
             gdk::Key::Down => Some(GridKey::Down),
             gdk::Key::Home => Some(GridKey::Home),
@@ -2807,7 +3538,7 @@ impl FolderView {
                 NavMode::Focus => {}
             }
             self.scroll_to_item(target);
-            self.grid.grab_focus();
+            self.grab_grid_focus();
             return glib::Propagation::Stop;
         }
         if grid_owns_enter(key, modifiers) {
@@ -2824,6 +3555,16 @@ impl FolderView {
             .name()
             .map(std::ffi::OsStr::to_os_string)?;
         self.position_of_name(&name)
+    }
+
+    /// One list row's realised height, or the token's minimum before the first
+    /// row is allocated.
+    fn list_row_height(&self) -> f64 {
+        list_row_bounds(&self.list_cells.borrow()[..], &self.list)
+            .into_iter()
+            .map(|(_, bounds)| f64::from(bounds.height()).max(1.0))
+            .next()
+            .unwrap_or_else(|| f64::from(scaled(DIR_ROW_H, self.scale.get())).max(1.0))
     }
 
     /// The realised row pitch. A selected multi-line label can make the first
@@ -2982,11 +3723,13 @@ impl FolderView {
     }
 
     fn cancel_all_thumbnails(&self) {
-        let tokens: Vec<u64> = self.thumb_bindings.borrow().keys().copied().collect();
+        let mut tokens: Vec<u64> = self.thumb_bindings.borrow().keys().copied().collect();
+        tokens.extend(self.list_thumb_bindings.borrow().keys().copied());
         for token in tokens {
             self.thumbnails.borrow().cancel(token);
         }
         self.thumb_bindings.borrow_mut().clear();
+        self.list_thumb_bindings.borrow_mut().clear();
     }
 
     fn ensure_thumb_poll(self: &Rc<Self>) {
@@ -3003,43 +3746,82 @@ impl FolderView {
         *self.thumb_poll.borrow_mut() = Some(source);
     }
 
+    fn finish_grid_thumbnail(&self, event: crate::thumbs::ThumbEvent, binding: ThumbBinding) {
+        if event.key.revision != binding.revision {
+            return;
+        }
+        let Some(item) = binding.item.upgrade() else {
+            return;
+        };
+        let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
+            return;
+        };
+        if !thumbnail_binding_matches(
+            binding.name.as_os_str(),
+            &binding.revision,
+            info.name().as_os_str(),
+            &revision_from_info(&info),
+        ) {
+            return;
+        }
+        let Some(cell) = binding.cell.upgrade() else {
+            return;
+        };
+        let Some(image) = cell.first_child().and_downcast::<gtk::Image>() else {
+            return;
+        };
+        if let Some(failure) = &event.failure {
+            crate::log_verbose!("thumb", "no thumbnail for {:?}: {failure}", binding.name);
+        }
+        if let Some(image_data) = event.image {
+            let key = event.key.clone();
+            thumbs::insert(key.clone(), &image_data);
+            if let Some(texture) = thumbs::cached(&key) {
+                image.set_paintable(Some(&texture));
+            }
+        }
+    }
+
+    fn finish_list_thumbnail(&self, event: crate::thumbs::ThumbEvent, binding: ListThumbBinding) {
+        if event.key.revision != binding.revision {
+            return;
+        }
+        let Some(item) = binding.item.upgrade() else {
+            return;
+        };
+        let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
+            return;
+        };
+        if !thumbnail_binding_matches(
+            binding.name.as_os_str(),
+            &binding.revision,
+            info.name().as_os_str(),
+            &revision_from_info(&info),
+        ) {
+            return;
+        }
+        let Some(image) = binding.image.upgrade() else {
+            return;
+        };
+        if let Some(image_data) = event.image {
+            let key = event.key.clone();
+            thumbs::insert(key.clone(), &image_data);
+            if let Some(texture) = thumbs::cached(&key) {
+                image.set_paintable(Some(&texture));
+            }
+        }
+    }
+
     fn poll_thumbnails(self: &Rc<Self>) -> glib::ControlFlow {
         while let Some(event) = self.thumbnails.borrow().try_next() {
-            let Some(binding) = self.thumb_bindings.borrow_mut().remove(&event.token) else {
-                continue;
-            };
-            if event.key.revision != binding.revision {
-                continue;
-            }
-            let Some(item) = binding.item.upgrade() else {
-                continue;
-            };
-            let Some(info) = item.item().and_downcast::<gio::FileInfo>() else {
-                continue;
-            };
-            if !thumbnail_binding_matches(
-                binding.name.as_os_str(),
-                &binding.revision,
-                info.name().as_os_str(),
-                &revision_from_info(&info),
-            ) {
+            let binding = self.thumb_bindings.borrow_mut().remove(&event.token);
+            if let Some(binding) = binding {
+                self.finish_grid_thumbnail(event, binding);
                 continue;
             }
-            let Some(cell) = binding.cell.upgrade() else {
-                continue;
-            };
-            let Some(image) = cell.first_child().and_downcast::<gtk::Image>() else {
-                continue;
-            };
-            if let Some(failure) = &event.failure {
-                crate::log_verbose!("thumb", "no thumbnail for {:?}: {failure}", binding.name);
-            }
-            if let Some(image_data) = event.image {
-                let key = event.key.clone();
-                thumbs::insert(key.clone(), &image_data);
-                if let Some(texture) = thumbs::cached(&key) {
-                    image.set_paintable(Some(&texture));
-                }
+            let binding = self.list_thumb_bindings.borrow_mut().remove(&event.token);
+            if let Some(binding) = binding {
+                self.finish_list_thumbnail(event, binding);
             }
         }
         // Queue pressure is temporary: retry visible deferred demand whenever
@@ -3170,6 +3952,106 @@ fn make_cell(scale: f64) -> gtk::Box {
     cell
 }
 
+/// One list cell. Every column gets the same outer box, so the row's click,
+/// drag and context gestures never depend on which column the pointer is in.
+fn make_list_cell(by: SortBy, scale: f64) -> gtk::Box {
+    let cell = gtk::Box::new(gtk::Orientation::Horizontal, scaled(GAP_S, scale));
+    cell.add_css_class("gl-list-cell");
+    let text_align = if by == SortBy::Size {
+        gtk::Align::End
+    } else {
+        gtk::Align::Start
+    };
+    if by == SortBy::Name {
+        let image = gtk::Image::new();
+        image.add_css_class("gl-list-icon");
+        image.set_pixel_size(scaled(ICON_ROW, scale));
+        let label = gtk::Label::new(None);
+        label.add_css_class("gl-list-name");
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        // One character is a width floor, not a text limit; the column's
+        // expand gives the label the rest of the row.
+        label.set_width_chars(1);
+        cell.append(&image);
+        cell.append(&label);
+    } else {
+        let label = gtk::Label::new(None);
+        label.add_css_class("gl-list-meta");
+        label.set_xalign(if by == SortBy::Size { 1.0 } else { 0.0 });
+        label.set_halign(text_align);
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_width_chars(1);
+        cell.append(&label);
+    }
+    cell
+}
+
+/// The `index`th title widget in a column view's header row.
+fn nth_header_title(header: &impl IsA<gtk::Widget>, index: usize) -> Option<gtk::Widget> {
+    let mut child = header.first_child();
+    for _ in 0..index {
+        child = child?.next_sibling();
+    }
+    child
+}
+
+/// One realised row's union rectangle: every column's cell for the same
+/// position, widened to the whole row.
+fn list_row_bounds(
+    cells: &[(gtk::Widget, u32)],
+    origin: &impl IsA<gtk::Widget>,
+) -> Vec<(u32, graphene::Rect)> {
+    let mut rows: Vec<(u32, graphene::Rect)> = Vec::new();
+    for (widget, position) in cells {
+        let Some(bounds) = widget.compute_bounds(origin) else {
+            continue;
+        };
+        if let Some((_, row)) = rows.iter_mut().find(|(row, _)| row == position) {
+            let left = row.x().min(bounds.x());
+            let right = (row.x() + row.width()).max(bounds.x() + bounds.width());
+            let top = row.y().min(bounds.y());
+            let bottom = (row.y() + row.height()).max(bounds.y() + bounds.height());
+            *row = graphene::Rect::new(left, top, right - left, bottom - top);
+        } else {
+            rows.push((*position, bounds));
+        }
+    }
+    rows
+}
+
+fn set_list_text(cell: &gtk::Box, text: &str) {
+    if let Some(label) = cell.first_child().and_downcast::<gtk::Label>() {
+        label.set_text(text);
+        label.update_property(&[gtk::accessible::Property::Label(text)]);
+    }
+}
+
+/// The cached folder-size total for a directory row, if the size tooltip's
+/// service already walked it. The list never starts a walk of its own.
+fn folder_cached_bytes(view: &FolderView, info: &gio::FileInfo) -> Option<u64> {
+    if info.file_type() != gio::FileType::Directory {
+        return None;
+    }
+    let folder = view.current.borrow().clone()?;
+    let mut path = folder.join(info.name());
+    if !path.is_absolute() {
+        path = std::path::absolute(&path).unwrap_or(path);
+    }
+    let identity = RootIdentity {
+        path,
+        device: u64::from(info.attribute_uint32("unix::device")),
+        inode: info.attribute_uint64("unix::inode"),
+        modified_sec: info.attribute_uint64("time::modified") as i64,
+        modified_nsec: (info.attribute_uint32("time::modified-usec") as i64) * 1_000,
+    };
+    view.size_service
+        .cached_size(&identity)
+        .map(|size| size.totals.contents_bytes)
+}
+
 fn show_type_icon(image: &gtk::Image, info: &gio::FileInfo) {
     image.set_paintable(None::<&gdk::Paintable>);
     match file_icon::for_file_info(info) {
@@ -3177,6 +4059,13 @@ fn show_type_icon(image: &gtk::Image, info: &gio::FileInfo) {
         FileIcon::App(icon) => image.set_from_gicon(&icon),
         FileIcon::Placeholder => image.set_icon_name(Some("text-x-generic")),
     }
+}
+
+/// The creation time the listing asked for, in Unix seconds. A filesystem
+/// that records none leaves the attribute unset; that is `None`, not zero.
+fn created_seconds(info: &gio::FileInfo) -> Option<i64> {
+    info.has_attribute("time::created")
+        .then(|| info.attribute_uint64("time::created") as i64)
 }
 
 fn revision_from_info(info: &gio::FileInfo) -> FileRevision {
@@ -3286,6 +4175,7 @@ fn compare_objects(a: &glib::Object, b: &glib::Object, rule: SortRule) -> gtk::O
         },
         size: if rule.by == SortBy::Size { a.size() } else { 0 },
         kind: a_kind.as_str(),
+        created: created_seconds(a),
     };
     let b_key = sort::EntryKey {
         name: b_name.as_str(),
@@ -3299,6 +4189,7 @@ fn compare_objects(a: &glib::Object, b: &glib::Object, rule: SortRule) -> gtk::O
         },
         size: if rule.by == SortBy::Size { b.size() } else { 0 },
         kind: b_kind.as_str(),
+        created: created_seconds(b),
     };
     match sort::compare(&a_key, &b_key, rule) {
         std::cmp::Ordering::Less => gtk::Ordering::Smaller,
@@ -3378,5 +4269,210 @@ mod tests {
             std::ffi::OsStr::new("a.png"),
             &newer
         ));
+    }
+
+    struct QuietClipboard;
+
+    impl crate::fileops::clipboard::Reader for QuietClipboard {
+        fn read(
+            &self,
+            _display: Option<&gdk::Display>,
+            done: Box<dyn FnOnce(Result<crate::fileops::clipboard::ClipboardPayload, String>)>,
+        ) {
+            done(Err("no clipboard in this test".to_string()));
+        }
+    }
+
+    fn pump(millis: u64) {
+        let context = glib::MainContext::default();
+        let deadline = Instant::now() + Duration::from_millis(millis);
+        while Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "gimbal-p2ba-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("scratch folder");
+        path
+    }
+
+    /// P2at/P2as' shape: a real GTK process with its own scratch XDG dirs.
+    #[test]
+    fn real_list_view_shows_rows_and_a_size_header_click_writes_the_sort() {
+        let scratch = scratch_dir("list-outer");
+        let config = scratch.join("config");
+        let state = scratch.join("state");
+        let data = scratch.join("data");
+        std::fs::create_dir_all(&config).expect("scratch config");
+        std::fs::create_dir_all(&state).expect("scratch state");
+        std::fs::create_dir_all(&data).expect("scratch data");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "folder::view::tests::real_list_view_shows_rows_and_a_size_header_click_writes_the_sort_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .output()
+            .expect("the real list-view regression");
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(
+            output.status.success(),
+            "the real list-view regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the inner regression did not run"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process through the subprocess list-view regression"]
+    fn real_list_view_shows_rows_and_a_size_header_click_writes_the_sort_inner() {
+        gtk::init().expect("the list regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+
+        let scratch = scratch_dir("list-inner");
+        let home = scratch.join("home");
+        let folder = scratch.join("folder");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("a.txt"), b"short").expect("a");
+        std::fs::write(folder.join("b.txt"), b"a little longer").expect("b");
+        std::fs::write(folder.join("c.txt"), b"the longest one of all").expect("c");
+        std::fs::create_dir_all(folder.join("folder")).expect("subfolder");
+
+        let process = Process::headless(scratch.join("config.toml"), home, Rc::new(QuietClipboard));
+        let window_id = process.seed_window(folder.clone());
+        let status = StatusLine::new();
+        let view = FolderView::new(&process, window_id, status, 1.0, None, None);
+        let window = gtk::Window::new();
+        window.set_default_size(1000, 700);
+        window.set_child(Some(view.widget()));
+        window.present();
+        view.set_folder(
+            &folder,
+            SortRule {
+                by: SortBy::Name,
+                order: SortOrder::Ascending,
+                folders_first: true,
+            },
+            None,
+            false,
+            false,
+        );
+        view.set_view_mode(ViewMode::List);
+        pump(700);
+
+        let names: Vec<String> = view
+            .listed_names()
+            .into_iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["folder", "a.txt", "b.txt", "c.txt"],
+            "the list shows the folder's rows in the sorted order"
+        );
+        assert!(
+            !view.list_cells.borrow().is_empty(),
+            "the ColumnView realised rows"
+        );
+        assert_eq!(
+            view.stack.visible_child_name().as_deref(),
+            Some("list"),
+            "the list page is the visible presenter"
+        );
+        let header = view.list.first_child().expect("the column header");
+        assert!(
+            header.first_child().is_some(),
+            "the header carries the five column titles"
+        );
+        let sort_icon = |index: usize| -> gtk::Widget {
+            let mut title = header.first_child().expect("a column title");
+            for _ in 0..index {
+                title = title.next_sibling().expect("the next column title");
+            }
+            title
+                .first_child()
+                .expect("the title box")
+                .last_child()
+                .expect("the sort indicator")
+        };
+        assert!(
+            sort_icon(0).has_css_class("ascending"),
+            "the Name header starts with GTK's ascending arrow"
+        );
+        assert_eq!(
+            gtk::prelude::ScrollableExt::vadjustment(&view.list)
+                .expect("the column view's adjustment"),
+            view.list_scroller.vadjustment(),
+            "the column view scrolls through its own scroller"
+        );
+
+        view.sort_from_header(SortBy::Size);
+        pump(200);
+        {
+            let config = process.config.borrow();
+            assert_eq!(config.config().sort.by, SortBy::Size);
+            assert_eq!(config.config().sort.order, SortOrder::Ascending);
+        }
+        assert_eq!(
+            view.listed_names(),
+            [
+                OsString::from("folder"),
+                OsString::from("a.txt"),
+                OsString::from("b.txt"),
+                OsString::from("c.txt")
+            ],
+            "folders first, then smallest to largest"
+        );
+        assert!(
+            sort_icon(1).has_css_class("ascending"),
+            "the Size header shows the arrow after its click"
+        );
+        assert!(
+            sort_icon(0).has_css_class("unsorted"),
+            "the Name header is no longer the sorted one"
+        );
+        view.sort_from_header(SortBy::Size);
+        pump(200);
+        {
+            let config = process.config.borrow();
+            assert_eq!(config.config().sort.order, SortOrder::Descending);
+            assert_eq!(config.config().sort.by, SortBy::Size);
+        }
+        assert_eq!(
+            view.listed_names(),
+            [
+                OsString::from("folder"),
+                OsString::from("c.txt"),
+                OsString::from("b.txt"),
+                OsString::from("a.txt")
+            ],
+            "the second click reverses, and the folder stays first"
+        );
+        assert_eq!(
+            view.list_columns.borrow()[1].0,
+            SortBy::Size,
+            "the Size column is the second header"
+        );
+
+        window.destroy();
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

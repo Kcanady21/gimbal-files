@@ -85,6 +85,8 @@ fn the_v1_catalogue_has_every_reviewed_command_in_order() {
         "view.clear-folder-sort",
         "view.set-hidden",
         "view.toggle-hidden",
+        "view.set-mode",
+        "view.toggle-mode",
         "hotkey.set",
         "hotkey.remove",
         "hotkey.reset",
@@ -1552,7 +1554,7 @@ fn usage_lists_arguments_in_catalogue_order() {
     let sort = registry.command("view.set-sort").expect("catalogue");
     assert_eq!(
         sort.usage(),
-        "view.set-sort by (name|modified|size|type) order (ascending|descending) scope? (folder|global; default folder)"
+        "view.set-sort by (name|modified|size|type|created) order (ascending|descending) scope? (folder|global; default folder)"
     );
 
     let trash = registry.command("file.trash").expect("catalogue");

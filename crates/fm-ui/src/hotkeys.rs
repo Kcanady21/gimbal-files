@@ -205,6 +205,7 @@ pub const NAMES: &[(&str, &str)] = &[
         "Use the global sort for this folder",
     ),
     ("view.toggle-hidden", "Show or hide hidden files"),
+    ("view.toggle-mode", "Switch between grid and list"),
     ("pins.add", "Pin this folder"),
 ];
 

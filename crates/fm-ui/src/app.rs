@@ -18,7 +18,7 @@ pub mod properties;
 
 use adw::prelude::*;
 use fm_core::command::{Caller, CheckedCommand, Effect, Invocation, Outcome, Registry, Value};
-use fm_core::config::{self, Change, ConfigFile};
+use fm_core::config::{self, Change, ConfigFile, ViewMode};
 use fm_core::fileops::{Decisions, Plan, Report, Request, TrashIdentity, TrashUri};
 use fm_core::portals_conf;
 use fm_core::preview::Selection;
@@ -898,6 +898,31 @@ impl Process {
     /// The `[view] show_hidden` setting, straight from the one config.
     pub fn show_hidden(&self) -> bool {
         self.config.borrow().config().view.show_hidden
+    }
+
+    /// The app-wide `[view] mode`, straight from the one config.
+    pub(crate) fn view_mode(&self) -> ViewMode {
+        self.config.borrow().config().view.mode
+    }
+
+    /// Apply a mode change from any caller to every live view, then sync every
+    /// window's header toggle. The file chooser reads it through the same
+    /// registered views and never writes it back.
+    fn apply_view_mode(self: &Rc<Self>, mode: ViewMode) {
+        let views = self.live_folder_views();
+        for view in &views {
+            view.set_view_mode(mode);
+        }
+        crate::log!(
+            "view",
+            "mode is now {} in {} view(s)",
+            mode.as_str(),
+            views.len()
+        );
+        let windows: Vec<Rc<WindowUi>> = self.windows.borrow().values().cloned().collect();
+        for ui in windows {
+            ui.header().refresh_view_mode(mode);
+        }
     }
 
     /// A restored session may name a hidden item in a selection: it was saved
@@ -3586,6 +3611,9 @@ impl Process {
             }
             Change::SetShowHidden(show) => {
                 self.apply_show_hidden(*show);
+            }
+            Change::SetViewMode(mode) => {
+                self.apply_view_mode(*mode);
             }
             Change::BindHotkey { .. }
             | Change::RemoveHotkey { .. }

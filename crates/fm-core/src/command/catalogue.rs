@@ -9,9 +9,10 @@ use super::{
 
 const SIDES: &[&str] = &["left", "right"];
 const SECTIONS: &[&str] = &["recent", "devices", "internal", "remote"];
-const SORT_BY: &[&str] = &["name", "modified", "size", "type"];
+const SORT_BY: &[&str] = &["name", "modified", "size", "type", "created"];
 const SORT_ORDER: &[&str] = &["ascending", "descending"];
 const SORT_SCOPE: &[&str] = &["folder", "global"];
+const VIEW_MODES: &[&str] = &["grid", "list"];
 
 const PATH_FROM_CURRENT_FOLDER: ArgSpec = ArgSpec {
     name: "path",
@@ -704,6 +705,28 @@ pub const COMMANDS: &[CommandSpec] = &[
         undo: false,
         arguments: &[],
     },
+    // P2ba: one app-wide presentation setting. `set-mode` needs a mode and is
+    // therefore not bindable; the no-argument flip is what the header button
+    // and a shortcut use.
+    CommandSpec {
+        name: "view.set-mode",
+        summary: "Show folders as a grid or a list.",
+        effect: Effect::Settings,
+        undo: false,
+        arguments: &[ArgSpec {
+            name: "mode",
+            kind: ArgKind::Choice(VIEW_MODES),
+            presence: Presence::Required,
+            default: None,
+        }],
+    },
+    CommandSpec {
+        name: "view.toggle-mode",
+        summary: "Switch between the grid and the list.",
+        effect: Effect::Settings,
+        undo: false,
+        arguments: &[],
+    },
     // P2as: the Settings shortcut editor. Every entry is a UI-only Settings
     // command; the registry refuses the agent socket, the CLI and hotkeys
     // before a handler or a config write, so an agent can never rebind
@@ -1089,5 +1112,28 @@ mod tests {
         assert!(!toggle.undo);
         assert!(toggle.arguments.is_empty());
         assert!(!toggle.summary.is_empty());
+    }
+
+    #[test]
+    fn view_mode_commands_are_settings_commands_and_only_the_flip_is_bindable() {
+        let set = drive_command("view.set-mode");
+        assert_eq!(set.effect, Effect::Settings);
+        assert!(!set.undo);
+        assert_eq!(set.arguments.len(), 1);
+        assert_eq!(set.arguments[0].name, "mode");
+        assert!(matches!(set.arguments[0].kind, ArgKind::Choice(VIEW_MODES)));
+        assert!(matches!(set.arguments[0].presence, Presence::Required));
+        assert!(!set.summary.is_empty());
+        assert!(
+            !is_bindable("view.set-mode"),
+            "a required choice cannot be bound without an editor for its argument"
+        );
+
+        let toggle = drive_command("view.toggle-mode");
+        assert_eq!(toggle.effect, Effect::Settings);
+        assert!(!toggle.undo);
+        assert!(toggle.arguments.is_empty());
+        assert!(!toggle.summary.is_empty());
+        assert!(is_bindable("view.toggle-mode"));
     }
 }

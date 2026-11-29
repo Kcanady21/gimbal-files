@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use fm_core::command::{Caller, Invocation};
-use fm_core::config::{Config, SortBy, SortOrder, SortRule};
+use fm_core::config::{Config, SortBy, SortOrder, SortRule, ViewMode};
 use fm_core::workspace::{Group, Window, WindowId};
 use gtk::{gdk, gio, glib, pango};
 
@@ -279,6 +279,9 @@ pub struct Header {
     up: gtk::Button,
     refresh: gtk::Button,
     search_icon: gtk::Button,
+    /// The grid/list toggle between the path field and the search box. It
+    /// shows the mode a click switches to.
+    view_toggle: gtk::Button,
     search: gtk::Revealer,
     search_field: gtk::Box,
     search_entry: gtk::Entry,
@@ -394,6 +397,12 @@ impl Header {
         path.append(&refresh);
         row.append(&path);
 
+        // P2ba: the grid/list toggle. It shows the other mode's icon, and its
+        // own class gives it one 24 px gap from the path and none after,
+        // because the search pill already carries a left gap.
+        let view_toggle = icon_button("view-list-symbolic", "viewtoggle");
+        row.append(&view_toggle);
+
         // The search pill sits between the path field and Trash (P2ax); when
         // its field opens it takes the width from the stretching path bar.
         row.append(&search_box);
@@ -444,6 +453,7 @@ impl Header {
             up,
             refresh,
             search_icon,
+            view_toggle,
             search,
             search_field: field,
             search_entry,
@@ -590,6 +600,21 @@ impl Header {
         switch.set_sensitive(!missing);
         test.set_sensitive(!missing);
         label.set_text(&initial_file_chooser_line(disk_health));
+    }
+
+    /// Show the mode a click on the header toggle switches to: the list icon
+    /// while the grid is showing, the grid icon while the list is showing.
+    pub fn refresh_view_mode(&self, mode: ViewMode) {
+        let (icon, tooltip) = match mode {
+            ViewMode::Grid => ("view-list-symbolic", "List view"),
+            ViewMode::List => ("view-grid-symbolic", "Grid view"),
+        };
+        if let Some(image) = self.view_toggle.child().and_downcast::<gtk::Image>() {
+            image.set_icon_name(Some(icon));
+        }
+        self.view_toggle.set_tooltip_text(Some(tooltip));
+        self.view_toggle
+            .update_property(&[gtk::accessible::Property::Label(tooltip)]);
     }
 
     /// Sync the open Settings menu's Show hidden files switch after a change
@@ -2183,6 +2208,16 @@ impl Header {
                 ui.dispatch(Caller::Ui, Invocation::new("search.open", Vec::new()));
             }
         });
+        self.refresh_view_mode(
+            ui.process_upgrade()
+                .map_or(ViewMode::Grid, |process| process.view_mode()),
+        );
+        let header_view = self.clone();
+        self.view_toggle.connect_clicked(move |_| {
+            if let Some(ui) = header_view.window_ui() {
+                ui.dispatch(Caller::Ui, Invocation::new("view.toggle-mode", Vec::new()));
+            }
+        });
         let header_activate = self.clone();
         self.search_entry.connect_activate(move |entry| {
             // The registry keeps its nonempty Text rule. Enter on an empty
@@ -2351,10 +2386,16 @@ fn open_settings_menu(ui: &Rc<WindowUi>, anchor: &gtk::Button) {
     sort_heading.add_css_class("gl-menu-item");
     menu.append(&sort_heading);
 
-    let keys: Vec<(SortBy, SortRow)> = [SortBy::Name, SortBy::Modified, SortBy::Size, SortBy::Type]
-        .into_iter()
-        .map(|by| (by, sort_row(&menu)))
-        .collect();
+    let keys: Vec<(SortBy, SortRow)> = [
+        SortBy::Name,
+        SortBy::Modified,
+        SortBy::Size,
+        SortBy::Type,
+        SortBy::Created,
+    ]
+    .into_iter()
+    .map(|by| (by, sort_row(&menu)))
+    .collect();
     let orders: Vec<(SortOrder, SortRow)> = [SortOrder::Ascending, SortOrder::Descending]
         .into_iter()
         .map(|order| (order, sort_row(&menu)))
@@ -3329,6 +3370,7 @@ pub fn sort_key_label(by: SortBy) -> &'static str {
         SortBy::Modified => "Date modified",
         SortBy::Size => "Size",
         SortBy::Type => "Type",
+        SortBy::Created => "Created",
     }
 }
 
@@ -3340,6 +3382,8 @@ pub fn sort_order_label(by: SortBy, order: SortOrder) -> &'static str {
         (SortBy::Modified, SortOrder::Descending) => "Newest first",
         (SortBy::Size, SortOrder::Ascending) => "Smallest first",
         (SortBy::Size, SortOrder::Descending) => "Largest first",
+        (SortBy::Created, SortOrder::Ascending) => "Oldest first",
+        (SortBy::Created, SortOrder::Descending) => "Newest first",
     }
 }
 

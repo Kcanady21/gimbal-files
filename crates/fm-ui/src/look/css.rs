@@ -115,6 +115,7 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-icon-button:active {{ background-color: {ACTIVE}; }}
 .gl-icon-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-icon-button.nav {{ padding: 0 {gs}px; min-width: {inav}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {inav}px; margin-right: {gl}px; }}
+.gl-icon-button.viewtoggle {{ padding: 0 {gs}px; min-width: {inav}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {inav}px; margin-left: {gl}px; }}
 .gl-icon-button.searchbtn {{ padding: 0 {gs}px; min-width: {isearch}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {isearch}px; }}
 .gl-icon-button.winbtn {{ padding: 0 {gs}px; min-width: {ismall}px; min-height: {ismall}px; border-radius: {ri}px; -gtk-icon-size: {ismall}px; margin-left: {gl}px; }}
 .gl-icon-button.winbtn.left {{ margin-left: 0; margin-right: {gl}px; }}
@@ -196,6 +197,12 @@ gridview > child {{ padding: 0; }}
 .gl-cell {{ min-width: {cellw}px; min-height: {cellh}px; }}
 .gl-cell.gl-rubber-hit {{ background-color: alpha(@accent_bg_color, 0.30); border-radius: {r}px; }}
 .gl-cell.hidden {{ opacity: {dim:.2}; }}
+.gl-list-cell {{ min-height: {dirrow}px; padding: 0 {gm}px; }}
+.gl-list-cell.hidden {{ opacity: {dim:.2}; }}
+.gl-list-icon {{ -gtk-icon-size: {irow}px; color: {FG}; -gtk-icon-palette: {folder_palette}; }}
+.gl-list-name {{ font-size: {trow}px; color: {FG}; }}
+.gl-list-meta {{ font-size: {tsmall}px; color: alpha({FG}, 0.8); }}
+.gl-list header button {{ padding: 0 {gs}px; min-height: {dirrow}px; font-size: {tsmall}px; }}
 .gl-rubber-band {{ background-color: alpha(@accent_bg_color, 0.18); border: {thin}px solid @accent_color; border-radius: {ri}px; }}
 .gl-cell image {{ -gtk-icon-size: {igrid}px; color: {FG}; -gtk-icon-palette: {folder_palette}; }}
 .gl-cell label {{ font-size: {trow}px; }}
@@ -313,6 +320,9 @@ window.gimbal-look .gl-openwith-list row:selected {{ background-color: alpha(@ac
 window.gimbal-look .gl-frame .gl-search-list row:selected {{ background-color: alpha(@accent_bg_color, 0.45); border-radius: {r}px; }}
 window.gimbal-look .gl-frame gridview, window.gimbal-look .gl-frame listview, window.gimbal-look .gl-frame textview, window.gimbal-look .gl-frame textview > text, window.gimbal-look .gl-frame scrolledwindow, window.gimbal-look .gl-frame viewport, window.gimbal-look .gl-frame gridview > child, window.gimbal-look windowhandle {{ background-color: transparent; }}
 window.gimbal-look .gl-frame gridview > child:selected {{ background-color: alpha(@accent_bg_color, 0.45); border-radius: {r}px; }}
+window.gimbal-look .gl-frame columnview > listview > row:selected {{ background-color: alpha(@accent_bg_color, 0.45); border-radius: {r}px; }}
+window.gimbal-look .gl-frame columnview > listview > row:hover {{ background-color: alpha({FG}, 0.10); border-radius: {r}px; }}
+window.gimbal-look .gl-frame columnview > listview > row:selected:hover {{ background-color: alpha(@accent_bg_color, 0.58); border-radius: {r}px; }}
 window.gimbal-look .gl-frame gridview > child:hover {{ background-color: alpha({FG}, 0.10); border-radius: {r}px; }}
 window.gimbal-look .gl-frame gridview > child:selected:hover {{ background-color: alpha(@accent_bg_color, 0.58); border-radius: {r}px; }}",
         pinrow = p(PIN_ROW_H),
@@ -388,9 +398,9 @@ pub fn window_button_width(scale: f64) -> i32 {
 }
 
 /// The outer width of one header nav button: the glyph, the horizontal padding
-/// and the right margin `.gl-icon-button.nav` gives it. The four nav buttons and
-/// P2aq's new-tab button share the class, so `header_fits` counts this width
-/// five times, which is also the button's width plus the gap to the path field.
+/// and the right margin `.gl-icon-button.nav` gives it. The four nav buttons,
+/// P2aq's new-tab button and P2ba's view toggle all cost this width (the toggle
+/// carries the same margin on its left), so `header_fits` counts it six times.
 /// Built here so the stylesheet and the estimate cannot drift apart, as
 /// `window_button_width` does for the window buttons.
 pub fn nav_button_width(scale: f64) -> i32 {
@@ -407,12 +417,16 @@ pub fn header_fits(available: i32, pills: usize, window_buttons: usize, scale: f
     let search = p(ICON_SEARCH) + 2 * p(GAP_S) + 2 * p(GAP_L);
     let right = p(TRASH) + p(GAP_L) + window_buttons as i32 * window_button_width(scale);
     let new_tab = nav_button_width(scale);
+    // The grid/list toggle shares the nav look and its width, on the path's
+    // right, before the search box.
+    let view_toggle = nav_button_width(scale);
     let strip = if pills == 0 {
         0
     } else {
         pills as i32 * p(PILL_W) + (pills as i32 - 1) * p(GAP_L)
     };
-    let free = available - insets - nav - search - right - p(GAP_XL) - strip - new_tab;
+    let free =
+        available - insets - nav - search - right - p(GAP_XL) - strip - new_tab - view_toggle;
     let fits = free >= p(PATH_MIN);
     Fit {
         fits,
@@ -740,6 +754,7 @@ mod tests {
         let half = css(0.5, None, PLAIN);
         for rule in [
             ".gl-icon-button.winbtn { padding: 0 8px; min-width: 24px; min-height: 24px;",
+            ".gl-icon-button.viewtoggle { padding: 0 8px; min-width: 32px; min-height: 50px;",
             ".gl-field .gl-icon-button { padding: 0; min-width: 24px; min-height: 24px;",
             ".gl-trash { all: unset; min-width: 48px; min-height: 48px; -gtk-icon-size: 24px; border-radius:",
         ] {
@@ -747,6 +762,7 @@ mod tests {
         }
         for rule in [
             ".gl-icon-button.winbtn { padding: 0 4px; min-width: 12px; min-height: 12px;",
+            ".gl-icon-button.viewtoggle { padding: 0 4px; min-width: 16px; min-height: 25px;",
             ".gl-field .gl-icon-button { padding: 0; min-width: 12px; min-height: 12px;",
             ".gl-trash { all: unset; min-width: 24px; min-height: 24px; -gtk-icon-size: 12px; border-radius:",
         ] {
@@ -754,6 +770,15 @@ mod tests {
         }
         // The nav arrows and the search glyph are untouched at 32 px.
         assert!(full.contains(".gl-search-glyph { -gtk-icon-size: 32px;"));
+        // The list's rows and icons scale with the same tokens.
+        for rule in [
+            ".gl-list-cell { min-height: 32px; padding: 0 16px; }",
+            ".gl-list-icon { -gtk-icon-size: 32px;",
+            ".gl-list-name { font-size: 20px;",
+        ] {
+            assert!(full.contains(rule), "missing {rule:?}");
+        }
+        assert!(half.contains(".gl-list-cell { min-height: 16px; padding: 0 8px; }"));
 
         // One drawn window button: a 24 px glyph, 8 px padding either side and
         // a 24 px left margin. The Trash box keeps its 48 px outer size, so the
@@ -766,8 +791,8 @@ mod tests {
         assert_eq!(right + window_button_width(1.0), 264);
         // `header_fits` charges exactly this much for the chrome it always
         // draws, so the fit maths and the stylesheet cannot drift apart. P2aq's
-        // new-tab button shares the nav look, so its width and right margin
-        // (72 px at scale 1) are one more nav unit.
+        // new-tab button and P2ba's view toggle share the nav look, so each
+        // width and its margin (72 px at scale 1) is one more nav unit.
         assert_eq!(nav_button_width(1.0), 72);
         assert_eq!(nav_button_width(0.5), 36);
         let fixed = 2 * scaled(HEADER_INSET, 1.0)
@@ -777,24 +802,24 @@ mod tests {
             + 2 * scaled(GAP_L, 1.0)
             + right
             + scaled(GAP_XL, 1.0)
-            + nav_button_width(1.0);
+            + 2 * nav_button_width(1.0);
         assert_eq!(header_fits(2000, 0, 2, 1.0).path_width, 2000 - fixed);
     }
 
     #[test]
     fn the_new_tab_button_costs_its_own_nav_width() {
         // Two pills used to fit at 1524 px; with the button they collapse
-        // there. 1620 px is the last width that keeps the path at PATH_MIN
-        // (1596 before P2ax gave the search box its own 24 px left gap).
+        // there. 1692 px is the last width that keeps the path at PATH_MIN
+        // (1620 before P2ba added the view toggle's 72 px).
         assert!(!header_fits(1524, 2, 2, 1.0).fits);
         assert_eq!(
-            header_fits(1620, 2, 2, 1.0),
+            header_fits(1692, 2, 2, 1.0),
             Fit {
                 fits: true,
                 path_width: 320
             }
         );
-        assert!(!header_fits(1619, 2, 2, 1.0).fits);
+        assert!(!header_fits(1691, 2, 2, 1.0).fits);
         // At a fixed width the path loses exactly the button plus its gap.
         let with = header_fits(2000, 2, 2, 1.0).path_width;
         let without = 2000
@@ -809,7 +834,7 @@ mod tests {
                 + scaled(GAP_XL, 1.0)
                 + 2 * scaled(PILL_W, 1.0)
                 + scaled(GAP_L, 1.0));
-        assert_eq!(without - with, nav_button_width(1.0));
+        assert_eq!(without - with, 2 * nav_button_width(1.0));
     }
 
     #[test]
@@ -857,45 +882,45 @@ mod tests {
             wide.fits && wide.path_width > 960,
             "the path must stretch past 960: {wide:?}"
         );
-        for available in 1620..=2560 {
+        for available in 1692..=2560 {
             let fit = header_fits(available, 2, 2, 1.0);
             assert!(fit.fits && fit.path_width >= 320, "at {available}: {fit:?}");
         }
         assert_eq!(
-            header_fits(1624, 2, 2, 1.0),
+            header_fits(1696, 2, 2, 1.0),
             Fit {
                 fits: true,
                 path_width: 324
             }
         );
         assert_eq!(
-            header_fits(1620, 2, 2, 1.0),
+            header_fits(1692, 2, 2, 1.0),
             Fit {
                 fits: true,
                 path_width: 320
             }
         );
-        let collapsed = header_fits(1619, 2, 2, 1.0);
+        let collapsed = header_fits(1691, 2, 2, 1.0);
         assert!(
             !collapsed.fits && collapsed.path_width == 320,
             "{collapsed:?}"
         );
         assert_eq!(
-            header_fits(812, 2, 2, 0.5),
+            header_fits(850, 2, 2, 0.5),
             Fit {
                 fits: true,
-                path_width: 162
+                path_width: 164
             }
         );
         assert_eq!(
-            header_fits(810, 2, 2, 0.5),
+            header_fits(846, 2, 2, 0.5),
             Fit {
                 fits: true,
                 path_width: 160
             }
         );
-        assert!(!header_fits(809, 2, 2, 0.5).fits);
-        assert!(header_fits(1600, 2, 2, 0.5).path_width > 480);
+        assert!(!header_fits(845, 2, 2, 0.5).fits);
+        assert!(header_fits(1692, 2, 2, 0.5).path_width > 480);
     }
 
     #[test]

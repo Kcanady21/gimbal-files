@@ -404,6 +404,7 @@ pub enum SortBy {
     Modified,
     Size,
     Type,
+    Created,
 }
 
 impl SortBy {
@@ -413,6 +414,7 @@ impl SortBy {
             "modified" => Some(Self::Modified),
             "size" => Some(Self::Size),
             "type" => Some(Self::Type),
+            "created" => Some(Self::Created),
             _ => None,
         }
     }
@@ -423,6 +425,7 @@ impl SortBy {
             Self::Modified => "modified",
             Self::Size => "size",
             Self::Type => "type",
+            Self::Created => "created",
         }
     }
 }
@@ -561,15 +564,51 @@ pub struct Integration {
     pub show_in_folder: bool,
 }
 
-/// The folder-listing switches. Off unless the user turns them on. Like
-/// `[integration]` and `[updates]`, this section is layered from the system
-/// defaults file, so a distro like GimbalOS could ship a starting value; the
-/// user's own file always wins.
+/// How the shared folder models are presented. One app-wide setting, owned by
+/// `view.set-mode` / `view.toggle-mode`; the file chooser follows it read-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+impl ViewMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "grid" => Some(Self::Grid),
+            "list" => Some(Self::List),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::List => "list",
+        }
+    }
+
+    /// The mode a click on the header toggle switches to.
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Grid => Self::List,
+            Self::List => Self::Grid,
+        }
+    }
+}
+
+/// The folder-listing switches. Hidden files default Off; the view mode
+/// defaults to the grid. Like `[integration]` and `[updates]`, this section is
+/// layered from the system defaults file, so a distro like GimbalOS could ship
+/// a starting value; the user's own file always wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct View {
     /// Show names that begin with `.`, dimmed. One app-wide setting owned by
     /// `view.set-hidden` / `view.toggle-hidden`.
     pub show_hidden: bool,
+    /// Present the shared model chain as a grid or a list.
+    pub mode: ViewMode,
 }
 
 impl Default for Config {
@@ -713,6 +752,8 @@ pub enum Change {
     SetShowInFolder(bool),
     /// Show or hide names that begin with `.` in every folder view.
     SetShowHidden(bool),
+    /// Present every folder view as a grid or a list.
+    SetViewMode(ViewMode),
     /// Bind `accelerator` to a bindable command, replacing whatever it ran.
     BindHotkey {
         accelerator: String,
@@ -1184,6 +1225,12 @@ pub fn change_for(
         // The no-argument flip: the saved value decides the next one, so a
         // hotkey, the menu entry, the switch and the socket all agree.
         "view.toggle-hidden" => Some(Change::SetShowHidden(!config.view.show_hidden)),
+        "view.set-mode" => {
+            let mode = ViewMode::parse(choice_argument(command, "mode")?)?;
+            Some(Change::SetViewMode(mode))
+        }
+        // The no-argument flip the header toggle and a hotkey use.
+        "view.toggle-mode" => Some(Change::SetViewMode(config.view.mode.toggled())),
         // P2as: the shortcut editor. fm-core has no GTK, so it checks the
         // bindable target and a non-empty accelerator; the dialog checks that
         // `gtk::accelerator_parse` accepts the string before it dispatches.
@@ -1914,10 +1961,11 @@ impl Loader<'_> {
         config.integration.show_in_folder = valid && show_in_folder;
     }
 
-    /// `[view] show_hidden = true|false`. The default is Off. As with
+    /// `[view] show_hidden = true|false` and `[view] mode = "grid"|"list"`.
+    /// Hidden files default Off and the mode defaults to the grid. As with
     /// `[agent]`, `[updates]` and `[integration]`, the whole section must be
-    /// valid before its bool applies: a wrong shape, an unknown key or a wrong
-    /// type leaves the default Off. A missing key keeps the value from the
+    /// valid before its values apply: a wrong shape, an unknown key or a wrong
+    /// type leaves the defaults. A missing key keeps the value from the
     /// defaults file (or the built-in default). Unlike `[agent]`, this section
     /// is layered from the defaults file, so a distro like GimbalOS could
     /// ship a starting value; the user's own file wins.
@@ -1933,26 +1981,42 @@ impl Loader<'_> {
 
         let mut valid = true;
         for (key, value) in table.iter() {
-            if key != "show_hidden" {
+            if key != "show_hidden" && key != "mode" {
                 self.unknown_entry(table, "view", key, value);
                 valid = false;
             }
         }
 
-        let Some(item) = table.get("show_hidden") else {
-            if !valid {
-                config.view = View::default();
+        let mut show_hidden = config.view.show_hidden;
+        if let Some(item) = table.get("show_hidden") {
+            match self.read_bool(item, "view.show_hidden") {
+                Some(value) => show_hidden = value,
+                None => valid = false,
             }
-            return;
-        };
-        let show_hidden = match self.read_bool(item, "view.show_hidden") {
-            Some(value) => value,
-            None => {
-                valid = false;
-                false
+        }
+        let mut mode = config.view.mode;
+        if let Some(item) = table.get("mode") {
+            match self.read_string(item, "view.mode") {
+                Some(text) => match ViewMode::parse(&text) {
+                    Some(value) => mode = value,
+                    None => {
+                        self.report_item(
+                            ConfigProblemKind::BadChoice,
+                            "view.mode",
+                            item,
+                            format!("`{text}` is not `grid` or `list`"),
+                        );
+                        valid = false;
+                    }
+                },
+                None => valid = false,
             }
+        }
+        config.view = if valid {
+            View { show_hidden, mode }
+        } else {
+            View::default()
         };
-        config.view.show_hidden = valid && show_hidden;
     }
 
     fn read_inline_hotkey(&mut self, inline: &InlineTable, key: &str) -> Option<Hotkey> {
@@ -2180,7 +2244,7 @@ impl Loader<'_> {
                     ConfigProblemKind::BadChoice,
                     key,
                     item,
-                    format!("`{text}` is not `name`, `modified`, `size` or `type`"),
+                    format!("`{text}` is not `name`, `modified`, `size`, `type` or `created`"),
                 );
                 None
             }
@@ -2339,6 +2403,7 @@ fn apply_to_config(config: &mut Config, change: &Change) {
         Change::SetUpdatesEnabled(enabled) => config.updates.check = *enabled,
         Change::SetShowInFolder(enabled) => config.integration.show_in_folder = *enabled,
         Change::SetShowHidden(show) => config.view.show_hidden = *show,
+        Change::SetViewMode(mode) => config.view.mode = *mode,
         Change::BindHotkey {
             accelerator,
             command,
@@ -2591,6 +2656,9 @@ fn apply_to_document(document: &mut DocumentMut, change: &Change, config: &Confi
         }
         Change::SetShowHidden(show) => {
             set_root_value(document, "view", "show_hidden", Value::from(*show));
+        }
+        Change::SetViewMode(mode) => {
+            set_root_value(document, "view", "mode", Value::from(mode.as_str()));
         }
         Change::BindHotkey {
             accelerator,
@@ -4048,6 +4116,8 @@ order = "ascending"
             ("view.clear-folder-sort", &["view.clear-folder-sort"]),
             ("view.set-hidden", &["view.set-hidden", "enabled=true"]),
             ("view.toggle-hidden", &["view.toggle-hidden"]),
+            ("view.set-mode", &["view.set-mode", "mode=list"]),
+            ("view.toggle-mode", &["view.toggle-mode"]),
             (
                 "hotkey.set",
                 &["hotkey.set", "accelerator=<Control>j", "command=nav.back"],
@@ -4738,6 +4808,94 @@ answer = 42
             Some(Change::SetShowHidden(false)),
             "hidden files are on, so the toggle turns them off"
         );
+    }
+
+    #[test]
+    fn view_mode_round_trips_and_an_unknown_value_falls_back_to_grid() {
+        let temp = TempDir::new("view-mode");
+        let home = temp.path();
+        let path = temp.write("config.toml", "[view]\nmode = \"list\"\n");
+        let (file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(file.config().view.mode, ViewMode::List);
+
+        let (mut file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        file.apply(Change::SetViewMode(ViewMode::Grid))
+            .expect("saves");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("mode = \"grid\""), "{text}");
+
+        let bad = temp.write("bad.toml", "[view]\nmode = \"table\"\n");
+        let (file, problems) = ConfigFile::load_with(&bad, home, &SpecialFolders::default());
+        assert_eq!(file.config().view.mode, ViewMode::Grid);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ConfigProblemKind::BadChoice);
+        assert_eq!(problems[0].key, "view.mode");
+
+        let (file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            file.config().view.mode,
+            ViewMode::Grid,
+            "the last save kept the grid"
+        );
+    }
+
+    #[test]
+    fn view_mode_changes_parse_the_choice_and_the_flip_comes_from_the_saved_mode() {
+        let home = Path::new("/tmp/home");
+        let config = default_config(home);
+        let list = check("view.set-mode", &["view.set-mode", "mode=list"]);
+        assert_eq!(
+            change_for(&list, &config, home),
+            Some(Change::SetViewMode(ViewMode::List))
+        );
+        let grid = check("view.set-mode", &["view.set-mode", "mode=grid"]);
+        assert_eq!(
+            change_for(&grid, &config, home),
+            Some(Change::SetViewMode(ViewMode::Grid))
+        );
+        let toggle = check("view.toggle-mode", &["view.toggle-mode"]);
+        assert_eq!(
+            change_for(&toggle, &config, home),
+            Some(Change::SetViewMode(ViewMode::List)),
+            "the grid is showing, so the flip asks for the list"
+        );
+        let mut listed = config.clone();
+        listed.view.mode = ViewMode::List;
+        assert_eq!(
+            change_for(&toggle, &listed, home),
+            Some(Change::SetViewMode(ViewMode::Grid)),
+            "the list is showing, so the flip asks for the grid"
+        );
+    }
+
+    #[test]
+    fn created_sorts_parse_and_round_trip_through_a_folder_rule() {
+        assert_eq!(SortBy::parse("created"), Some(SortBy::Created));
+        assert_eq!(SortBy::Created.as_str(), "created");
+
+        let temp = TempDir::new("created-sort");
+        let home = temp.path();
+        let folder = home.join("folder");
+        let text = format!(
+            "[sort]\nby = \"created\"\norder = \"descending\"\n\n[[sort.folder]]\npath = \"{}\"\nby = \"created\"\norder = \"ascending\"\n",
+            folder.display()
+        );
+        let path = temp.write("config.toml", &text);
+        let (mut file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(file.config().sort.by, SortBy::Created);
+        assert_eq!(file.config().sort_for(&folder).by, SortBy::Created);
+        assert_eq!(file.config().sort_for(&folder).order, SortOrder::Ascending);
+
+        file.apply(Change::ClearFolderSort {
+            folder: folder.clone(),
+        })
+        .expect("saves");
+        assert_eq!(file.config().sort_for(&folder).by, SortBy::Created);
+        assert_eq!(file.config().sort_for(&folder).order, SortOrder::Descending);
     }
 
     #[test]

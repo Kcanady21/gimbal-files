@@ -395,6 +395,19 @@ impl Service {
         self.inner.clock.now_ms()
     }
 
+    /// The cached total for an identity, if the tooltip service already walked
+    /// it and the entry is still fresh. Read-only: it never queues a scan, so
+    /// the list's Size column can ask for every folder row for free.
+    pub fn cached_size(&self, identity: &RootIdentity) -> Option<FolderSize> {
+        let key = identity.cache_key(self.inner.policy.version);
+        let now = self.inner.clock.now_ms();
+        let cache = self.inner.cache.lock().unwrap();
+        match cache.get(&key, now) {
+            CacheLookup::Fresh(hit) => Some(hit.size),
+            CacheLookup::Miss | CacheLookup::Expired(_) => None,
+        }
+    }
+
     pub fn request(&self, request: RootIdentity) -> RequestOutcome {
         let key = request.cache_key(self.inner.policy.version);
         let now = self.inner.clock.now_ms();

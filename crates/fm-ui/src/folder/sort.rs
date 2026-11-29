@@ -20,6 +20,8 @@ pub struct EntryKey<'a> {
     pub size: i64,
     /// The content type for `type` sorts.
     pub kind: &'a str,
+    /// Unix seconds; `None` when the filesystem records no creation time.
+    pub created: Option<i64>,
 }
 
 /// Compare two entries under `rule`.
@@ -32,11 +34,33 @@ pub fn compare(a: &EntryKey<'_>, b: &EntryKey<'_>, rule: SortRule) -> Ordering {
         }
     }
 
+    // A missing creation time sorts last in both directions: it is unknown,
+    // not the oldest or newest.
+    if rule.by == SortBy::Created {
+        match (a.created, b.created) {
+            (Some(a), Some(b)) => {
+                let key = a.cmp(&b);
+                let key = if rule.order == SortOrder::Descending {
+                    key.reverse()
+                } else {
+                    key
+                };
+                if key != Ordering::Equal {
+                    return key;
+                }
+            }
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => {}
+        }
+    }
+
     let key = match rule.by {
         SortBy::Name => natural_cmp(a.name, b.name),
         SortBy::Modified => a.modified.cmp(&b.modified),
         SortBy::Size => a.size.cmp(&b.size),
         SortBy::Type => natural_cmp(a.kind, b.kind),
+        SortBy::Created => Ordering::Equal,
     };
     let key = if rule.order == SortOrder::Descending {
         key.reverse()
@@ -102,7 +126,7 @@ fn number_run(bytes: &[u8], start: usize) -> (usize, usize) {
 /// key is already present for name; the other sorts read the same attributes.
 pub fn attributes(_rule: SortRule) -> String {
     String::from(
-        "standard::name,standard::display-name,standard::type,standard::icon,standard::size,standard::content-type,time::modified,time::modified-usec,unix::device,unix::inode,etag::value,thumbnail::path,thumbnail::path-normal,thumbnail::path-large,thumbnail::path-xlarge,thumbnail::path-xxlarge,thumbnail::is-valid,thumbnail::is-valid-normal,thumbnail::is-valid-large,thumbnail::is-valid-xlarge,thumbnail::is-valid-xxlarge",
+        "standard::name,standard::display-name,standard::type,standard::icon,standard::size,standard::content-type,time::modified,time::modified-usec,time::created,time::created-usec,unix::device,unix::inode,etag::value,thumbnail::path,thumbnail::path-normal,thumbnail::path-large,thumbnail::path-xlarge,thumbnail::path-xxlarge,thumbnail::is-valid,thumbnail::is-valid-normal,thumbnail::is-valid-large,thumbnail::is-valid-xlarge,thumbnail::is-valid-xxlarge",
     )
 }
 
@@ -131,6 +155,7 @@ mod tests {
             modified,
             size,
             kind,
+            created: None,
         }
     }
 
@@ -168,6 +193,43 @@ mod tests {
         assert_eq!(compare(&alpha, &beta, asc), Ordering::Less);
         let desc = rule(SortBy::Type, SortOrder::Descending, false);
         assert_eq!(compare(&alpha, &beta, desc), Ordering::Greater);
+
+        let mut older = alpha;
+        older.created = Some(10);
+        let mut newer = beta;
+        newer.created = Some(20);
+        let asc = rule(SortBy::Created, SortOrder::Ascending, false);
+        assert_eq!(compare(&older, &newer, asc), Ordering::Less);
+        let desc = rule(SortBy::Created, SortOrder::Descending, false);
+        assert_eq!(compare(&older, &newer, desc), Ordering::Greater);
+    }
+
+    #[test]
+    fn a_missing_creation_time_sorts_last_in_both_directions() {
+        let mut known = entry("alpha", false, 0, 0, "");
+        known.created = Some(1_700_000_000);
+        let missing = entry("zulu", true, 0, 0, "");
+        for order in [SortOrder::Ascending, SortOrder::Descending] {
+            let r = rule(SortBy::Created, order, false);
+            assert_eq!(compare(&known, &missing, r), Ordering::Less, "{order:?}");
+            assert_eq!(compare(&missing, &known, r), Ordering::Greater, "{order:?}");
+        }
+        let a = entry("alpha", false, 0, 0, "");
+        let b = entry("beta", false, 0, 0, "");
+        assert_eq!(
+            compare(&a, &b, rule(SortBy::Created, SortOrder::Descending, false)),
+            Ordering::Less,
+            "two unknown times fall back to the name tie-break"
+        );
+        assert_eq!(
+            compare(
+                &missing,
+                &known,
+                rule(SortBy::Created, SortOrder::Ascending, true)
+            ),
+            Ordering::Less,
+            "a folder still comes first when its creation time is missing"
+        );
     }
 
     #[test]
@@ -175,7 +237,13 @@ mod tests {
         let folder = entry("zulu", true, 0, 0, "");
         let file = entry("alpha", false, 0, 999, "text/plain");
         for order in [SortOrder::Ascending, SortOrder::Descending] {
-            for by in [SortBy::Name, SortBy::Modified, SortBy::Size, SortBy::Type] {
+            for by in [
+                SortBy::Name,
+                SortBy::Modified,
+                SortBy::Size,
+                SortBy::Type,
+                SortBy::Created,
+            ] {
                 let r = rule(by, order, true);
                 assert_eq!(
                     compare(&folder, &file, r),
@@ -208,10 +276,18 @@ mod tests {
 
     #[test]
     fn every_listing_has_the_metadata_and_thumbnail_attributes_it_displays() {
-        for by in [SortBy::Name, SortBy::Size, SortBy::Modified, SortBy::Type] {
+        for by in [
+            SortBy::Name,
+            SortBy::Size,
+            SortBy::Modified,
+            SortBy::Type,
+            SortBy::Created,
+        ] {
             let attributes = attributes(rule(by, SortOrder::Ascending, true));
             assert!(attributes.contains("standard::size"));
             assert!(attributes.contains("time::modified"));
+            assert!(attributes.contains("time::created"));
+            assert!(attributes.contains("time::created-usec"));
             assert!(attributes.contains("standard::content-type"));
             assert!(attributes.contains("thumbnail::path-xxlarge"));
             assert!(attributes.contains("thumbnail::is-valid-large"));
