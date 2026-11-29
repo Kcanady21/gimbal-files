@@ -52,9 +52,38 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Keep GTK and libadwaita from calling the portal frontend while they start.
+///
+/// The frontend creates its FileChooser proxy synchronously when it starts,
+/// and that call activates this process. If GTK then asks the same frontend a
+/// question (GDK checks `org.freedesktop.host.portal.Registry` with a 25 s
+/// synchronous call, and libadwaita reads the Settings portal), the frontend
+/// cannot answer: it is still blocked in `g_dbus_proxy_new_sync` waiting for
+/// this process to own its name. Both sides wait until the 25 s timeout, the
+/// frontend gives up on the proxy, and the first Open or Save fails.
+///
+/// `gtk_disable_portals()` is the API that GTK documents for portal backends
+/// and must run before `gtk_init`. `ADW_DISABLE_PORTAL` is libadwaita's
+/// equivalent; it is read when its settings object is built, which is after
+/// this point. Neither changes the main file manager, which keeps using the
+/// Settings portal normally.
+#[allow(unsafe_code)] // one `set_var` before any thread starts; see SAFETY below
+fn disable_toolkit_portals() {
+    gtk::disable_portals();
+
+    // SAFETY: `--portal` reaches this before any GTK, GLib or libadwaita call,
+    // so this process is still single-threaded and no other thread can read
+    // the environment while it changes. `set_var` is unsafe in edition 2024
+    // only because of that race.
+    unsafe {
+        std::env::set_var("ADW_DISABLE_PORTAL", "1");
+    }
+}
+
 /// Run the picker until its inactivity timeout. Called from `main` before the
 /// normal application is built.
 pub fn run() -> glib::ExitCode {
+    disable_toolkit_portals();
     crate::log::start();
     crate::log::install_panic_hook();
     crate::log::install_glib_writer();
