@@ -114,6 +114,8 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-icon-button:hover {{ background-color: {HOVER}; }}
 .gl-icon-button:active {{ background-color: {ACTIVE}; }}
 .gl-icon-button:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-icon-button:disabled {{ color: alpha({FG}, 0.45); }}
+.gl-icon-button:disabled:hover, .gl-icon-button:disabled:active {{ background-color: transparent; }}
 .gl-icon-button.nav {{ padding: 0 {gs}px; min-width: {inav}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {inav}px; margin-right: {gl}px; }}
 .gl-icon-button.viewtoggle {{ padding: 0 {gs}px; min-width: {inav}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {inav}px; margin-left: {gl}px; }}
 .gl-icon-button.searchbtn {{ padding: 0 {gs}px; min-width: {isearch}px; min-height: {ch}px; border-radius: {ri}px; -gtk-icon-size: {isearch}px; }}
@@ -150,6 +152,8 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill.admin.active, .gl-pill.admin.selected, .gl-pill.admin.active.selected {{ background-color: @error_bg_color; color: @error_fg_color; }}
 .gl-pill.admin label, .gl-pill.admin image {{ color: @error_fg_color; }}
 .gl-pill.admin .gl-pill-close {{ color: @error_fg_color; border-color: @error_fg_color; }}
+.gl-pill.archive {{ border-color: @accent_bg_color; }}
+.gl-pill.archive image {{ color: @accent_color; }}
 .gl-pill label {{ font-size: {tc}px; }}
 .gl-pill.tab {{ margin-bottom: {gs}px; }}
 .gl-pill.tile {{ min-width: 0; }}
@@ -197,8 +201,10 @@ gridview > child {{ padding: 0; }}
 .gl-cell {{ min-width: {cellw}px; min-height: {cellh}px; }}
 .gl-cell.gl-rubber-hit {{ background-color: alpha(@accent_bg_color, 0.30); border-radius: {r}px; }}
 .gl-cell.hidden {{ opacity: {dim:.2}; }}
+.gl-cell.warn {{ opacity: {dim:.2}; }}
 .gl-list-cell {{ min-height: {dirrow}px; padding: 0 {gm}px; }}
 .gl-list-cell.hidden {{ opacity: {dim:.2}; }}
+.gl-list-cell.warn {{ opacity: {dim:.2}; }}
 .gl-list-icon {{ -gtk-icon-size: {irow}px; color: {FG}; -gtk-icon-palette: {folder_palette}; }}
 .gl-list-name {{ font-size: {trow}px; color: {FG}; }}
 .gl-list-meta {{ font-size: {tsmall}px; color: alpha({FG}, 0.8); }}
@@ -272,6 +278,7 @@ to {{ box-shadow: 0 0 0 {mid}px {FOCUS_RING}; }}
 }}
 .gl-accordion-row .gl-pill-close:focus-visible {{ box-shadow: 0 0 0 {mid}px {FOCUS_RING}; animation: gl-focus-pulse {focus_pulse_ms}ms ease-in-out infinite; }}
 .gl-accordion-row.admin .gl-menu-item, .gl-accordion-row.admin .gl-menu-item:hover {{ color: @error_color; }}
+.gl-accordion-row.archive .gl-menu-item, .gl-accordion-row.archive .gl-menu-item:hover {{ color: @accent_color; }}
 .gl-accordion-row.active .gl-pill-close {{ color: {RAISED_FG}; border-color: {RAISED_FG}; }}
 .gl-app-icon {{ -gtk-icon-size: {irow}px; margin-right: {gs}px; }}
 .gl-openwith-root {{ padding: {gm}px; min-width: {search_w}px; }}
@@ -763,6 +770,8 @@ mod tests {
             ".gl-trash { all: unset; min-width: 48px; min-height: 48px; -gtk-icon-size: 24px; border-radius:",
             // Trash's gap moves to its right when it ends the row.
             ".gl-trash.last { margin-left: 0; margin-right: 24px; }",
+            // A disabled header button (search inside an archive) looks it.
+            ".gl-icon-button:disabled { color: alpha(",
         ] {
             assert!(full.contains(rule), "missing {rule:?}");
         }

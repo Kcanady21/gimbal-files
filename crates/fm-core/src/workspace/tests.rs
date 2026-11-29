@@ -2524,3 +2524,55 @@ fn administrator_scope_follows_new_tabs_and_splits_and_leaves_in_place() {
     let moved = workspace.focused().unwrap();
     assert!(moved.tab(moved.focused_tab).unwrap().admin);
 }
+
+#[test]
+fn history_crosses_an_archive_boundary() {
+    let mut workspace = workspace();
+    let archive = PathBuf::from("/tmp/a.zip");
+    let inside = archive.join("docs");
+    workspace.nav_go(archive.clone(), None).unwrap();
+    workspace.nav_go(inside.clone(), None).unwrap();
+    workspace.nav_back().unwrap();
+    assert_eq!(
+        workspace.focused().unwrap().focused_group().unwrap().tabs[0].folder,
+        archive
+    );
+    workspace.nav_forward().unwrap();
+    assert_eq!(
+        workspace.focused().unwrap().focused_group().unwrap().tabs[0].folder,
+        inside
+    );
+}
+
+#[test]
+fn nav_up_from_an_archive_root_lands_beside_it_and_selects_it() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("gimbal-p2bd-up-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(base.join("inside")).unwrap();
+    let archive = base.join("a.zip");
+    std::fs::write(&archive, b"not a real archive").unwrap();
+    let mut workspace = workspace();
+
+    workspace.nav_go(archive.clone(), None).unwrap();
+    workspace.nav_up().unwrap();
+    let tab = workspace.focused().unwrap().focused_group().unwrap().tabs[0].clone();
+    assert_eq!(tab.folder, base);
+    assert_eq!(
+        tab.selection.names,
+        BTreeSet::from([OsString::from("a.zip")])
+    );
+    assert_eq!(tab.selection.focused, Some(OsString::from("a.zip")));
+
+    // Up from a folder inside the archive does not select the child: only
+    // leaving the archive's root marks the archive file.
+    workspace.nav_go(archive.join("inside"), None).unwrap();
+    workspace.nav_up().unwrap();
+    let tab = workspace.focused().unwrap().focused_group().unwrap().tabs[0].clone();
+    assert_eq!(tab.folder, archive);
+    assert!(tab.selection.names.is_empty());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -956,6 +956,37 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_through_path_round_trips_and_a_missing_one_falls_back() {
+        let temp = TempDir::new("archive-restore");
+        let home = temp.path().to_path_buf();
+        let through = home.join("a.zip/docs/2024");
+        let mut workspace = Workspace::with_home(home.clone());
+        workspace.window_new(Some(through.clone())).unwrap();
+
+        let path = temp.path().join("session.toml");
+        save(&path, &workspace).unwrap();
+        let (loaded, problems) = load(&path, &home, |candidate| {
+            candidate == home || candidate == through
+        });
+        assert!(problems.is_empty(), "{problems:?}");
+        let window = &loaded.windows[0];
+        assert_eq!(window.tab(window.focused_tab).unwrap().folder, through);
+
+        // When the archive is gone the caller's predicate says no; the tab
+        // takes the ordinary missing-folder fallback with one problem.
+        let (loaded, problems) = load(&path, &home, |candidate| candidate == home);
+        assert_eq!(
+            problems,
+            vec![SessionProblem::MissingFolder {
+                path: through,
+                fallback: home.clone(),
+            }]
+        );
+        let window = &loaded.windows[0];
+        assert_eq!(window.tab(window.focused_tab).unwrap().folder, home);
+    }
+
+    #[test]
     fn a_non_utf8_folder_and_file_name_round_trip() {
         let temp = TempDir::new("non-utf8");
         let home = temp.path().to_path_buf();

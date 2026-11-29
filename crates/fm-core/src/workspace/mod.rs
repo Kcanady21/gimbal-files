@@ -908,6 +908,12 @@ impl Workspace {
         if !folder.is_absolute() {
             return;
         }
+        // Recent Directories names real folders. A path through an archive is
+        // a location, but not a folder a later navigation can open, so it
+        // never consumes one of the five slots (P2bd).
+        if !folder.is_dir() && crate::archive::split_path(folder).is_some() {
+            return;
+        }
         if let Some(position) = self
             .recent_dirs
             .iter()
@@ -1909,7 +1915,14 @@ impl Workspace {
         if parent == current {
             return Ok(Vec::new());
         }
-        self.nav_go(parent, None)
+        // A tab folder whose last component is a regular file is an archive's
+        // root (`~/Downloads/a.zip`). Leaving it lands beside the archive and
+        // selects it, the way a file manager marks the folder it came from.
+        let select = std::fs::metadata(&current)
+            .is_ok_and(|metadata| metadata.is_file())
+            .then(|| current.file_name().map(OsString::from))
+            .flatten();
+        self.nav_go(parent, select)
     }
 
     /// Select every item named by the handler; the model has no folder

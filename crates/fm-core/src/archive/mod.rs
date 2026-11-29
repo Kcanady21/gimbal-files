@@ -40,7 +40,7 @@ mod tests;
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -391,4 +391,83 @@ pub fn read_entry(
     )?;
     pump.finish();
     written.ok_or_else(|| ArchiveError::damaged("its index and its data disagree"))
+}
+
+/// Splits `path` at the first component that `is_archive_file` calls an
+/// archive file.
+///
+/// A location inside an archive is a plain [`PathBuf`] running through the
+/// archive's own path: `/home/k/a.zip/docs/2024` splits into
+/// `("/home/k/a.zip", "docs/2024")`. The archive's root splits into
+/// `("/home/k/a.zip", "")`. The callback is passed every prefix from the root
+/// in order, so the split stays pure and a test can answer without a
+/// filesystem.
+///
+/// The walk stops at the first archive. A zip inside a zip is therefore the
+/// remaining inner path, never a second location: A2 does not enter nested
+/// archives.
+pub fn split_location<F>(path: &Path, mut is_archive_file: F) -> Option<(PathBuf, PathBuf)>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let mut archive = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        archive.push(component.as_os_str());
+        if is_archive_file(&archive) {
+            let inner = components.map(|part| part.as_os_str()).collect();
+            return Some((archive, inner));
+        }
+    }
+    None
+}
+
+/// The filesystem wrapper for [`split_location`]: the first component that is
+/// a regular file, archive or not.
+///
+/// The view uses this rather than [`locate`] so a damaged archive that was
+/// open keeps its archive error state instead of falling through to GIO's
+/// "not a folder". [`locate`] is the strict answer used when deciding whether
+/// a path may be entered.
+pub fn split_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    // `metadata` follows a symlink, so a link to an archive counts like the
+    // archive itself (the bytes are read through the link either way).
+    split_location(path, |candidate| {
+        std::fs::metadata(candidate).is_ok_and(|metadata| metadata.file_type().is_file())
+    })
+}
+
+/// The filesystem wrapper for [`split_location`]: the first component that is
+/// an archive Gimbal reads, by name and first bytes.
+pub fn locate(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    split_location(path, is_archive_file)
+}
+
+/// Whether `path` is a regular file whose name and first bytes say Gimbal can
+/// read it as an archive.
+///
+/// Following A1's rule, the name alone never decides. A `.zip` that does not
+/// start with zip bytes, and a `.rar`, are not archives Gimbal browses.
+pub fn is_archive_file(path: &Path) -> bool {
+    // Follow a symlink: `~/link.zip` pointing at a zip is browsed like it.
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut probe = [0u8; 512];
+    let mut filled = 0;
+    while filled < probe.len() {
+        match file.read(&mut probe[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    ArchiveKind::detect(path, &probe[..filled]).is_some()
 }

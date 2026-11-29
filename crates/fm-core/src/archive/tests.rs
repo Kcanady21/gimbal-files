@@ -813,3 +813,106 @@ fn a_tar_keeps_a_symlink_as_a_symlink() {
     assert!(!out.join("link").exists());
     assert_eq!(read(&out.join("real.txt")), b"real");
 }
+
+#[test]
+fn a_location_splits_at_the_first_archive_and_never_enters_a_nested_one() {
+    let archives = [
+        PathBuf::from("/home/k/a.zip"),
+        PathBuf::from("/home/k/a.zip/b.zip"),
+    ];
+    let is_archive = |path: &Path| archives.iter().any(|archive| archive == path);
+
+    assert_eq!(
+        split_location(Path::new("/home/k/a.zip"), is_archive),
+        Some((PathBuf::from("/home/k/a.zip"), PathBuf::new()))
+    );
+    assert_eq!(
+        split_location(Path::new("/home/k/a.zip/docs/2024"), is_archive),
+        Some((PathBuf::from("/home/k/a.zip"), PathBuf::from("docs/2024")))
+    );
+    assert_eq!(
+        split_location(Path::new("/home/k/a.zip/docs/2024/"), is_archive),
+        Some((PathBuf::from("/home/k/a.zip"), PathBuf::from("docs/2024")))
+    );
+    // The nested file is part of the outer archive's inner path; the walk
+    // never asks whether it is an archive and never splits there.
+    assert_eq!(
+        split_location(Path::new("/home/k/a.zip/b.zip/x"), is_archive),
+        Some((PathBuf::from("/home/k/a.zip"), PathBuf::from("b.zip/x")))
+    );
+    assert_eq!(
+        split_location(Path::new("/home/k/a.zip/folder.zip"), is_archive),
+        Some((PathBuf::from("/home/k/a.zip"), PathBuf::from("folder.zip")))
+    );
+    // A folder or a missing path whose name ends in .zip is not an archive.
+    assert_eq!(
+        split_location(Path::new("/home/k/folder.zip"), is_archive),
+        None
+    );
+    assert_eq!(
+        split_location(Path::new("/home/k/missing.zip/x"), is_archive),
+        None
+    );
+    assert_eq!(split_location(Path::new("/home/k/plain"), is_archive), None);
+    assert_eq!(split_location(Path::new("/"), is_archive), None);
+}
+
+#[test]
+fn a_split_keeps_non_utf8_names_as_bytes() {
+    let archive = PathBuf::from(OsString::from_vec(b"/home/k/a-\xff.zip".to_vec()));
+    let path = PathBuf::from(OsString::from_vec(
+        b"/home/k/a-\xff.zip/docs/\xfe.txt".to_vec(),
+    ));
+    let expected = archive.clone();
+    assert_eq!(
+        split_location(&path, |candidate| candidate == archive),
+        Some((
+            expected,
+            PathBuf::from(OsString::from_vec(b"docs/\xfe.txt".to_vec()))
+        ))
+    );
+}
+
+#[test]
+fn the_filesystem_wrappers_tell_an_archive_from_a_name_that_looks_like_one() {
+    let scratch = Scratch::new("split-location");
+    let base = scratch.join("src");
+    write(&base.join("a.txt"), b"a");
+    let zip = scratch.join("a.zip");
+    archive(ArchiveKind::Zip, std::slice::from_ref(&base), &base, &zip);
+    assert!(is_archive_file(&zip));
+    assert_eq!(
+        locate(&zip.join("a.txt")),
+        Some((zip.clone(), PathBuf::from("a.txt")))
+    );
+    assert_eq!(
+        split_path(&zip.join("a.txt")),
+        Some((zip.clone(), PathBuf::from("a.txt")))
+    );
+
+    // A symlink to an archive is browsed like the archive (Claude's review).
+    let link = scratch.join("link.zip");
+    std::os::unix::fs::symlink(&zip, &link).unwrap();
+    assert!(is_archive_file(&link));
+    assert_eq!(
+        locate(&link.join("a.txt")),
+        Some((link.clone(), PathBuf::from("a.txt")))
+    );
+
+    let folder = scratch.join("folder.zip");
+    fs::create_dir_all(&folder).unwrap();
+    assert!(!is_archive_file(&folder));
+    assert_eq!(locate(&folder), None);
+    assert_eq!(split_path(&folder), None);
+
+    let plain = scratch.join("plain.zip");
+    write(&plain, b"not a zip");
+    assert!(!is_archive_file(&plain));
+    assert_eq!(locate(&plain), None);
+    // The first regular file still marks a through-location, even when the
+    // archive is damaged: the view shows A1's error sentence there.
+    assert_eq!(
+        split_path(&plain.join("inside")),
+        Some((plain, PathBuf::from("inside")))
+    );
+}

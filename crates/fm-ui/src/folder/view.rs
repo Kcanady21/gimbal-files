@@ -7,6 +7,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use gtk::gdk;
@@ -16,6 +19,7 @@ use gtk::glib;
 use gtk::graphene;
 use gtk::prelude::*;
 
+use fm_core::archive::{ArchiveIndex, ArchiveLimits, Entry};
 use fm_core::config::{SortBy, SortOrder, SortRule, ViewMode};
 use fm_core::folder_size::RootIdentity;
 use fm_core::preview::{self as core_preview, FileRevision};
@@ -24,6 +28,7 @@ use fm_core::workspace::{FileSelection, TabId, WindowId};
 use crate::app::Process;
 use crate::dnd::{self, DragItem};
 use crate::file_icon::{self, FileIcon};
+use crate::folder::archive as folder_archive;
 use crate::folder::{
     ClickRequest, GridKey, KeyboardFocus, NavMode, RubberRect, SelectionEntry, StatusLine, cell_at,
     click_request, clip_rect, details_text, drag_passes_threshold, entry_visible, is_hidden_name,
@@ -47,6 +52,8 @@ use crate::thumbs::{self, ThumbKey, ThumbKind, Thumbnailer};
 const MAX_COLUMNS: u32 = 64;
 const ANCHOR_DEBOUNCE_MS: u64 = 300;
 const THUMB_POLL_MS: u64 = 30;
+const ARCHIVE_POLL_MS: u64 = 30;
+const ARCHIVE_CHANGE_MS: u64 = 200;
 
 /// The `max-columns` cap for a grid viewport `view_w` wide: how many columns fit
 /// at the minimum cell width, plus one. A cap one above what fits never binds,
@@ -98,6 +105,15 @@ pub struct FolderView {
     /// (see `watch_folder`).
     dir_list: RefCell<gtk::DirectoryList>,
     dir_list_handlers: RefCell<Vec<glib::SignalHandlerId>>,
+    /// The archive row source. The filter's base model switches between
+    /// `dir_list` and this store; everything above the filter is unchanged.
+    archive_store: gio::ListStore,
+    archive: RefCell<Option<ArchiveView>>,
+    archive_worker: RefCell<Option<ArchiveWorker>>,
+    archive_poll: RefCell<Option<glib::SourceId>>,
+    archive_watch: RefCell<Option<(PathBuf, gio::FileMonitor)>>,
+    archive_gen: Cell<u64>,
+    archive_change_gen: Cell<u64>,
     filtered: gtk::FilterListModel,
     /// This view, for handlers wired to a replacement `dir_list`.
     me: RefCell<Weak<FolderView>>,
@@ -111,6 +127,8 @@ pub struct FolderView {
     selection: gtk::MultiSelection,
     status: Rc<StatusLine>,
     error: gtk::Label,
+    error_back: gtk::Button,
+    error_box: gtk::Box,
     process: Weak<Process>,
     window: WindowId,
     /// The tab this grid shows, when it is a split tile. A click or a scroll
@@ -238,6 +256,26 @@ struct ListThumbBinding {
     revision: FileRevision,
 }
 
+/// The archive this view currently lists, and the folder inside it.
+struct ArchiveView {
+    archive: PathBuf,
+    inner: PathBuf,
+    index: Option<Arc<ArchiveIndex>>,
+}
+
+/// One `archive::list` running on a worker thread. The generation makes a
+/// result from a folder the user already left harmless.
+struct ArchiveWorker {
+    generation: u64,
+    key: folder_archive::CacheKey,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<(
+        u64,
+        folder_archive::CacheKey,
+        Result<Arc<ArchiveIndex>, String>,
+    )>,
+}
+
 impl FolderView {
     pub fn new(
         process: &Rc<Process>,
@@ -255,6 +293,7 @@ impl FolderView {
         let sort_rule = Rc::new(Cell::new(default_rule));
         let attributes = sort::attributes(default_rule);
         let dir_list = gtk::DirectoryList::new(Some(attributes.as_str()), None::<&gio::File>);
+        let archive_store = gio::ListStore::new::<gio::FileInfo>();
 
         let show_hidden = Rc::new(Cell::new(process.show_hidden()));
         let grid_filter: Rc<RefCell<Option<GridFilter>>> = Rc::new(RefCell::new(None));
@@ -340,8 +379,16 @@ impl FolderView {
         error.set_valign(gtk::Align::Center);
         error.set_margin_start(scaled(GAP_L, scale));
         error.set_margin_end(scaled(GAP_L, scale));
-        error.set_visible(false);
-        body.add_overlay(&error);
+        let error_back = gtk::Button::with_label("Back");
+        error_back.set_halign(gtk::Align::Center);
+        error_back.set_visible(false);
+        let error_box = gtk::Box::new(gtk::Orientation::Vertical, scaled(GAP_M, scale));
+        error_box.set_halign(gtk::Align::Center);
+        error_box.set_valign(gtk::Align::Center);
+        error_box.append(&error);
+        error_box.append(&error_back);
+        error_box.set_visible(false);
+        body.add_overlay(&error_box);
 
         // The layer spans the viewport but never takes a press: the gesture is
         // on the viewport itself and cells keep their own controllers. The
@@ -384,6 +431,13 @@ impl FolderView {
             applying_selection: Cell::new(false),
             dir_list: RefCell::new(dir_list),
             dir_list_handlers: RefCell::new(Vec::new()),
+            archive_store,
+            archive: RefCell::new(None),
+            archive_worker: RefCell::new(None),
+            archive_poll: RefCell::new(None),
+            archive_watch: RefCell::new(None),
+            archive_gen: Cell::new(0),
+            archive_change_gen: Cell::new(0),
             filtered,
             me: RefCell::new(Weak::new()),
             watch: RefCell::new(None),
@@ -393,6 +447,8 @@ impl FolderView {
             selection,
             status,
             error,
+            error_back,
+            error_box,
             process: Rc::downgrade(process),
             window,
             tab,
@@ -440,6 +496,23 @@ impl FolderView {
         *this.me.borrow_mut() = Rc::downgrade(&this);
         {
             let weak = Rc::downgrade(&this);
+            this.error_back.connect_clicked(move |_| {
+                let Some(view) = weak.upgrade() else {
+                    return;
+                };
+                let Some(process) = view.process.upgrade() else {
+                    return;
+                };
+                if let Some(ui) = process.window(view.window) {
+                    ui.dispatch(
+                        fm_core::command::Caller::Ui,
+                        fm_core::command::Invocation::new("nav.back", Vec::new()),
+                    );
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&this);
             let id = file_icon::connect_changed(move || {
                 if let Some(view) = weak.upgrade() {
                     view.refresh_app_icons();
@@ -480,6 +553,8 @@ impl FolderView {
         this.root.connect_destroy(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.cancel_size_all();
+                view.stop_archive_worker();
+                view.stop_archive_watch();
             }
         });
         this
@@ -650,6 +725,11 @@ impl FolderView {
                 } else {
                     cell.remove_css_class("hidden");
                 }
+                if folder_archive::has_warning(&info) {
+                    cell.add_css_class("warn");
+                } else {
+                    cell.remove_css_class("warn");
+                }
                 let details = details_for(&info);
                 cell.set_has_tooltip(true);
                 cell.update_property(&[gtk::accessible::Property::Description(&details)]);
@@ -692,6 +772,7 @@ impl FolderView {
                     .retain(|(candidate, _)| candidate != &widget);
                 cell.remove_css_class("gl-rubber-hit");
                 cell.remove_css_class("hidden");
+                cell.remove_css_class("warn");
                 if let Some(view) = weak.upgrade() {
                     view.cancel_thumbnail_for(&widget);
                     view.unbind_size_cell(&widget);
@@ -780,6 +861,11 @@ impl FolderView {
                     } else {
                         cell.remove_css_class("hidden");
                     }
+                    if folder_archive::has_warning(&info) {
+                        cell.add_css_class("warn");
+                    } else {
+                        cell.remove_css_class("warn");
+                    }
                     let Some(view) = weak.upgrade() else {
                         return;
                     };
@@ -796,6 +882,7 @@ impl FolderView {
                         return;
                     };
                     cell.remove_css_class("hidden");
+                    cell.remove_css_class("warn");
                     if let Some(view) = weak.upgrade() {
                         let widget: gtk::Widget = cell.clone().upcast();
                         view.list_cells
@@ -1135,6 +1222,15 @@ impl FolderView {
                 if view.tab_admin() {
                     return None;
                 }
+                if view.archive.borrow().is_some() {
+                    crate::log!("archive", "dragging out of an archive is an A3 job, not A2");
+                    if let Some(process) = view.process.upgrade()
+                        && let Some(ui) = process.window(view.window)
+                    {
+                        ui.show_summary(crate::folder::archive::EXTRACT_LATER, None);
+                    }
+                    return None;
+                }
                 let item = item.upgrade()?;
                 let info = item.item().and_downcast::<gio::FileInfo>()?;
                 let items = view.drag_items(info.name().into_os_string());
@@ -1242,7 +1338,7 @@ impl FolderView {
         scale: f64,
     ) {
         self.cancel_list_thumbnail(image);
-        if self.tab_admin() {
+        if self.tab_admin() || self.archive.borrow().is_some() {
             return;
         }
         let Some(kind) = thumb_kind(info) else {
@@ -1438,7 +1534,9 @@ impl FolderView {
                 if list.is_loading() {
                     return;
                 }
-                if let Some(view) = weak.upgrade() {
+                if let Some(view) = weak.upgrade()
+                    && view.archive.borrow().is_none()
+                {
                     view.finished();
                 }
             }));
@@ -1449,9 +1547,12 @@ impl FolderView {
                 let Some(view) = weak.upgrade() else {
                     return;
                 };
+                if view.archive.borrow().is_some() {
+                    return;
+                }
                 match list.error() {
                     Some(error) => view.show_error(&error.to_string()),
-                    None => view.error.set_visible(false),
+                    None => view.hide_error(),
                 }
             }));
         }
@@ -1607,6 +1708,18 @@ impl FolderView {
     ) {
         self.cancel_rubber();
         let folder = folder.to_path_buf();
+        // `split_path` says the first regular file on the way is the archive,
+        // even if it is damaged. Keep that answer for a tab already inside an
+        // archive whose file was deleted while open, so the view can show A1's
+        // error instead of GIO's "not a folder".
+        let split = fm_core::archive::split_path(&folder).or_else(|| {
+            let archive = self.archive.borrow();
+            let current = archive.as_ref()?;
+            folder
+                .strip_prefix(&current.archive)
+                .ok()
+                .map(|inner| (current.archive.clone(), inner.to_path_buf()))
+        });
         // The per-folder memory is for back/forward only, where the model has
         // cleared the tab's anchor. A tab switch uses the tab's own anchor or
         // the top: another tab's place in the same folder must not leak in
@@ -1636,7 +1749,7 @@ impl FolderView {
         self.selected.set(0);
         self.counts.set((0, 0));
         self.update_status();
-        self.error.set_visible(false);
+        self.hide_error();
         *self.pending_anchor.borrow_mut() = stored.clone();
         self.scroll_top.set(!restore || stored.is_none());
         self.invalidate_scroll();
@@ -1655,17 +1768,310 @@ impl FolderView {
         } else {
             fm_core::admin::Scope::User
         };
+        if let Some((archive, inner)) = split {
+            self.show_archive(&folder, archive, inner);
+            return;
+        }
+        self.show_plain_folder(&folder, scope);
+    }
+
+    /// Leave archive mode and hand the shared filter chain back to the real
+    /// `DirectoryList`.
+    fn show_plain_folder(&self, folder: &Path, scope: fm_core::admin::Scope) {
+        self.stop_archive_worker();
+        self.stop_archive_watch();
+        self.archive_store.remove_all();
+        *self.archive.borrow_mut() = None;
+        let list = self.dir_list.borrow().clone();
+        self.filtered.set_model(Some(&list));
         crate::log!(
             "folder",
             "listing {} ({} scope, sort {} {}, folders first {})",
             folder.display(),
             scope.as_str(),
-            rule.by.as_str(),
-            rule.order.as_str(),
-            rule.folders_first
+            self.sort_rule.get().by.as_str(),
+            self.sort_rule.get().order.as_str(),
+            self.sort_rule.get().folders_first
         );
-        list.set_file(Some(&fm_core::admin::gfile(&folder, scope)));
-        self.watch_folder(&folder, scope);
+        list.set_file(Some(&fm_core::admin::gfile(folder, scope)));
+        self.watch_folder(folder, scope);
+    }
+
+    /// List one folder inside an archive from the process's cached index, or
+    /// start A1's `list` on a worker when the cache has no current entry.
+    fn show_archive(&self, folder: &Path, archive: PathBuf, inner: PathBuf) {
+        self.stop_watching();
+        self.stop_archive_worker();
+        *self.archive.borrow_mut() = Some(ArchiveView {
+            archive: archive.clone(),
+            inner: inner.clone(),
+            index: None,
+        });
+        let list = self.dir_list.borrow().clone();
+        list.set_file(None::<&gio::File>);
+        let store = self.archive_store.clone();
+        store.remove_all();
+        self.filtered.set_model(Some(&store));
+        crate::log!(
+            "folder",
+            "listing {} inside {} (sort {} {}, folders first {})",
+            inner.display(),
+            archive.display(),
+            self.sort_rule.get().by.as_str(),
+            self.sort_rule.get().order.as_str(),
+            self.sort_rule.get().folders_first
+        );
+        let _ = folder;
+        self.watch_archive(&archive);
+        self.start_archive_load(&archive);
+    }
+
+    fn start_archive_load(&self, archive: &Path) {
+        self.stop_archive_worker();
+        let Some(key) = folder_archive::CacheKey::for_path(archive) else {
+            self.show_error("This archive is no longer available.");
+            return;
+        };
+        if let Some(process) = self.process.upgrade()
+            && let Some(index) = process.archive_cache().get(&key)
+        {
+            self.apply_archive_index(key, Ok(index));
+            return;
+        }
+        let generation = self.archive_gen.get() + 1;
+        self.archive_gen.set(generation);
+        self.show_loading();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let path = archive.to_path_buf();
+        let thread_key = key.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gimbal-archive-list".to_string())
+            .spawn(move || {
+                let result = fm_core::archive::list(&path, &ArchiveLimits::default(), &|| {
+                    flag.load(Ordering::Relaxed)
+                })
+                .map(Arc::new)
+                .map_err(|error| error.to_string());
+                let _ = sender.send((generation, thread_key, result));
+            });
+        if let Err(error) = spawned {
+            self.show_error(&format!("Could not start reading the archive: {error}"));
+            return;
+        }
+        *self.archive_worker.borrow_mut() = Some(ArchiveWorker {
+            generation,
+            key,
+            cancel,
+            receiver,
+        });
+        self.ensure_archive_poll();
+    }
+
+    fn stop_archive_worker(&self) {
+        if let Some(worker) = self.archive_worker.borrow_mut().take() {
+            worker.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn ensure_archive_poll(&self) {
+        if self.archive_poll.borrow().is_some() {
+            return;
+        }
+        let weak = self.me.borrow().clone();
+        let source = glib::timeout_add_local(Duration::from_millis(ARCHIVE_POLL_MS), move || {
+            let Some(view) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            view.poll_archive_once()
+        });
+        *self.archive_poll.borrow_mut() = Some(source);
+    }
+
+    fn poll_archive_once(&self) -> glib::ControlFlow {
+        let received = {
+            let worker = self.archive_worker.borrow();
+            let Some(worker) = worker.as_ref() else {
+                *self.archive_poll.borrow_mut() = None;
+                return glib::ControlFlow::Break;
+            };
+            match worker.receiver.try_recv() {
+                Ok(value) => Some(value),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some((
+                    worker.generation,
+                    worker.key.clone(),
+                    Err("the archive reading thread stopped".to_string()),
+                )),
+            }
+        };
+        let Some((generation, key, result)) = received else {
+            return glib::ControlFlow::Continue;
+        };
+        let current = self.archive_worker.borrow_mut().take();
+        if current
+            .as_ref()
+            .is_some_and(|worker| worker.generation != generation)
+        {
+            return glib::ControlFlow::Continue;
+        }
+        if generation == self.archive_gen.get() {
+            self.apply_archive_index(key, result);
+        }
+        if self.archive_worker.borrow().is_none() {
+            *self.archive_poll.borrow_mut() = None;
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    }
+
+    fn apply_archive_index(
+        &self,
+        key: folder_archive::CacheKey,
+        result: Result<Arc<ArchiveIndex>, String>,
+    ) {
+        match result {
+            Ok(index) => {
+                if let Some(process) = self.process.upgrade() {
+                    process.archive_cache().insert(key.clone(), index.clone());
+                }
+                let Some((archive, inner)) = self
+                    .archive
+                    .borrow()
+                    .as_ref()
+                    .map(|view| (view.archive.clone(), view.inner.clone()))
+                else {
+                    return;
+                };
+                if key.path != archive {
+                    return;
+                }
+                // A folder the fresh index no longer has sends the tab to the
+                // archive's root, where it can still be browsed.
+                if !inner.as_os_str().is_empty() && index.entry(&inner).is_none() {
+                    crate::log!(
+                        "archive",
+                        "{} no longer exists in {}; opening the archive root",
+                        inner.display(),
+                        archive.display()
+                    );
+                    self.archive_store.remove_all();
+                    if let Some(process) = self.process.upgrade() {
+                        process.nav_go_path(self.window, archive);
+                    }
+                    return;
+                }
+                let store = self.archive_store.clone();
+                store.remove_all();
+                for entry in index.children(&inner) {
+                    store.append(&folder_archive::info_for_entry(entry));
+                }
+                if let Some(view) = self.archive.borrow_mut().as_mut() {
+                    view.index = Some(index);
+                }
+                self.hide_error();
+                self.loaded.set(true);
+                crate::log!(
+                    "archive",
+                    "listing complete: {} items in {} ms for {}",
+                    self.selection.n_items(),
+                    self.started.get().elapsed().as_millis(),
+                    key.path.display()
+                );
+                self.rebuild_index();
+                self.apply_selection();
+                self.count_listed();
+                self.update_status();
+                self.restore_scroll();
+            }
+            Err(message) => self.show_error(&message),
+        }
+    }
+
+    fn show_loading(&self) {
+        self.error.set_text("Opening archive…");
+        self.error_back.set_visible(false);
+        self.error_box.set_visible(true);
+    }
+
+    fn hide_error(&self) {
+        self.error_box.set_visible(false);
+        self.error_back.set_visible(false);
+    }
+
+    fn watch_archive(&self, archive: &Path) {
+        if self
+            .archive_watch
+            .borrow()
+            .as_ref()
+            .is_some_and(|(shown, _)| shown == archive)
+        {
+            return;
+        }
+        self.stop_archive_watch();
+        let Ok(monitor) = gio::File::for_path(archive)
+            .monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        else {
+            return;
+        };
+        let weak = self.me.borrow().clone();
+        let path = archive.to_path_buf();
+        let watched = path.clone();
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(view) = weak.upgrade() {
+                view.archive_changed(watched.clone());
+            }
+        });
+        *self.archive_watch.borrow_mut() = Some((path, monitor));
+    }
+
+    fn stop_archive_watch(&self) {
+        if let Some((_, monitor)) = self.archive_watch.borrow_mut().take() {
+            monitor.cancel();
+        }
+    }
+
+    /// The archive changed on disk. Debounce a burst of writes, then forget
+    /// the cached index and re-read the folder the tab shows.
+    fn archive_changed(&self, archive: PathBuf) {
+        let generation = self.archive_change_gen.get() + 1;
+        self.archive_change_gen.set(generation);
+        let weak = self.me.borrow().clone();
+        crate::log!(
+            "archive",
+            "{} changed on disk; re-reading the open tabs",
+            archive.display()
+        );
+        glib::timeout_add_local_once(Duration::from_millis(ARCHIVE_CHANGE_MS), move || {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            if view.archive_change_gen.get() != generation {
+                return;
+            }
+            view.reload_archive(&archive);
+        });
+    }
+
+    fn reload_archive(&self, archive: &Path) {
+        if self
+            .archive
+            .borrow()
+            .as_ref()
+            .is_none_or(|view| view.archive != archive)
+        {
+            return;
+        }
+        if !archive.exists() {
+            self.show_error("This archive is no longer available.");
+            return;
+        }
+        if let Some(process) = self.process.upgrade() {
+            process.archive_cache().remove_path(archive);
+        }
+        self.start_archive_load(archive);
     }
 
     /// Drop this view's folder monitor, thumbnail demand and folder-size walk
@@ -1682,6 +2088,8 @@ impl FolderView {
         if !current.starts_with(root) {
             return false;
         }
+        self.stop_archive_worker();
+        self.stop_archive_watch();
         self.cancel_size_all();
         self.cancel_all_thumbnails();
         self.thumbnails.borrow().release_root(root);
@@ -1689,6 +2097,8 @@ impl FolderView {
         list.set_file(None::<&gio::File>);
         self.stop_watching();
         *self.current.borrow_mut() = None;
+        *self.archive.borrow_mut() = None;
+        self.archive_store.remove_all();
         self.loaded.set(false);
         *self.cell_bindings.borrow_mut() = HashMap::new();
         *self.cell_positions.borrow_mut() = Vec::new();
@@ -1722,6 +2132,25 @@ impl FolderView {
         let Some(folder) = self.current.borrow().clone() else {
             return;
         };
+        let archive = self
+            .archive
+            .borrow()
+            .as_ref()
+            .map(|view| view.archive.clone());
+        if let Some(archive) = archive {
+            if let Some(process) = self.process.upgrade() {
+                process.archive_cache().remove_path(&archive);
+            }
+            let rule = self.sort_rule.get();
+            let anchor = self.first_visible_name();
+            let wanted = self.wanted.borrow().clone();
+            let selected = self.selected.get();
+            self.set_folder(&folder, rule, anchor, true, true);
+            *self.wanted.borrow_mut() = wanted;
+            self.selected.set(selected);
+            self.update_status();
+            return;
+        }
         // An explicit Refresh asks for a fresh total immediately.
         size::invalidate_path(&folder);
         // gtk_directory_list_set_file returns early for an equal GFile
@@ -1981,6 +2410,7 @@ impl FolderView {
         let Some(folder) = self.current.borrow().clone() else {
             return;
         };
+        let archive = self.archive.borrow().is_some();
         let name = info.name().into_os_string();
         let mut path = folder.join(&name);
         if !path.is_absolute() {
@@ -1999,7 +2429,7 @@ impl FolderView {
                 modified_nsec: (info.attribute_uint32("time::modified-usec") as i64) * 1_000,
             },
             details: details.to_string(),
-            folder: info.file_type() == gio::FileType::Directory,
+            folder: !archive && info.file_type() == gio::FileType::Directory,
         };
         self.cell_bindings
             .borrow_mut()
@@ -2519,6 +2949,15 @@ impl FolderView {
                     crate::log!("dnd", "dragging out is off in an administrator tab");
                     return None;
                 }
+                if view.archive.borrow().is_some() {
+                    crate::log!("archive", "dragging out of an archive is an A3 job, not A2");
+                    if let Some(process) = view.process.upgrade()
+                        && let Some(ui) = process.window(view.window)
+                    {
+                        ui.show_summary(crate::folder::archive::EXTRACT_LATER, None);
+                    }
+                    return None;
+                }
                 let item = item.upgrade()?;
                 let info = item.item().and_downcast::<gio::FileInfo>()?;
                 let name = info.name().into_os_string();
@@ -3002,9 +3441,36 @@ impl FolderView {
             return;
         };
         let path = folder.join(info.name());
-        if let Some(process) = self.process.upgrade() {
-            process.open_path(self.window, path);
+        let Some(process) = self.process.upgrade() else {
+            return;
+        };
+        if let Some(entry) = self.archive_entry(&info) {
+            if entry.is_folder() {
+                process.nav_go_path(self.window, path);
+            } else if let Some(path) = path.to_str() {
+                process.dispatch_for_window(
+                    self.window,
+                    fm_core::command::Caller::Ui,
+                    fm_core::command::Invocation::new(
+                        "file.open",
+                        vec![("paths".to_string(), path.to_string())],
+                    ),
+                );
+            } else if let Some(ui) = process.window(self.window) {
+                ui.show_summary(crate::folder::archive::EXTRACT_LATER, None);
+            }
+            return;
         }
+        process.open_path(self.window, path);
+    }
+
+    /// The A1 entry behind a synthetic row, found through the current archive
+    /// view's inner folder and the row's own name.
+    fn archive_entry(&self, info: &gio::FileInfo) -> Option<Entry> {
+        let view = self.archive.borrow();
+        let view = view.as_ref()?;
+        let index = view.index.as_ref()?;
+        index.entry(&view.inner.join(info.name())).cloned()
     }
 
     fn schedule_cap(self: &Rc<Self>) {
@@ -3188,6 +3654,9 @@ impl FolderView {
     }
 
     fn finished(&self) {
+        if self.archive.borrow().is_some() {
+            return;
+        }
         let list = self.dir_list.borrow().clone();
         if let Some(error) = list.error() {
             self.show_error(&error.to_string());
@@ -3209,9 +3678,6 @@ impl FolderView {
     }
 
     fn show_error(&self, message: &str) {
-        if self.error.is_visible() {
-            return;
-        }
         let path = self
             .current
             .borrow()
@@ -3220,7 +3686,8 @@ impl FolderView {
             .unwrap_or_default();
         crate::log!("folder", "cannot read {path}: {message}");
         self.error.set_text(message);
-        self.error.set_visible(true);
+        self.error_back.set_visible(true);
+        self.error_box.set_visible(true);
         self.counts.set((0, 0));
         self.selected.set(0);
         self.update_status();
@@ -3639,7 +4106,7 @@ impl FolderView {
         scale: f64,
     ) {
         self.cancel_thumbnail_for(cell);
-        if self.tab_admin() {
+        if self.tab_admin() || self.archive.borrow().is_some() {
             return;
         }
         let Some(kind) = thumb_kind(info) else {
@@ -4054,6 +4521,10 @@ fn folder_cached_bytes(view: &FolderView, info: &gio::FileInfo) -> Option<u64> {
 
 fn show_type_icon(image: &gtk::Image, info: &gio::FileInfo) {
     image.set_paintable(None::<&gdk::Paintable>);
+    if info.file_type() == gio::FileType::SymbolicLink {
+        image.set_icon_name(Some("emblem-symbolic-link-symbolic"));
+        return;
+    }
     match file_icon::for_file_info(info) {
         FileIcon::Folder => image.set_paintable(Some(&icons::svg(MockupIcon::Folder))),
         FileIcon::App(icon) => image.set_from_gicon(&icon),
@@ -4133,15 +4604,21 @@ fn details_for(info: &gio::FileInfo) -> String {
         .modification_date_time()
         .and_then(|date| date.format("%Y-%m-%d %H:%M").ok())
         .map(|date| date.to_string());
-    if folder {
-        return format!(
+    let mut details = if folder {
+        format!(
             "{}\nType: Folder\nSize: Folder\nModified: {}",
             info.display_name(),
             modified.as_deref().unwrap_or("Unavailable")
-        );
+        )
+    } else {
+        let size = (info.size() >= 0).then_some(info.size() as u64);
+        details_text(&info.display_name(), &kind, size, modified.as_deref())
+    };
+    if let Some(warning) = info.attribute_string("gimbal::archive-warning") {
+        details.push('\n');
+        details.push_str(&warning);
     }
-    let size = (info.size() >= 0).then_some(info.size() as u64);
-    details_text(&info.display_name(), &kind, size, modified.as_deref())
+    details
 }
 
 fn compare_objects(a: &glib::Object, b: &glib::Object, rule: SortRule) -> gtk::Ordering {
@@ -4470,6 +4947,245 @@ mod tests {
             view.list_columns.borrow()[1].0,
             SortBy::Size,
             "the Size column is the second header"
+        );
+
+        window.destroy();
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn pump_until(mut done: impl FnMut() -> bool, millis: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(millis);
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            pump(20);
+        }
+        done()
+    }
+
+    /// P2at/P2ba's shape: a real GTK process with scratch XDG dirs. It builds
+    /// a zip and a tar.gz with A1's own create, then opens each through-path.
+    #[test]
+    fn real_archive_view_lists_zip_and_tar_gz_in_grid_and_list() {
+        let scratch = scratch_dir("archive-outer");
+        let config = scratch.join("config");
+        let state = scratch.join("state");
+        let data = scratch.join("data");
+        std::fs::create_dir_all(&config).expect("scratch config");
+        std::fs::create_dir_all(&state).expect("scratch state");
+        std::fs::create_dir_all(&data).expect("scratch data");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "folder::view::tests::real_archive_view_lists_zip_and_tar_gz_in_grid_and_list_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .output()
+            .expect("the real archive-view regression");
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(
+            output.status.success(),
+            "the real archive-view regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the inner archive regression did not run"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process through the subprocess archive-view regression"]
+    fn real_archive_view_lists_zip_and_tar_gz_in_grid_and_list_inner() {
+        use fm_core::archive::{ArchiveKind, CreateOptions};
+
+        gtk::init().expect("the archive regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+
+        let scratch = scratch_dir("archive-inner");
+        let home = scratch.join("home");
+        let source = scratch.join("source");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(source.join("docs/2024")).expect("source folders");
+        std::fs::write(source.join("a.txt"), b"short").expect("a");
+        std::fs::write(source.join("b.txt"), b"a little longer").expect("b");
+        std::fs::write(source.join(".hidden.txt"), b"hidden").expect("hidden");
+        std::fs::write(source.join("docs/2024/c.txt"), b"nested").expect("c");
+        std::fs::write(source.join("docs/.hidden-doc"), b"hidden doc").expect("hidden doc");
+        let sources = [
+            source.join("a.txt"),
+            source.join("b.txt"),
+            source.join(".hidden.txt"),
+            source.join("docs"),
+        ];
+        let zip = scratch.join("sample.zip");
+        let tar = scratch.join("sample.tar.gz");
+        for (kind, dest) in [(ArchiveKind::Zip, &zip), (ArchiveKind::TarGz, &tar)] {
+            fm_core::archive::create(
+                kind,
+                &sources,
+                &source,
+                dest,
+                CreateOptions::default(),
+                &|| false,
+                &mut |_| {},
+            )
+            .expect("scratch archive");
+        }
+
+        let process = Process::headless(scratch.join("config.toml"), home, Rc::new(QuietClipboard));
+        let window_id = process.seed_window(zip.clone());
+        let status = StatusLine::new();
+        let view = FolderView::new(&process, window_id, status, 1.0, None, None);
+        let window = gtk::Window::new();
+        window.set_default_size(1000, 700);
+        window.set_child(Some(view.widget()));
+        window.present();
+
+        let rule = SortRule {
+            by: SortBy::Name,
+            order: SortOrder::Ascending,
+            folders_first: true,
+        };
+        view.set_folder(&zip, rule, None, false, false);
+        assert!(
+            pump_until(
+                || !view.listed_names().is_empty() && view.loaded.get(),
+                3000
+            ),
+            "the zip listed: {:?}",
+            view.listed_names()
+        );
+        assert_eq!(
+            view.listed_names(),
+            [
+                OsString::from("docs"),
+                OsString::from("a.txt"),
+                OsString::from("b.txt")
+            ],
+            "the zip's grid rows are folders-first by name, hidden files excluded"
+        );
+        assert!(
+            !view.cell_positions.borrow().is_empty(),
+            "the grid cells realised"
+        );
+        assert!(!view.error_box.is_visible(), "no error state");
+
+        view.set_show_hidden(true);
+        pump(150);
+        assert_eq!(
+            view.listed_names(),
+            [
+                OsString::from("docs"),
+                OsString::from(".hidden.txt"),
+                OsString::from("a.txt"),
+                OsString::from("b.txt")
+            ],
+            "Show hidden files reaches archive rows"
+        );
+        view.set_show_hidden(false);
+        pump(100);
+
+        view.set_view_mode(ViewMode::List);
+        pump(150);
+        assert_eq!(
+            view.listed_names(),
+            [
+                OsString::from("docs"),
+                OsString::from("a.txt"),
+                OsString::from("b.txt")
+            ],
+            "the list presenter shows the same archive rows"
+        );
+        assert!(
+            !view.list_cells.borrow().is_empty(),
+            "the ColumnView realised archive rows"
+        );
+        assert_eq!(
+            view.stack.visible_child_name().as_deref(),
+            Some("list"),
+            "the list page is visible"
+        );
+
+        view.set_folder(&zip.join("docs"), rule, None, false, false);
+        assert!(
+            pump_until(|| view.listed_names() == [OsString::from("2024")], 2000),
+            "the folder inside the zip listed: {:?}",
+            view.listed_names()
+        );
+        process.nav_go_path(window_id, zip.join("docs"));
+
+        // Up inside the archive, then Up from its root. The model is the
+        // workspace's, so the second lands beside the archive with it selected.
+        assert!(
+            matches!(
+                process.dispatch_with_outcome(
+                    window_id,
+                    fm_core::command::Caller::Ui,
+                    &fm_core::command::Invocation::new("nav.up", Vec::new()),
+                ),
+                fm_core::command::Outcome::Done
+            ),
+            "Up from docs"
+        );
+        assert!(
+            matches!(
+                process.dispatch_with_outcome(
+                    window_id,
+                    fm_core::command::Caller::Ui,
+                    &fm_core::command::Invocation::new("nav.up", Vec::new()),
+                ),
+                fm_core::command::Outcome::Done
+            ),
+            "Up from the zip root"
+        );
+        let tab = process
+            .window_snapshot(window_id)
+            .and_then(|window| window.tab(window.focused_tab).cloned())
+            .expect("the focused tab");
+        assert_eq!(tab.folder, scratch);
+        assert!(
+            tab.selection.names.contains(&OsString::from("sample.zip")),
+            "Up from the archive root selects the archive: {:?}",
+            tab.selection.names
+        );
+
+        view.set_folder(&tar, rule, None, false, false);
+        assert!(
+            pump_until(
+                || !view.listed_names().is_empty() && view.loaded.get(),
+                3000
+            ),
+            "the tar.gz listed"
+        );
+        assert_eq!(
+            view.listed_names(),
+            [
+                OsString::from("docs"),
+                OsString::from("a.txt"),
+                OsString::from("b.txt")
+            ],
+            "the tar.gz lists with the same rows"
+        );
+
+        // A damaged archive shows the view's error state, never a panic, and
+        // the tab keeps its Back action.
+        let damaged = scratch.join("damaged.zip");
+        std::fs::write(&damaged, b"PK\x03\x04this is not a real zip").expect("damaged");
+        view.set_folder(&damaged, rule, None, false, false);
+        assert!(
+            pump_until(|| view.error_back.is_visible(), 3000),
+            "the damaged archive reached the error state"
+        );
+        assert!(
+            !view.error.text().is_empty(),
+            "the error sentence is visible"
         );
 
         window.destroy();

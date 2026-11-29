@@ -38,6 +38,9 @@ pub struct PillView {
     /// The pill shows the administrator red and lock when any tab in it is an
     /// administrator tab.
     pub admin: bool,
+    /// The pill shows an archive marker when any tab in it is inside an
+    /// archive (P2bd).
+    pub archive: bool,
     /// The folder a drop on this pill goes into: the group's focused tab when
     /// it contains one, else its first tab.
     pub folder: PathBuf,
@@ -51,6 +54,8 @@ pub struct HeaderView {
     pub can_back: bool,
     pub can_forward: bool,
     pub can_up: bool,
+    /// The focused tab is inside an archive; the search button is disabled.
+    pub archive: bool,
 }
 
 impl HeaderView {
@@ -158,6 +163,13 @@ pub fn pill_label(group: &Group) -> String {
     }
 }
 
+/// Whether one tab's folder names a location inside an archive. A real
+/// directory is never an archive location, which keeps the check cheap for
+/// ordinary tabs.
+fn tab_in_archive(tab: &fm_core::workspace::Tab) -> bool {
+    !tab.folder.is_dir() && fm_core::archive::split_path(&tab.folder).is_some()
+}
+
 pub fn view(window: &Window) -> HeaderView {
     let focused_group = window.focused_group().map(|group| group.id);
     let pills = window
@@ -185,6 +197,7 @@ pub fn view(window: &Window) -> HeaderView {
                     .copied()
                     .unwrap_or(false),
                 admin: group.tabs.iter().any(|tab| tab.admin),
+                archive: group.tabs.iter().any(tab_in_archive),
                 folder,
             })
         })
@@ -205,6 +218,7 @@ pub fn view(window: &Window) -> HeaderView {
         && folder
             .parent()
             .is_some_and(|parent| parent != folder.as_path());
+    let archive = tab.is_some_and(tab_in_archive);
     HeaderView {
         pills,
         tab_count: window.tab_count(),
@@ -212,6 +226,7 @@ pub fn view(window: &Window) -> HeaderView {
         can_back,
         can_forward,
         can_up,
+        archive,
     }
 }
 
@@ -1046,6 +1061,12 @@ impl Header {
             .set_sensitive(if trash { true } else { view.can_back });
         self.forward.set_sensitive(view.can_forward && !trash);
         self.up.set_sensitive(view.can_up && !trash);
+        self.search_icon.set_sensitive(!view.archive);
+        self.search_icon.set_tooltip_text(if view.archive {
+            Some(crate::folder::archive::SEARCH_LATER)
+        } else {
+            None
+        });
     }
 
     pub fn dismiss_empty_search(self: &Rc<Self>) {
@@ -1171,6 +1192,9 @@ impl Header {
         if view.admin {
             pill.add_css_class("admin");
         }
+        if view.archive {
+            pill.add_css_class("archive");
+        }
         let name = gtk::Label::builder()
             .label(&view.label)
             .ellipsize(pango::EllipsizeMode::End)
@@ -1186,6 +1210,15 @@ impl Header {
             ));
             center.append(&name);
             pill.set_center_widget(Some(&center));
+        } else if view.archive {
+            let center = gtk::Box::new(
+                gtk::Orientation::Horizontal,
+                scaled(GAP_S, self.scale.get()),
+            );
+            center.append(&gtk::Image::from_icon_name("package-x-generic-symbolic"));
+            center.append(&name);
+            pill.set_center_widget(Some(&center));
+            pill.set_tooltip_text(Some("Inside an archive"));
         } else {
             pill.set_center_widget(Some(&name));
         }
@@ -1650,6 +1683,9 @@ impl Header {
             if pill.admin {
                 row.add_css_class("admin");
             }
+            if pill.archive {
+                row.add_css_class("archive");
+            }
             let index = pill.index;
             let choose = gtk::Button::new();
             choose.add_css_class("gl-menu-item");
@@ -1667,6 +1703,14 @@ impl Header {
                 content.append(&gtk::Image::from_icon_name(
                     crate::look::icons::ADMIN_LOCK_ICON,
                 ));
+                content.append(&label);
+                choose.set_child(Some(&content));
+            } else if pill.archive {
+                let content = gtk::Box::new(
+                    gtk::Orientation::Horizontal,
+                    scaled(GAP_S, self.scale.get()),
+                );
+                content.append(&gtk::Image::from_icon_name("package-x-generic-symbolic"));
                 content.append(&label);
                 choose.set_child(Some(&content));
             } else {
@@ -2046,13 +2090,22 @@ impl Header {
                 .unwrap_or(home);
             target = base.join(target);
         }
-        if !target.exists() {
+        // A through-path inside an archive is a location even though it is not
+        // a real directory. An archive's own file is one too. A damaged
+        // archive's through-path is still accepted: the view shows A1's
+        // sentence rather than the path bar turning red.
+        let archive_location = fm_core::archive::locate(&target).is_some()
+            || fm_core::archive::split_path(&target)
+                .is_some_and(|(_, inner)| !inner.as_os_str().is_empty());
+        if !target.exists() && !archive_location {
             self.path.add_css_class("invalid");
             crate::log!("path", "{} does not exist", target.display());
             return;
         }
         self.path.remove_css_class("invalid");
-        let shown = if target.is_file() {
+        let shown = if archive_location {
+            target.clone()
+        } else if target.is_file() {
             target
                 .parent()
                 .map(std::path::Path::to_path_buf)
@@ -3790,6 +3843,26 @@ mod tests {
             pill_label(first(&workspace).focused_group().unwrap()),
             "kyle"
         );
+    }
+
+    #[test]
+    fn a_tab_at_an_archive_gets_an_archive_pill_and_disables_search() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch =
+            std::env::temp_dir().join(format!("gimbal-p2bd-header-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let archive = scratch.join("a.zip");
+        std::fs::write(&archive, b"PK\x03\x04").unwrap();
+        let mut workspace = Workspace::with_home(scratch.clone());
+        workspace.window_new(Some(archive.clone())).unwrap();
+        let shown = view(&first(&workspace));
+        assert!(shown.archive, "the focused tab is inside the archive");
+        assert!(shown.pills[0].archive, "the pill carries the marker");
+        assert_eq!(shown.pills[0].label, "a.zip");
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

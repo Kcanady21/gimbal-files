@@ -44,6 +44,17 @@ const RENDER_DEBOUNCE_MS: u64 = 120;
 const PDF_RETRY_MS: u64 = 50;
 static NEXT_PDF_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The name, size and type of one archive entry, shown instead of a content
+/// preview in A2. A3 adds reading the entry's bytes.
+#[derive(Clone, Debug)]
+struct ArchiveSummary {
+    name: String,
+    size: Option<u64>,
+    kind: String,
+    archive: PathBuf,
+    warning: Option<String>,
+}
+
 /// How the visual preview maps source pixels onto logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum ZoomMode {
@@ -737,6 +748,7 @@ pub struct PreviewPanel {
     window: WindowId,
     self_weak: RefCell<Weak<Self>>,
     session: RefCell<PreviewSession>,
+    archive_summary: RefCell<Option<ArchiveSummary>>,
     workers: PreviewWorkers,
     poll: RefCell<Option<glib::SourceId>>,
     scale: Cell<f64>,
@@ -1012,6 +1024,7 @@ impl PreviewPanel {
             window,
             self_weak: RefCell::new(Weak::new()),
             session: RefCell::new(PreviewSession::new()),
+            archive_summary: RefCell::new(None),
             workers,
             poll: RefCell::new(None),
             scale: Cell::new(scale),
@@ -1327,6 +1340,10 @@ impl PreviewPanel {
     /// reapplied; a different selection is a real navigation.
     pub fn apply_model_selection(self: &Rc<Self>, selection: Selection) {
         crate::log_verbose!("preview", "model selection {:?}", selection);
+        if self.show_archive_selection(&selection) {
+            return;
+        }
+        *self.archive_summary.borrow_mut() = None;
         let was_dirty = self.session.borrow().is_dirty();
         let ticket = self.session.borrow_mut().apply_model_selection(selection);
         if let Some(ticket) = ticket {
@@ -1358,6 +1375,10 @@ impl PreviewPanel {
     /// override even when the chosen name was already the browser's selection.
     pub fn set_selection_user(self: &Rc<Self>, selection: Selection) {
         crate::log_verbose!("preview", "user selection {:?}", selection);
+        if self.show_archive_selection(&selection) {
+            return;
+        }
+        *self.archive_summary.borrow_mut() = None;
         let was_dirty = self.session.borrow().is_dirty();
         let ticket = self.session.borrow_mut().select_user(selection);
         if let Some(ticket) = ticket {
@@ -1391,6 +1412,117 @@ impl PreviewPanel {
         if let Some(ticket) = ticket {
             self.begin_load_display(&ticket);
         }
+    }
+
+    /// A selection inside an archive never reaches the file loader: the
+    /// through-path is not on disk. Show its name, size, type and any A1
+    /// warning from the cached index instead.
+    fn show_archive_selection(self: &Rc<Self>, selection: &Selection) -> bool {
+        let Selection::File { path } = selection else {
+            return false;
+        };
+        let Some((archive, inner)) = fm_core::archive::split_path(path) else {
+            return false;
+        };
+        if inner.as_os_str().is_empty() || self.session.borrow().is_dirty() {
+            return false;
+        }
+        let entry = self
+            .process
+            .upgrade()
+            .and_then(|process| process.archive_entry_at(path));
+        let name = entry
+            .as_ref()
+            .map(|entry| entry.name().to_string_lossy().into_owned())
+            .or_else(|| {
+                inner
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| inner.display().to_string());
+        let (size, kind, warning) = match entry {
+            Some(entry) => {
+                let folder = entry.is_folder();
+                let kind = if folder {
+                    "Folder".to_string()
+                } else if entry.kind == fm_core::archive::EntryKind::Symlink {
+                    "Link".to_string()
+                } else {
+                    let content_type =
+                        gio::content_type_guess(Some(Path::new(entry.name())), None).0;
+                    let description = gio::content_type_get_description(&content_type).to_string();
+                    if description.is_empty() {
+                        "File".to_string()
+                    } else {
+                        description
+                    }
+                };
+                (
+                    (!folder).then_some(entry.size),
+                    kind,
+                    crate::folder::archive::warning(&entry),
+                )
+            }
+            None => (None, "File".to_string(), None),
+        };
+        let summary = ArchiveSummary {
+            name,
+            size,
+            kind,
+            archive,
+            warning,
+        };
+        // Leave the previous document state behind. `Selection::None` clears
+        // the old file without starting a load; the archive summary is the
+        // whole state A2 shows.
+        let _ = self
+            .session
+            .borrow_mut()
+            .apply_model_selection(Selection::None);
+        self.cancel_pdf_render();
+        self.render_timer.cancel();
+        self.clear_monitors();
+        self.change_warning.set(false);
+        self.clear_status();
+        self.render_generation
+            .set(self.render_generation.get().wrapping_add(1));
+        self.picture.set_paintable(None::<&gdk::Paintable>);
+        self.clear_buffer();
+        self.source_size.set(None);
+        self.fallback.borrow_mut().take();
+        self.render_limit.borrow_mut().take();
+        *self.loading_path.borrow_mut() = None;
+        self.render_archive_summary(&summary);
+        *self.archive_summary.borrow_mut() = Some(summary);
+        self.update_title();
+        self.update_actions();
+        true
+    }
+
+    fn render_archive_summary(&self, summary: &ArchiveSummary) {
+        let archive_name = summary
+            .archive
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| summary.archive.display().to_string());
+        let mut text = match summary.size {
+            Some(size) => format!(
+                "{}\n{}\n{}",
+                summary.name,
+                preview::format_size(size),
+                summary.kind
+            ),
+            None => format!("{}\n{}", summary.name, summary.kind),
+        };
+        // Part of the summary itself: the status line clears after a few
+        // seconds, so "Inside" was easy to miss there (Kyle, Nov 29).
+        text.push_str(&format!("\nInside {archive_name}"));
+        if let Some(warning) = &summary.warning {
+            text.push('\n');
+            text.push_str(warning);
+        }
+        self.show_message(&text);
+        self.clear_status();
     }
 
     fn begin_load_display(self: &Rc<Self>, ticket: &LoadTicket) {
@@ -2061,6 +2193,13 @@ impl PreviewPanel {
     }
 
     fn show_current_state(self: &Rc<Self>) {
+        let summary = self.archive_summary.borrow().clone();
+        if let Some(summary) = summary {
+            self.render_archive_summary(&summary);
+            self.update_title();
+            self.update_actions();
+            return;
+        }
         let pinned = self.session.borrow().pinned().cloned();
         if let Some(_pinned) = pinned {
             // The buffer already holds the user's edits; only chrome changes.
@@ -2116,6 +2255,11 @@ impl PreviewPanel {
     /// The dedicated, persistent dirty-pin notice. It never expires with the
     /// ordinary status line and never replaces external-change/save-error text.
     fn refresh_notice(&self) {
+        if self.archive_summary.borrow().is_some() {
+            self.notice.set_visible(false);
+            self.notice.set_text("");
+            return;
+        }
         let session = self.session.borrow();
         let Some(pinned) = session.pinned() else {
             self.notice.set_visible(false);
@@ -3285,7 +3429,15 @@ impl PreviewPanel {
     // -----------------------------------------------------------------------
 
     fn update_title(&self) {
-        let (mut text, tooltip) = Self::title_presentation(&self.session.borrow());
+        let summary = self.archive_summary.borrow().clone();
+        let (mut text, tooltip) = if let Some(summary) = summary {
+            (
+                summary.name.clone(),
+                Some(format!("Inside {}", summary.archive.display())),
+            )
+        } else {
+            Self::title_presentation(&self.session.borrow())
+        };
         text = text.replace('\n', " ");
         self.title.set_text(&text);
         let (wrap, lines, ellipsize) = title_layout(self.compact_title.get());
@@ -3418,6 +3570,16 @@ impl PreviewPanel {
     }
 
     fn update_actions(&self) {
+        if self.archive_summary.borrow().is_some() {
+            self.discard.set_sensitive(false);
+            self.save.set_sensitive(false);
+            self.save_as.set_sensitive(false);
+            self.set_save_as_shown(false);
+            self.discard.set_tooltip_text(Some("Preview is read-only."));
+            self.save.set_tooltip_text(Some("Preview is read-only."));
+            self.save_as.set_tooltip_text(Some("Preview is read-only."));
+            return;
+        }
         let session = self.session.borrow();
         let editing = session.is_editing();
         let dirty = session.is_dirty();

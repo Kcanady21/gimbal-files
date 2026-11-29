@@ -179,6 +179,10 @@ pub struct Process {
     /// The notice-only daily update check: its loaded state, install kind,
     /// last result and the one background check in flight.
     update: RefCell<Option<update::UpdateRuntime>>,
+    /// One parsed table of contents per recently opened archive, keyed by
+    /// the archive's path, size and mtime (P2bd). Moving between folders in
+    /// one archive never re-reads it.
+    archive_cache: Rc<crate::folder::archive::Cache>,
     /// The file-job id the handler just queued, read by the socket bridge.
     command_job: Cell<Option<u64>>,
     /// A bridge job token reserved before an asynchronous handler (clipboard
@@ -486,6 +490,7 @@ impl Process {
             agent: RefCell::new(crate::agent::AgentRuntime::new(process_tag)),
             agent_poll: RefCell::new(None),
             update: RefCell::new(None),
+            archive_cache: Rc::new(crate::folder::archive::Cache::new()),
             command_job: Cell::new(None),
             reserved_job: RefCell::new(None),
             pending_authorization: RefCell::new(None),
@@ -519,7 +524,7 @@ impl Process {
             return;
         };
         let home = self.home();
-        let (stored, problems) = session::load(&path, &home, Path::is_dir);
+        let (stored, problems) = session::load(&path, &home, session_location_exists);
         for problem in problems {
             crate::log!("session", "picker: {problem}");
         }
@@ -643,6 +648,7 @@ impl Process {
             agent: RefCell::new(crate::agent::AgentRuntime::new("test".to_string())),
             agent_poll: RefCell::new(None),
             update: RefCell::new(Some(update::UpdateRuntime::idle())),
+            archive_cache: Rc::new(crate::folder::archive::Cache::new()),
             command_job: Cell::new(None),
             reserved_job: RefCell::new(None),
             pending_authorization: RefCell::new(None),
@@ -1187,7 +1193,7 @@ impl Process {
     fn restore_session(self: &Rc<Self>) {
         let home = self.home();
         let (workspace, problems) = match &self.session_path {
-            Some(path) => session::load(path, &home, Path::is_dir),
+            Some(path) => session::load(path, &home, session_location_exists),
             None => {
                 crate::log!("session", "no session path (HOME and XDG_STATE_HOME unset)");
                 (Workspace::with_home(home), Vec::new())
@@ -1839,6 +1845,11 @@ impl Process {
         if paths.is_empty() {
             return;
         }
+        if fm_core::archive::split_path(&target).is_some() {
+            crate::log!("archive", "refused a drop into {}", target.display());
+            self.show_drop_reason(window, crate::folder::archive::READ_ONLY);
+            return;
+        }
         if let Err(reason) = dnd::validate_folder_drop(&target, &paths) {
             self.show_drop_reason(window, &reason);
             return;
@@ -2184,6 +2195,12 @@ impl Process {
             crate::portal::picker::open_path(self, window, path);
             return;
         }
+        // A non-UTF-8 archive path cannot travel as a command argument. Enter
+        // it directly; the archive worker and model both carry PathBufs.
+        if !self.focused_admin(window) && fm_core::archive::is_archive_file(&path) {
+            self.nav_go_path(window, path);
+            return;
+        }
         match decision(path.is_dir(), path.is_file()) {
             OpenDecision::Navigate => {
                 if let Some(path) = path.to_str() {
@@ -2221,6 +2238,37 @@ impl Process {
                 window.tab(tab).map(|tab| tab.admin)
             })
             .unwrap_or(false)
+    }
+
+    pub(crate) fn archive_cache(&self) -> Rc<crate::folder::archive::Cache> {
+        self.archive_cache.clone()
+    }
+
+    /// The archive the focused tab is inside, if any. A tab at an archive's
+    /// root (`~/Downloads/a.zip`) counts.
+    pub(crate) fn focused_archive(&self, window: WindowId) -> Option<PathBuf> {
+        let folder = self.current_folder(window)?;
+        if folder.is_dir() {
+            return None;
+        }
+        fm_core::archive::split_path(&folder).map(|(archive, _)| archive)
+    }
+
+    /// The archive entry a through-path names, from the process cache. The
+    /// selection's `FileInfo` and the index share the same inner name, so A3
+    /// receives A1's `Entry` rather than a stat on a path that cannot exist.
+    pub(crate) fn archive_entry_at(&self, path: &Path) -> Option<fm_core::archive::Entry> {
+        let (archive, inner) = fm_core::archive::split_path(path)?;
+        if inner.as_os_str().is_empty() {
+            return None;
+        }
+        let index = self.archive_cache.latest(&archive)?;
+        index.entry(&inner).cloned()
+    }
+
+    pub(crate) fn archive_folder_at(&self, path: &Path) -> bool {
+        self.archive_entry_at(path)
+            .is_some_and(|entry| entry.is_folder())
     }
 
     /// Mount GVfs's administrator location once per process. The polkit prompt
@@ -3801,6 +3849,24 @@ impl Process {
             return Outcome::Failed(format!("refused: {message}"));
         }
 
+        // A tab inside an archive is read-only. The route is one pure function,
+        // tested for every command in the catalogue. Writes and extraction
+        // stop here, before any handler can touch the through-path as a real
+        // filesystem path.
+        let trash_page = self.window(window).is_some_and(|ui| ui.trash_active());
+        if !trash_page
+            && !self.focused_admin(window)
+            && self.focused_archive(window).is_some()
+            && let crate::folder::archive::Route::Refuse(message) =
+                crate::folder::archive::route(command.name())
+        {
+            if let Some(ui) = self.window(window) {
+                ui.show_summary(message, None);
+            }
+            crate::log!("archive", "refused {message}");
+            return Outcome::Failed(format!("refused: {message}"));
+        }
+
         // P2as: only a click in the Settings shortcut dialog may rebind a
         // key. The registry already refuses every other caller; this is the
         // handler's own guard, like `tab.open-as-admin`'s.
@@ -3962,6 +4028,32 @@ impl Process {
                 return Outcome::Failed("file.open has nothing selected".to_string());
             }
             let admin_tab = self.focused_admin(window);
+            // Entering an archive is a normal tab action. A picker keeps
+            // archives as files, and an administrator tab opens one with its
+            // default app because A1 reads with std::fs.
+            if !admin_tab && !self.portal {
+                if paths.len() == 1 {
+                    let path = &paths[0];
+                    if may_enter_archive(admin_tab, self.portal, path) {
+                        self.nav_go_path(window, path.clone());
+                        return Outcome::Done;
+                    }
+                    if let Some((_, inner)) = fm_core::archive::locate(path)
+                        && !inner.as_os_str().is_empty()
+                    {
+                        if self.archive_folder_at(path) {
+                            self.nav_go_path(window, path.clone());
+                            return Outcome::Done;
+                        }
+                        return Outcome::Failed(crate::folder::archive::EXTRACT_LATER.to_string());
+                    }
+                } else if paths.iter().any(|path| {
+                    fm_core::archive::locate(path)
+                        .is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+                }) {
+                    return Outcome::Failed(crate::folder::archive::EXTRACT_LATER.to_string());
+                }
+            }
             let current_uid = fm_core::admin::current_uid().ok();
             let mut failures = Vec::new();
             for path in paths {
@@ -4304,6 +4396,13 @@ impl Process {
                         return Outcome::Failed("the navigation target does not exist".to_string());
                     };
                     if path.is_dir() {
+                        Some((path, None))
+                    } else if !self.focused_admin(window)
+                        && fm_core::archive::locate(&path).is_some()
+                    {
+                        // The archive's own file, or a folder inside it. An
+                        // administrator tab never enters an archive: A1 reads
+                        // with std::fs, not through admin://.
                         Some((path, None))
                     } else if path.is_file() {
                         let parent = path
@@ -5008,36 +5107,51 @@ impl Process {
         }
 
         let paths = self.selected_paths(window);
-        let items: Vec<fileops::ItemInfo> = paths
-            .iter()
-            .map(|path| {
-                let (is_dir, is_file, owner_uid) = fm_core::admin::file_facts(path);
-                fileops::ItemInfo {
-                    path: path.clone(),
-                    is_dir,
-                    is_file,
-                    owner_uid,
-                }
-            })
-            .collect();
+        let in_archive = self.focused_archive(window).is_some();
+        let items: Vec<fileops::ItemInfo> = if in_archive {
+            paths
+                .iter()
+                .map(|path| {
+                    let is_dir = self.archive_folder_at(path);
+                    fileops::ItemInfo {
+                        path: path.clone(),
+                        is_dir,
+                        is_file: !is_dir,
+                        owner_uid: None,
+                    }
+                })
+                .collect()
+        } else {
+            paths
+                .iter()
+                .map(|path| {
+                    let (is_dir, is_file, owner_uid) = fm_core::admin::file_facts(path);
+                    fileops::ItemInfo {
+                        path: path.clone(),
+                        is_dir,
+                        is_file,
+                        owner_uid,
+                    }
+                })
+                .collect()
+        };
         if let Some(ui) = self.window(window) {
             let baobab = self
                 .fileops()
                 .as_ref()
                 .is_some_and(|fileops| fileops.baobab_available());
             *self.openwith_anchor.borrow_mut() = Some(anchor.clone());
-            dialogs::show_menu(
-                &ui,
-                "item menu",
-                anchor,
-                &menus::item_menu_in_scope(
+            let menu = if in_archive {
+                menus::archive_item_menu(items.len() == 1 && items[0].is_dir)
+            } else {
+                menus::item_menu_in_scope(
                     &items,
                     fm_core::admin::current_uid().ok(),
                     self.focused_admin(window),
                     baobab,
-                ),
-                None,
-            );
+                )
+            };
+            dialogs::show_menu(&ui, "item menu", anchor, &menu, None);
         }
     }
 
@@ -5064,15 +5178,23 @@ impl Process {
         let current_uid = fm_core::admin::current_uid().ok();
         let needs_admin =
             current_uid.is_some_and(|uid| fm_core::admin::folder_needs_admin(&folder, uid));
-        let items = menus::background_menu_in_scope(
-            &folder,
-            undo.as_deref(),
-            baobab,
-            has_files,
-            needs_admin,
-            self.focused_admin(window),
-            self.show_hidden(),
-        );
+        let in_archive = self.focused_archive(window).is_some();
+        let items = if in_archive {
+            menus::archive_background_menu(
+                self.show_hidden(),
+                self.view_mode() == fm_core::config::ViewMode::List,
+            )
+        } else {
+            menus::background_menu_in_scope(
+                &folder,
+                undo.as_deref(),
+                baobab,
+                has_files,
+                needs_admin,
+                self.focused_admin(window),
+                self.show_hidden(),
+            )
+        };
         if let Some(ui) = self.window(window) {
             // The anchor is the whole grid scroller: point at the click, or
             // the popover lands at the scroller's edge, outside the window
@@ -5472,6 +5594,20 @@ fn argument_path(command: &CheckedCommand, name: &str) -> Option<PathBuf> {
     }
 }
 
+/// A session tab's folder may be an archive through-path. It is not a real
+/// directory, but it can still be restored; a damaged or missing archive
+/// falls through and takes the ordinary missing-folder fallback.
+fn session_location_exists(path: &Path) -> bool {
+    path.is_dir() || fm_core::archive::locate(path).is_some()
+}
+
+/// `file.open` enters an archive only in an ordinary window. An administrator
+/// tab launches it with its default app (A1 reads with `std::fs`, not through
+/// `admin://`), and the picker returns archives as files.
+fn may_enter_archive(admin: bool, portal: bool, path: &Path) -> bool {
+    !admin && !portal && fm_core::archive::is_archive_file(path)
+}
+
 fn argument_paths(command: &CheckedCommand, name: &str) -> Option<Vec<PathBuf>> {
     match command.get(name) {
         Some(Value::Paths(paths)) => Some(paths.clone()),
@@ -5525,6 +5661,43 @@ mod tests {
             changed_nsec: 0,
             etag: None,
         }
+    }
+
+    #[test]
+    fn an_archive_is_entered_only_in_an_ordinary_window() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch =
+            std::env::temp_dir().join(format!("gimbal-p2bd-open-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("a.txt"), b"a").unwrap();
+        let zip = scratch.join("a.zip");
+        fm_core::archive::create(
+            fm_core::archive::ArchiveKind::Zip,
+            &[scratch.join("a.txt")],
+            &scratch,
+            &zip,
+            fm_core::archive::CreateOptions::default(),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(may_enter_archive(false, false, &zip));
+        assert!(
+            !may_enter_archive(true, false, &zip),
+            "an administrator tab opens the archive with its app"
+        );
+        assert!(
+            !may_enter_archive(false, true, &zip),
+            "the picker returns archives as files"
+        );
+
+        let rar = scratch.join("a.rar");
+        std::fs::write(&rar, b"Rar!\x1a\x07\x00").unwrap();
+        assert!(!may_enter_archive(false, false, &rar));
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     fn activity(editor: u64, buffer: u64, dirty: bool, saving: bool) -> EditorActivity {
@@ -6163,6 +6336,7 @@ mod tests {
             agent: RefCell::new(crate::agent::AgentRuntime::new("gtk-test".to_string())),
             agent_poll: RefCell::new(None),
             update: RefCell::new(Some(update::UpdateRuntime::idle())),
+            archive_cache: Rc::new(crate::folder::archive::Cache::new()),
             command_job: Cell::new(None),
             reserved_job: RefCell::new(None),
             pending_authorization: RefCell::new(None),

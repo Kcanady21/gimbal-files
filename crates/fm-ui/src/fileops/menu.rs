@@ -404,6 +404,50 @@ pub fn background_menu_in_scope(
     menu
 }
 
+/// The item menu for one row inside an archive (P2bd).
+///
+/// Only a folder has an action: Open enters it. A3 adds Extracting and the
+/// read-only Properties; until then a file row has no menu rather than a
+/// misleading command.
+pub fn archive_item_menu(is_folder: bool) -> Vec<MenuItem> {
+    if !is_folder {
+        return Vec::new();
+    }
+    vec![item("Open", "file.open", MenuAction::Command(Vec::new()))]
+}
+
+/// The empty-space menu inside an archive (P2bd): navigation, the view and
+/// sort settings, and Refresh. No New Folder, New File, Paste, Pin, Disk Usage
+/// or Properties: all of those act on a real folder.
+pub fn archive_background_menu(show_hidden: bool, list_mode: bool) -> Vec<MenuItem> {
+    vec![
+        item("New Tab", "tab.new", MenuAction::Command(Vec::new())),
+        item("New Window", "window.new", MenuAction::Command(Vec::new())),
+        separator(),
+        item("Refresh", "nav.refresh", MenuAction::Command(Vec::new())),
+        item(
+            if list_mode {
+                "Switch to Grid View"
+            } else {
+                "Switch to List View"
+            },
+            "view.toggle-mode",
+            MenuAction::Command(Vec::new()),
+        ),
+        item(
+            if show_hidden {
+                "Hide Hidden Files"
+            } else {
+                "Show Hidden Files"
+            },
+            "view.toggle-hidden",
+            MenuAction::Command(Vec::new()),
+        ),
+        separator(),
+        item("Settings…", "app.settings", MenuAction::Command(Vec::new())),
+    ]
+}
+
 /// Find one executable on a `PATH`-shaped string. Used for `baobab`, which the
 /// Disk Usage entry runs when it is installed.
 pub fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
@@ -930,6 +974,47 @@ mod tests {
     }
 
     #[test]
+    fn an_archive_row_offers_only_open_for_a_folder_and_nothing_for_a_file() {
+        assert_eq!(labels(&archive_item_menu(true)), ["Open"]);
+        assert!(archive_item_menu(false).is_empty());
+    }
+
+    #[test]
+    fn the_archive_background_menu_has_refresh_and_the_view_items_without_writes() {
+        assert_eq!(
+            shape(&archive_background_menu(false, false)),
+            [
+                "New Tab",
+                "New Window",
+                "|",
+                "Refresh",
+                "Switch to List View",
+                "Show Hidden Files",
+                "|",
+                "Settings…"
+            ]
+        );
+        let menu = archive_background_menu(true, true);
+        let labels = labels(&menu);
+        assert!(labels.contains(&"Hide Hidden Files"));
+        assert!(labels.contains(&"Switch to Grid View"));
+        for forbidden in [
+            "New Folder…",
+            "New File…",
+            "Paste",
+            "Pin This Folder",
+            "Disk Usage",
+            "Properties",
+            "Undo",
+        ] {
+            assert!(
+                !labels.contains(&forbidden),
+                "{forbidden} must not be in an archive's empty-space menu"
+            );
+        }
+    }
+
+    #[test]
     fn every_entry_is_a_registry_command() {
         let menus = [
             item_menu(&[owned_file("a.txt")], Some(CURRENT_UID)),
@@ -937,6 +1022,10 @@ mod tests {
             item_menu(&[folder("docs")], Some(CURRENT_UID)),
             item_menu(&[owned_file("a.txt"), folder("docs")], Some(CURRENT_UID)),
             background_menu(Path::new("/tmp"), Some("restored 1 item"), true, true),
+            archive_item_menu(true),
+            archive_item_menu(false),
+            archive_background_menu(false, false),
+            archive_background_menu(true, true),
         ];
         for menu in menus {
             for item in menu.into_iter().filter(|item| !item.separator) {
