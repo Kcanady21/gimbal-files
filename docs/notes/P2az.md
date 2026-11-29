@@ -154,3 +154,34 @@ which held only P2az's changes. `scripts/check.sh` exit 0: 1247 passed, 0 failed
 changed.
 
 **Kyle's live run (Nov 29):** passed.
+
+## Follow-up: maximum scale doubled to 200% (Claude, Nov 29)
+
+**Kyle:** "increase what the max scale is to double whatever the current max is." The top was 1.00,
+so it is now 2.00.
+
+- `fm-core/src/config.rs`: new `MIN_SCALE_HUNDREDTHS = 50` and `MAX_SCALE_HUNDREDTHS = 200`. They
+  are now the only source for the range used by `stepped_scale`, the config check (range and the
+  5% step) and `MIN_SCALE` / `MAX_SCALE`. **[read]**
+- `command/catalogue.rs`: `view.set-scale`'s argument range now uses those constants instead of a
+  literal 100. Opacity's `max: 100` is a different setting and was left alone. **[read]**
+- `fm-ui/src/frame.rs`: `look_scale()`'s fallback is now `DEFAULT_SCALE` (1.0). Before, it used
+  `MAX_SCALE`, which would have opened a window with no process at 200%. **[read]**
+- `zoom_scroll.rs`'s `at_limit` reads `MAX_SCALE`, so Ctrl+scroll follows the new top without
+  any change. **[read]**
+- Tests: the zoom test now steps 1.00 → 1.05 and 1.95 → 2.00, and stops at 2.00. The command test's
+  out-of-range values are 0.45 and 2.05. **[observed]**
+- Gates: `scripts/check.sh` passed, with 1257 passed, 0 failed and 32 ignored. **[observed]**
+- **Not done:** no layout was checked live above 100%. Live run: `/tmp/gimbal-scale200/run.sh`.
+
+**Unrelated crash found while gating:**
+- About 1 run in 30–40, the fm-core test binary segfaults.
+- gdb caught it in `fileops::tests::every_native_operation_keeps_both_sides_scopes_and_undo_remembers_them`
+  (`fileops/tests.rs:2452`). From there the path is `plan_trash` → `path_exists(Scope::Admin)` →
+  `path_facts` → `gio::File::query_info` on an `admin://` URI, and it ends in GVfs's own client:
+  `libgvfsdbus.so` → `g_mount_spec_to_dbus_with_path` → `g_variant_new_bytestring` → `strlen`
+  on a bad pointer. This is gvfs 1.60.0-1ubuntu0.2. **[observed]**
+- It predates this change: P2z (7457b94) added that code path, and the scale edit touches none of
+  it. **[inferred]**
+- The same `query_info` runs in the app whenever an administrator operation is planned, so the app
+  could hit it too, rarely. **[inferred]**

@@ -1003,7 +1003,8 @@ fn scale_accepts_the_step_edges_and_refuses_off_step_and_out_of_range() {
     );
     assert!(error.to_string().contains("off the 0.05 step"));
 
-    for text in ["0.45", "1.05"] {
+    // The range is 0.50..2.00 since Kyle doubled the top (Nov 29, 2026).
+    for text in ["0.45", "2.05"] {
         let token = format!("scale={text}");
         let error = check(Caller::Ui, &["view.set-scale", token.as_str()]).expect_err("range");
         assert!(

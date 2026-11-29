@@ -31,8 +31,13 @@ pub const DEFAULT_BASE: f64 = 1.0;
 pub const DEFAULT_OPACITY: f64 = 0.85;
 pub const DEFAULT_FONT: &str = "";
 
-pub const MIN_SCALE: f64 = 0.50;
-pub const MAX_SCALE: f64 = 1.00;
+/// The interface scale's range, in hundredths: the single source for the
+/// stepped zoom, the config check and `view.set-scale`'s argument. The top was
+/// 100 until Kyle asked to double it (Nov 29, 2026).
+pub const MIN_SCALE_HUNDREDTHS: i32 = 50;
+pub const MAX_SCALE_HUNDREDTHS: i32 = 200;
+pub const MIN_SCALE: f64 = MIN_SCALE_HUNDREDTHS as f64 / 100.0;
+pub const MAX_SCALE: f64 = MAX_SCALE_HUNDREDTHS as f64 / 100.0;
 pub const SCALE_STEP: f64 = 0.05;
 pub const MIN_BASE: f64 = 0.50;
 pub const MAX_BASE: f64 = 2.00;
@@ -1268,7 +1273,7 @@ pub fn change_for(
 fn stepped_scale(current: f64, step: i32) -> Option<f64> {
     let hundredths = (current * 100.0).round() as i32;
     let next = hundredths + step;
-    if (50..=100).contains(&next) {
+    if (MIN_SCALE_HUNDREDTHS..=MAX_SCALE_HUNDREDTHS).contains(&next) {
         Some(f64::from(next) / 100.0)
     } else {
         None
@@ -2110,7 +2115,7 @@ impl Loader<'_> {
         }
 
         let hundredths = rounded as i32;
-        if !(50..=100).contains(&hundredths) {
+        if !(MIN_SCALE_HUNDREDTHS..=MAX_SCALE_HUNDREDTHS).contains(&hundredths) {
             self.report_item(
                 ConfigProblemKind::OutOfRange,
                 key,
@@ -2119,7 +2124,7 @@ impl Loader<'_> {
             );
             return None;
         }
-        if (hundredths - 50) % 5 != 0 {
+        if (hundredths - MIN_SCALE_HUNDREDTHS) % 5 != 0 {
             self.report_item(
                 ConfigProblemKind::OffStep,
                 key,
@@ -4164,14 +4169,21 @@ order = "ascending"
     fn zoom_stops_at_the_scale_limits_and_toggles_flip() {
         let mut config = default_config(Path::new("/home/kyle"));
         let current_folder = Path::new("/home/kyle");
-        config.look.scale = 0.95;
+        // Past the old 100% top, up to 200% (Kyle, Nov 29, 2026).
+        config.look.scale = 1.0;
         let zoom_in = check("view.zoom-in", &["view.zoom-in"]);
         assert_eq!(
             change_for(&zoom_in, &config, current_folder),
-            Some(Change::SetScale(1.0))
+            Some(Change::SetScale(1.05))
         );
 
-        config.look.scale = 1.0;
+        config.look.scale = 1.95;
+        assert_eq!(
+            change_for(&zoom_in, &config, current_folder),
+            Some(Change::SetScale(2.0))
+        );
+
+        config.look.scale = 2.0;
         assert_eq!(change_for(&zoom_in, &config, current_folder), None);
 
         config.look.scale = 0.5;

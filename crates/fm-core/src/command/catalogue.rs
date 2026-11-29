@@ -584,8 +584,8 @@ pub const COMMANDS: &[CommandSpec] = &[
         arguments: &[ArgSpec {
             name: "scale",
             kind: ArgKind::Number {
-                min: 50,
-                max: 100,
+                min: crate::config::MIN_SCALE_HUNDREDTHS,
+                max: crate::config::MAX_SCALE_HUNDREDTHS,
                 step: Some(5),
             },
             presence: Presence::Required,

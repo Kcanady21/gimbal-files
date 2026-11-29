@@ -673,7 +673,7 @@ impl WindowUi {
         self.process
             .upgrade()
             .map(|process| process.config.borrow().config().look.scale)
-            .unwrap_or(fm_core::config::MAX_SCALE)
+            .unwrap_or(fm_core::config::DEFAULT_SCALE)
     }
 
     pub fn set_opacity(&self, opacity: f64) {
