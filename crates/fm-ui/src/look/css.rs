@@ -244,6 +244,10 @@ to {{ background-color: alpha(@accent_bg_color, 0.0); }}
 .gl-action-row .gl-icon-button {{ margin-left: {gm}px; }}
 .gl-action-row image {{ color: {FG}; -gtk-icon-palette: {save_as_palette}; }}
 .gl-trash {{ all: unset; min-width: {trash_box}px; min-height: {trash_box}px; -gtk-icon-size: {ismall}px; border-radius: {r}px; color: {FG}; margin-left: {gl}px; }}
+/* Trash ends the row when no window buttons follow it (the desktop draws the bar, or the
+   layout puts them all left): the search pill already gives the one gap before it, so its
+   own gap moves to its right side and the total width is unchanged (Kyle, Nov 29). */
+.gl-trash.last {{ margin-left: 0; margin-right: {gl}px; }}
 .gl-trash:hover {{ background-color: {HOVER}; }}
 .gl-trash:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-menu {{ padding: {gs}px; }}
@@ -757,6 +761,8 @@ mod tests {
             ".gl-icon-button.viewtoggle { padding: 0 8px; min-width: 32px; min-height: 50px;",
             ".gl-field .gl-icon-button { padding: 0; min-width: 24px; min-height: 24px;",
             ".gl-trash { all: unset; min-width: 48px; min-height: 48px; -gtk-icon-size: 24px; border-radius:",
+            // Trash's gap moves to its right when it ends the row.
+            ".gl-trash.last { margin-left: 0; margin-right: 24px; }",
         ] {
             assert!(full.contains(rule), "missing {rule:?}");
         }
@@ -765,6 +771,7 @@ mod tests {
             ".gl-icon-button.viewtoggle { padding: 0 4px; min-width: 16px; min-height: 25px;",
             ".gl-field .gl-icon-button { padding: 0; min-width: 12px; min-height: 12px;",
             ".gl-trash { all: unset; min-width: 24px; min-height: 24px; -gtk-icon-size: 12px; border-radius:",
+            ".gl-trash.last { margin-left: 0; margin-right: 12px; }",
         ] {
             assert!(half.contains(rule), "missing at half scale {rule:?}");
         }

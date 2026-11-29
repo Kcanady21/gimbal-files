@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use fm_core::command::{Caller, Invocation};
-use fm_core::config::{Config, SortBy, SortOrder, SortRule, ViewMode};
+use fm_core::config::{Config, SortBy, SortOrder, SortRule, TitleBarMode, ViewMode};
 use fm_core::workspace::{Group, Window, WindowId};
 use gtk::{gdk, gio, glib, pango};
 
@@ -697,6 +697,13 @@ impl Header {
     /// compositor's capabilities and the window's own state. `Rc<Self>` is
     /// needed for the click handlers and for the width relayout.
     fn rebuild_window_buttons(self: &Rc<Self>, ui: &Rc<WindowUi>) {
+        if !ui.shows_gimbal_window_buttons() {
+            self.clear_window_buttons();
+            self.win_button_total.set(0);
+            self.trash.add_css_class("last");
+            self.relayout();
+            return;
+        }
         let window = ui.window().clone();
         let layout = gtk::Settings::default()
             .and_then(|settings| settings.gtk_decoration_layout())
@@ -717,6 +724,12 @@ impl Header {
         );
         self.clear_window_buttons();
         self.win_button_total.set(left.len() + right.len());
+        // Nothing after Trash: it takes the end-of-row spacing (`.gl-trash.last`).
+        if right.is_empty() {
+            self.trash.add_css_class("last");
+        } else {
+            self.trash.remove_css_class("last");
+        }
         let maximized = window.is_maximized();
         for (group, buttons, left) in [
             (self.win_left.clone(), left, true),
@@ -2504,6 +2517,72 @@ fn open_settings_menu(ui: &Rc<WindowUi>, anchor: &gtk::Button) {
         .build();
     hidden_explanation.add_css_class("dim-label");
     menu.append(&hidden_explanation);
+
+    // P2bb: the title-bar choice. Only a compositor that offers KDE's
+    // server-decoration protocol can draw a bar, so everywhere else this
+    // whole section stays hidden and Gimbal keeps its own window.
+    if crate::frame::compositor_draws_title_bars() {
+        let window_heading = gtk::Label::builder()
+            .label("Window")
+            .halign(gtk::Align::Start)
+            .build();
+        window_heading.add_css_class("gl-menu-item");
+        menu.append(&window_heading);
+
+        let title_bar_label = gtk::Label::builder()
+            .label("Title bar")
+            .halign(gtk::Align::Start)
+            .build();
+        title_bar_label.add_css_class("dim-label");
+        menu.append(&title_bar_label);
+
+        let mode = ui
+            .process_upgrade()
+            .map_or(TitleBarMode::Gimbal, |process| process.title_bar_mode());
+        for (choice, label) in [
+            (TitleBarMode::Gimbal, "Gimbal's"),
+            (TitleBarMode::Desktop, "Desktop's"),
+        ] {
+            let text = sort_row_text(mode == choice, label);
+            let ui_choice = ui.clone();
+            menu_item(&popover, &menu, &text, true, move || {
+                ui_choice.dispatch(
+                    Caller::Ui,
+                    Invocation::new(
+                        "look.set-title-bar",
+                        vec![("title_bar".to_string(), choice.as_str().to_string())],
+                    ),
+                );
+            });
+        }
+
+        let note = gtk::Label::builder()
+            .label(if ui.title_bar_fell_back() {
+                "This compositor can draw a title bar, but GTK is drawing this window's \
+                 decorations. Gimbal's own buttons are shown."
+            } else {
+                "Changes apply to new windows."
+            })
+            .wrap(true)
+            .xalign(0.0)
+            .halign(gtk::Align::Start)
+            .build();
+        note.add_css_class("dim-label");
+        menu.append(&note);
+
+        let reopen_ui = ui.clone();
+        menu_item(&popover, &menu, "Reopen windows", true, move || {
+            // Let the menu's click signal return before its own window is
+            // destroyed and rebuilt.
+            let ui = reopen_ui.clone();
+            glib::idle_add_local_once(move || {
+                ui.dispatch(
+                    Caller::Ui,
+                    Invocation::new("look.reopen-windows", Vec::new()),
+                );
+            });
+        });
+    }
 
     *ui.header().hidden_widgets.borrow_mut() = Some(HiddenWidgets {
         switch: hidden_switch.clone(),

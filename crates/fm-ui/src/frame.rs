@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use fm_core::command::{Caller, Invocation};
-use fm_core::config::{Change, Section, SectionState, Side};
+use fm_core::config::{Change, Section, SectionState, Side, TitleBarMode};
 use fm_core::preview::Selection;
 use fm_core::workspace::{Window, WindowId};
 
@@ -28,10 +28,97 @@ use crate::sidebar::Sidebar;
 use crate::trash::TrashBrowser;
 use crate::zoom_scroll;
 
+/// The kind of window built for one title-bar choice. A `Desktop` shell is a
+/// plain `gtk::ApplicationWindow` with no titlebar of its own, so GTK takes
+/// its server-decorated path; a `Gimbal` shell is today's libadwaita window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleBarShell {
+    Gimbal,
+    Desktop,
+}
+
+/// What actually decorates a built window. `FallbackButtons` is a `Desktop`
+/// window on which GTK still took the client-decorated path; Gimbal then shows
+/// its own buttons so a window can never have neither a bar nor buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowDecoration {
+    /// Gimbal's own Minimize, Maximize and Close.
+    GimbalButtons,
+    /// The compositor's bar; Gimbal draws no window buttons.
+    CompositorBar,
+    /// The compositor offered bars but GTK stayed client-decorated.
+    FallbackButtons,
+}
+
+/// The window type to build. `Desktop` is only possible where the compositor
+/// offers KDE's server-decoration protocol; everywhere else Gimbal builds its
+/// own window and keeps its own buttons.
+pub fn title_bar_shell(mode: TitleBarMode, compositor_can_draw: bool) -> TitleBarShell {
+    match mode {
+        TitleBarMode::Desktop if compositor_can_draw => TitleBarShell::Desktop,
+        _ => TitleBarShell::Gimbal,
+    }
+}
+
+/// What a built window got, from the setting, whether the compositor can draw
+/// bars, and whether GTK marked the realised window `csd`. [`title_bar_shell`]
+/// picks the window type from the first two; the third is GTK's answer after
+/// realisation.
+pub fn window_decoration(
+    mode: TitleBarMode,
+    compositor_can_draw: bool,
+    gtk_client_decorated: bool,
+) -> WindowDecoration {
+    decoration_for_shell(
+        title_bar_shell(mode, compositor_can_draw),
+        gtk_client_decorated,
+    )
+}
+
+/// The same decision once a window's shell is fixed. A plain GTK window can
+/// still come out client-decorated when the compositor advertises the protocol
+/// but defaults it to client mode.
+pub fn decoration_for_shell(shell: TitleBarShell, gtk_client_decorated: bool) -> WindowDecoration {
+    match shell {
+        TitleBarShell::Gimbal => WindowDecoration::GimbalButtons,
+        TitleBarShell::Desktop if gtk_client_decorated => WindowDecoration::FallbackButtons,
+        TitleBarShell::Desktop => WindowDecoration::CompositorBar,
+    }
+}
+
+/// Whether GTK marked the window client-decorated. `gtk_window_enable_csd`
+/// adds `csd` on a composited display and `solid-csd` otherwise
+/// (gtk-4.22.4:gtk/gtkwindow.c:3147-3162); it removes both otherwise
+/// (:3213-3214). Reading the class is the supported way to see GTK's choice;
+/// `gdk_wayland_display_prefers_ssd` has no Rust binding in gdk4-wayland-sys.
+pub fn gtk_client_decorated(window: &gtk::Window) -> bool {
+    window.has_css_class("csd") || window.has_css_class("solid-csd")
+}
+
+/// Whether the compositor offers KDE's server-decoration manager. GDK uses it
+/// to decide that it prefers server-side decorations: GTK 4 does not implement
+/// `xdg-decoration`, but Mango's `org_kde_kwin_server_decoration_manager`
+/// makes a plain GTK window take the server-decorated path.
+pub fn compositor_draws_title_bars() -> bool {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return false;
+    };
+    display
+        .downcast::<gdk4_wayland::WaylandDisplay>()
+        .is_ok_and(|display| display.query_registry("org_kde_kwin_server_decoration_manager"))
+}
+
 pub struct WindowUi {
     pub id: WindowId,
     process: Weak<Process>,
-    window: adw::ApplicationWindow,
+    window: gtk::ApplicationWindow,
+    /// The title-bar setting and compositor answer this window was built
+    /// with. A later config change applies to new windows; this one keeps what
+    /// it has until reopened.
+    title_bar_mode: fm_core::config::TitleBarMode,
+    compositor_can_draw: bool,
+    /// One log line if a desktop-mode window came out client-decorated.
+    title_bar_fallback_logged: Cell<bool>,
     header: Rc<Header>,
     blur: RefCell<Blur>,
     content_frame: gtk::Box,
@@ -88,19 +175,41 @@ struct SideAnim {
 
 impl WindowUi {
     pub fn new(process: &Rc<Process>, application: &adw::Application, id: WindowId) -> Rc<Self> {
+        Self::new_sized(process, application, id, None)
+    }
+
+    pub fn new_sized(
+        process: &Rc<Process>,
+        application: &adw::Application,
+        id: WindowId,
+        size: Option<(i32, i32)>,
+    ) -> Rc<Self> {
         let config = process.config.borrow().config().clone();
         let scale = process.scale();
         let opacity = process.opacity();
         let left_config = config.sidebars.left;
         let right_config = config.sidebars.right;
+        let title_bar_mode = process.title_bar_mode();
+        let compositor_can_draw = compositor_draws_title_bars();
+        let title_bar = title_bar_shell(title_bar_mode, compositor_can_draw);
 
-        let window = adw::ApplicationWindow::builder()
-            .application(application)
-            .title("Gimbal Files")
-            .build();
+        let window = if title_bar == TitleBarShell::Gimbal {
+            adw::ApplicationWindow::builder()
+                .application(application)
+                .title("Gimbal Files")
+                .build()
+                .upcast::<gtk::ApplicationWindow>()
+        } else {
+            // No titlebar of its own: GTK leaves the decoration to the
+            // compositor, which Mango draws from its KDE decoration manager.
+            gtk::ApplicationWindow::builder()
+                .application(application)
+                .title("Gimbal Files")
+                .build()
+        };
         window.set_default_size(
-            scaled(f64::from(DEFAULT_W), scale),
-            scaled(f64::from(DEFAULT_H), scale),
+            size.map_or_else(|| scaled(f64::from(DEFAULT_W), scale), |(width, _)| width),
+            size.map_or_else(|| scaled(f64::from(DEFAULT_H), scale), |(_, height)| height),
         );
         window.add_css_class("gimbal-look");
         // Observe real key events on the window. GTK clears the drag source
@@ -108,7 +217,11 @@ impl WindowUi {
         dnd::install_modifier_tracking(window.upcast_ref::<gtk::Window>());
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        window.set_content(Some(&root));
+        if let Some(adw_window) = window.downcast_ref::<adw::ApplicationWindow>() {
+            adw_window.set_content(Some(&root));
+        } else {
+            window.set_child(Some(&root));
+        }
 
         let header = Header::new(id, scale);
         root.append(header.widget());
@@ -158,6 +271,9 @@ impl WindowUi {
             id,
             process: Rc::downgrade(process),
             window,
+            title_bar_mode,
+            compositor_can_draw,
+            title_bar_fallback_logged: Cell::new(false),
             header: header.clone(),
             blur: RefCell::new(blur),
             content_frame: frame,
@@ -198,6 +314,11 @@ impl WindowUi {
         ui.apply_scale();
         ui.update_content();
         crate::log!(
+            "title-bar",
+            "built {:?} shell (compositor can draw: {compositor_can_draw})",
+            title_bar
+        );
+        crate::log!(
             "window",
             "built model window {} ({}×{})",
             id,
@@ -211,8 +332,43 @@ impl WindowUi {
         self.window.present();
     }
 
-    pub fn window(&self) -> &adw::ApplicationWindow {
+    pub fn window(&self) -> &gtk::ApplicationWindow {
         &self.window
+    }
+
+    /// Whether Gimbal's own Minimize, Maximize and Close belong in the header.
+    /// A desktop-mode window on which GTK went client-decorated gets them back
+    /// as the fallback.
+    pub fn shows_gimbal_window_buttons(&self) -> bool {
+        matches!(
+            window_decoration(
+                self.title_bar_mode,
+                self.compositor_can_draw,
+                gtk_client_decorated(self.window.upcast_ref::<gtk::Window>()),
+            ),
+            WindowDecoration::GimbalButtons | WindowDecoration::FallbackButtons
+        )
+    }
+
+    /// True when the desktop was asked for the bar but GTK still drew the
+    /// window's decorations itself, so Gimbal's buttons are the fallback.
+    pub fn title_bar_fell_back(&self) -> bool {
+        window_decoration(
+            self.title_bar_mode,
+            self.compositor_can_draw,
+            gtk_client_decorated(self.window.upcast_ref::<gtk::Window>()),
+        ) == WindowDecoration::FallbackButtons
+    }
+
+    /// Log once if a desktop-mode window came out client-decorated. The window
+    /// still shows Gimbal's buttons; this line says why.
+    fn note_title_bar_fallback(&self) {
+        if self.title_bar_fell_back() && !self.title_bar_fallback_logged.replace(true) {
+            crate::log!(
+                "title-bar",
+                "desktop was asked for, but GTK marked this window client-decorated; showing Gimbal's own buttons"
+            );
+        }
     }
 
     /// Both `RootExt` and `WidgetExt` provide `display`, so name the one the
@@ -802,6 +958,13 @@ impl WindowUi {
             gtk::glib::Propagation::Proceed
         });
         self.window.add_controller(release);
+
+        let weak = Rc::downgrade(self);
+        self.window.connect_map(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                ui.note_title_bar_fallback();
+            }
+        });
 
         // A drag that ends by losing the window keeps what it reached; an
         // activation also focuses this window's model window.
@@ -1522,4 +1685,52 @@ fn sidebar_host(
     adjustment.connect_changed(pin);
     adjustment.connect_value_changed(pin);
     (host, clip, outline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TitleBarMode::{Desktop, Gimbal};
+    use WindowDecoration::{CompositorBar, FallbackButtons, GimbalButtons};
+
+    #[test]
+    fn every_title_bar_combination_names_what_the_window_gets() {
+        // Gimbal's setting keeps Gimbal's window and buttons, whatever the
+        // compositor offers or GTK decides later.
+        for compositor in [false, true] {
+            for decorated in [false, true] {
+                assert_eq!(
+                    window_decoration(Gimbal, compositor, decorated),
+                    GimbalButtons,
+                    "gimbal, compositor {compositor}, csd {decorated}"
+                );
+                assert_eq!(title_bar_shell(Gimbal, compositor), TitleBarShell::Gimbal);
+            }
+        }
+
+        // Without the protocol the desktop setting is impossible: a Gimbal
+        // window with its own buttons is the safe fallback.
+        for decorated in [false, true] {
+            assert_eq!(
+                window_decoration(Desktop, false, decorated),
+                GimbalButtons,
+                "desktop without the protocol, csd {decorated}"
+            );
+            assert_eq!(title_bar_shell(Desktop, false), TitleBarShell::Gimbal);
+        }
+
+        // With the protocol, a server-decorated window has no Gimbal buttons;
+        // a client-decorated one falls back to them.
+        assert_eq!(window_decoration(Desktop, true, false), CompositorBar);
+        assert_eq!(window_decoration(Desktop, true, true), FallbackButtons);
+        assert_eq!(title_bar_shell(Desktop, true), TitleBarShell::Desktop);
+        assert_eq!(
+            decoration_for_shell(TitleBarShell::Desktop, false),
+            CompositorBar
+        );
+        assert_eq!(
+            decoration_for_shell(TitleBarShell::Desktop, true),
+            FallbackButtons
+        );
+    }
 }

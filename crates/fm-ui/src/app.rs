@@ -18,7 +18,7 @@ pub mod properties;
 
 use adw::prelude::*;
 use fm_core::command::{Caller, CheckedCommand, Effect, Invocation, Outcome, Registry, Value};
-use fm_core::config::{self, Change, ConfigFile, ViewMode};
+use fm_core::config::{self, Change, ConfigFile, TitleBarMode, ViewMode};
 use fm_core::fileops::{Decisions, Plan, Report, Request, TrashIdentity, TrashUri};
 use fm_core::portals_conf;
 use fm_core::preview::Selection;
@@ -1261,6 +1261,12 @@ impl Process {
         self.config.borrow().config().look.opacity
     }
 
+    /// The app-wide `[look] title_bar`, read by each new window and by the
+    /// file chooser. A change applies to windows built after it.
+    pub fn title_bar_mode(&self) -> TitleBarMode {
+        self.config.borrow().config().look.title_bar
+    }
+
     pub fn hotkeys(&self) -> BTreeMap<String, fm_core::config::Hotkey> {
         self.config.borrow().config().hotkeys.clone()
     }
@@ -1313,6 +1319,10 @@ impl Process {
     }
 
     fn build_window(self: &Rc<Self>, id: WindowId) {
+        self.build_window_sized(id, None);
+    }
+
+    fn build_window_sized(self: &Rc<Self>, id: WindowId, size: Option<(i32, i32)>) {
         if self.windows.borrow().contains_key(&id) {
             return;
         }
@@ -1330,13 +1340,62 @@ impl Process {
             crate::log!("window", "opened picker window {id}");
             return;
         }
-        let ui = WindowUi::new(self, application, id);
+        let ui = match size {
+            Some(size) => WindowUi::new_sized(self, application, id, Some(size)),
+            None => WindowUi::new(self, application, id),
+        };
         self.windows.borrow_mut().insert(id, ui.clone());
         ui.present();
         if let Some(notice) = crate::log::take_crash_notice() {
             ui.show_summary(&notice, None);
         }
         crate::log!("window", "opened model window {id}");
+    }
+
+    /// Rebuild every open model window from the same workspace model. The
+    /// model keeps tabs, groups, folders, selections and scroll anchors; the
+    /// captured sizes keep each window's frame. Picker windows are not model
+    /// windows here and are left alone.
+    pub fn reopen_windows(self: &Rc<Self>) {
+        let (ids, focused) = {
+            let workspace = self.workspace.borrow();
+            let ids: Vec<WindowId> = workspace
+                .windows
+                .iter()
+                .map(|window| window.id)
+                .filter(|id| self.windows.borrow().contains_key(id))
+                .collect();
+            (ids, workspace.focused_window)
+        };
+        let sizes: BTreeMap<WindowId, (i32, i32)> = ids
+            .iter()
+            .filter_map(|id| {
+                let ui = self.windows.borrow().get(id)?.clone();
+                let size = (ui.window().width(), ui.window().height());
+                (size.0 > 0 && size.1 > 0).then_some((*id, size))
+            })
+            .collect();
+        for id in &ids {
+            if let Some(ui) = self.windows.borrow_mut().remove(id) {
+                ui.window().destroy();
+            }
+        }
+        // Destroying a window closes its search (`forget_window`); stop the
+        // poll as `destroy_window` does when none is left.
+        self.stop_search_poll_if_idle();
+        for id in &ids {
+            self.build_window_sized(*id, sizes.get(id).copied());
+        }
+        if let Some(focused) = focused
+            && let Some(ui) = self.window(focused)
+        {
+            ui.present();
+        }
+        crate::log!(
+            "window",
+            "reopened {} window(s) for the title-bar setting",
+            ids.len()
+        );
     }
 
     fn destroy_window(&self, id: WindowId) {
@@ -3501,6 +3560,12 @@ impl Process {
             };
             return self.set_file_chooser(*enabled);
         }
+        // P2bb: a window's type cannot change after it is built, so Settings
+        // offers an explicit rebuild from the same workspace model.
+        if command.name() == "look.reopen-windows" {
+            self.reopen_windows();
+            return Outcome::Done;
+        }
 
         let current = self
             .window_snapshot(window)
@@ -3541,6 +3606,15 @@ impl Process {
                     ui.set_opacity(*opacity);
                 }
                 crate::log!("opacity", "setting {opacity:.2}: blur follows live");
+            }
+            Change::SetTitleBar(mode) => {
+                // The window's type is fixed at construction. New windows use
+                // the new choice; open ones keep theirs until Reopen windows.
+                crate::log!(
+                    "title-bar",
+                    "setting is {}; new windows follow it",
+                    mode.as_str()
+                );
             }
             Change::SetSidebarCollapsed { side, collapsed } => {
                 if let Some(ui) = self.window(window) {
@@ -7668,6 +7742,128 @@ mod tests {
         assert_eq!(page.row_paths_for_tests()[1], second.path);
         assert!(page.selection_for_tests().selected_item().is_some());
         assert_eq!(page.row_score_for_tests(1), Some(second.score));
+    }
+
+    #[test]
+    fn real_title_bar_modes_build_the_promised_window() {
+        let executable = std::env::current_exe().expect("the test executable");
+        let output = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "app::tests::real_title_bar_modes_build_the_promised_window_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("the owned title-bar widget regression process");
+        assert!(
+            output.status.success(),
+            "the real title-bar widget regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process through the subprocess widget regression"]
+    fn real_title_bar_modes_build_the_promised_window_inner() {
+        let _guard = gtk_test_lock();
+        gtk::init().expect("the title-bar regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+
+        let context = glib::MainContext::default();
+        let scratch = search_scratch("title-bar");
+        let application = adw::Application::builder()
+            .application_id("org.gimbal.Files.TitleBarWidgetTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        application
+            .register(None::<&gio::Cancellable>)
+            .expect("register the owned non-unique test application");
+        let process = gtk_search_process(
+            &scratch,
+            &application,
+            Rc::new(crate::search::SearchRuntime::production()),
+        );
+        let can_draw = crate::frame::compositor_draws_title_bars();
+
+        // "Desktop's" on a compositor with the KDE server-decoration protocol
+        // builds a plain GTK window with no CSD. Everywhere else it falls back
+        // to the libadwaita window and Gimbal's own buttons.
+        process.config.borrow_mut().config_mut().look.title_bar = TitleBarMode::Desktop;
+        let desktop_id = seed_gtk_window(&process, scratch.root.join("home"));
+        let desktop = process.window(desktop_id).expect("desktop window");
+        desktop.present();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !desktop.window().is_realized() {
+            context.iteration(false);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the desktop-mode window never realized"
+            );
+        }
+        let desktop_is_adw = desktop
+            .window()
+            .downcast_ref::<adw::ApplicationWindow>()
+            .is_some();
+        let desktop_csd =
+            crate::frame::gtk_client_decorated(desktop.window().upcast_ref::<gtk::Window>());
+        if can_draw {
+            assert!(
+                !desktop_is_adw,
+                "Desktop's must build a plain GTK window where the compositor draws bars"
+            );
+            assert!(
+                !desktop_csd,
+                "Mango's server decoration must leave the window without csd"
+            );
+            assert!(
+                !desktop.shows_gimbal_window_buttons(),
+                "the compositor's bar means no Gimbal window buttons"
+            );
+        } else {
+            assert!(
+                desktop_is_adw,
+                "without the protocol Desktop's falls back to Gimbal's window"
+            );
+            assert!(
+                desktop.shows_gimbal_window_buttons(),
+                "the fallback keeps Gimbal's own buttons"
+            );
+        }
+
+        // "Gimbal's" is always the libadwaita window, whose CSD carries the
+        // header and P2ax's buttons.
+        process.config.borrow_mut().config_mut().look.title_bar = TitleBarMode::Gimbal;
+        let gimbal_id = seed_gtk_window(&process, scratch.root.join("home"));
+        let gimbal = process.window(gimbal_id).expect("gimbal window");
+        gimbal.present();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !gimbal.window().is_realized() {
+            context.iteration(false);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the Gimbal-mode window never realized"
+            );
+        }
+        assert!(
+            gimbal
+                .window()
+                .downcast_ref::<adw::ApplicationWindow>()
+                .is_some(),
+            "Gimbal's must stay the libadwaita window"
+        );
+        assert!(
+            crate::frame::gtk_client_decorated(gimbal.window().upcast_ref::<gtk::Window>()),
+            "the libadwaita window is client-decorated"
+        );
+        assert!(
+            gimbal.shows_gimbal_window_buttons(),
+            "Gimbal's own window buttons stay"
+        );
+
+        desktop.window().destroy();
+        gimbal.window().destroy();
     }
 
     #[test]

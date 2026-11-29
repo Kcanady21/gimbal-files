@@ -212,13 +212,43 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// The scale and base size, opacity and font family.
+/// Who draws the window's title bar. `Gimbal` is today's libadwaita window with
+/// Gimbal's own Minimize, Maximize and Close; `Desktop` builds a plain GTK
+/// window so a compositor that offers KDE's server-decoration protocol (Mango)
+/// draws the bar. The compositor must be able to draw a bar for `Desktop` to
+/// take effect; otherwise every window keeps Gimbal's own buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TitleBarMode {
+    #[default]
+    Gimbal,
+    Desktop,
+}
+
+impl TitleBarMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "gimbal" => Some(Self::Gimbal),
+            "desktop" => Some(Self::Desktop),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gimbal => "gimbal",
+            Self::Desktop => "desktop",
+        }
+    }
+}
+
+/// The scale and base size, opacity, font family and title-bar choice.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Look {
     pub scale: f64,
     pub base: f64,
     pub opacity: f64,
     pub font: String,
+    pub title_bar: TitleBarMode,
 }
 
 impl Default for Look {
@@ -228,6 +258,7 @@ impl Default for Look {
             base: DEFAULT_BASE,
             opacity: DEFAULT_OPACITY,
             font: DEFAULT_FONT.to_string(),
+            title_bar: TitleBarMode::Gimbal,
         }
     }
 }
@@ -723,6 +754,8 @@ pub enum Change {
     SetBase(f64),
     SetOpacity(f64),
     SetFont(String),
+    /// Gimbal draws the title bar and its window buttons, or the desktop does.
+    SetTitleBar(TitleBarMode),
     SetSidebarCollapsed {
         side: Side,
         collapsed: bool,
@@ -1159,6 +1192,10 @@ pub fn change_for(
     current_folder: &Path,
 ) -> Option<Change> {
     match command.name() {
+        "look.set-title-bar" => {
+            let mode = TitleBarMode::parse(choice_argument(command, "title_bar")?)?;
+            Some(Change::SetTitleBar(mode))
+        }
         "view.set-scale" => number_argument(command, "scale").map(Change::SetScale),
         "view.zoom-in" => stepped_scale(config.look.scale, 5).map(Change::SetScale),
         "view.zoom-out" => stepped_scale(config.look.scale, -5).map(Change::SetScale),
@@ -1503,7 +1540,7 @@ impl Loader<'_> {
         };
 
         for (key, value) in table.iter() {
-            if !matches!(key, "scale" | "base" | "opacity" | "font") {
+            if !matches!(key, "scale" | "base" | "opacity" | "font" | "title_bar") {
                 self.unknown_entry(table, "look", key, value);
             }
         }
@@ -1528,6 +1565,23 @@ impl Loader<'_> {
             && let Some(value) = self.read_string(item, "look.font")
         {
             config.look.font = value;
+        }
+        if let Some(item) = table.get("title_bar") {
+            match self.read_string(item, "look.title_bar") {
+                Some(text) => match TitleBarMode::parse(&text) {
+                    Some(mode) => config.look.title_bar = mode,
+                    None => {
+                        self.report_item(
+                            ConfigProblemKind::BadChoice,
+                            "look.title_bar",
+                            item,
+                            format!("`{text}` is not `gimbal` or `desktop`"),
+                        );
+                        config.look.title_bar = TitleBarMode::Gimbal;
+                    }
+                },
+                None => config.look.title_bar = TitleBarMode::Gimbal,
+            }
         }
     }
 
@@ -2348,6 +2402,7 @@ fn apply_to_config(config: &mut Config, change: &Change) {
         Change::SetBase(value) => config.look.base = *value,
         Change::SetOpacity(value) => config.look.opacity = *value,
         Change::SetFont(font) => config.look.font = font.clone(),
+        Change::SetTitleBar(mode) => config.look.title_bar = *mode,
         Change::SetSidebarCollapsed { side, collapsed } => {
             config.sidebars.get_mut(*side).collapsed = *collapsed;
         }
@@ -2491,6 +2546,9 @@ fn apply_to_document(document: &mut DocumentMut, change: &Change, config: &Confi
         }
         Change::SetFont(font) => {
             set_root_value(document, "look", "font", Value::from(font.clone()));
+        }
+        Change::SetTitleBar(mode) => {
+            set_root_value(document, "look", "title_bar", Value::from(mode.as_str()));
         }
         Change::SetSidebarCollapsed { side, collapsed } => {
             set_side_value(document, *side, "collapsed", Value::from(*collapsed));
@@ -3000,6 +3058,7 @@ mod tests {
         assert_eq!(config.look.base, 1.0);
         assert_eq!(config.look.opacity, 0.85);
         assert_eq!(config.look.font, "");
+        assert_eq!(config.look.title_bar, TitleBarMode::Gimbal);
         assert_eq!(
             config.sidebars,
             Sidebars {
@@ -4105,6 +4164,11 @@ order = "ascending"
         config.pins = vec![PathBuf::from("/home/kyle"), PathBuf::from("/tmp")];
 
         let samples: &[(&str, &[&str])] = &[
+            (
+                "look.set-title-bar",
+                &["look.set-title-bar", "title_bar=desktop"],
+            ),
+            ("look.reopen-windows", &["look.reopen-windows"]),
             ("view.set-scale", &["view.set-scale", "scale=0.95"]),
             ("view.zoom-in", &["view.zoom-in"]),
             ("view.zoom-out", &["view.zoom-out"]),
@@ -4149,9 +4213,13 @@ order = "ascending"
 
         for command_name in settings {
             // P2av: this switch writes the user's portals.conf, not
-            // config.toml. app.rs handles it before `change_for`, so it is the
-            // one Settings command with no Change.
-            if command_name == "integration.set-file-chooser" {
+            // config.toml. P2bb's reopen action rebuilds windows instead of
+            // writing anything. app.rs handles both before `change_for`, so
+            // they are the Settings commands with no Change.
+            if matches!(
+                command_name,
+                "integration.set-file-chooser" | "look.reopen-windows"
+            ) {
                 continue;
             }
             let Some((_, tokens)) = samples.iter().find(|(name, _)| *name == command_name) else {
@@ -4881,6 +4949,52 @@ answer = 42
             Some(Change::SetViewMode(ViewMode::Grid)),
             "the list is showing, so the flip asks for the grid"
         );
+    }
+
+    #[test]
+    fn title_bar_round_trips_and_an_unknown_value_falls_back_to_gimbal() {
+        let temp = TempDir::new("title-bar");
+        let home = temp.path();
+        let path = temp.write("config.toml", "[look]\ntitle_bar = \"desktop\"\n");
+        let (file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(file.config().look.title_bar, TitleBarMode::Desktop);
+
+        let (mut file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        file.apply(Change::SetTitleBar(TitleBarMode::Gimbal))
+            .expect("saves");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("title_bar = \"gimbal\""), "{text}");
+
+        let bad = temp.write("bad.toml", "[look]\ntitle_bar = \"mango\"\n");
+        let (file, problems) = ConfigFile::load_with(&bad, home, &SpecialFolders::default());
+        assert_eq!(file.config().look.title_bar, TitleBarMode::Gimbal);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ConfigProblemKind::BadChoice);
+        assert_eq!(problems[0].key, "look.title_bar");
+
+        let home = Path::new("/tmp/home");
+        let config = default_config(home);
+        let desktop = check(
+            "look.set-title-bar",
+            &["look.set-title-bar", "title_bar=desktop"],
+        );
+        assert_eq!(
+            change_for(&desktop, &config, home),
+            Some(Change::SetTitleBar(TitleBarMode::Desktop))
+        );
+        let gimbal = check(
+            "look.set-title-bar",
+            &["look.set-title-bar", "title_bar=gimbal"],
+        );
+        assert_eq!(
+            change_for(&gimbal, &config, home),
+            Some(Change::SetTitleBar(TitleBarMode::Gimbal))
+        );
+        assert_eq!(TitleBarMode::parse("desktop"), Some(TitleBarMode::Desktop));
+        assert_eq!(TitleBarMode::Desktop.as_str(), "desktop");
+        assert_eq!(TitleBarMode::parse("Mango"), None);
     }
 
     #[test]

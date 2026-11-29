@@ -13,6 +13,7 @@ const SORT_BY: &[&str] = &["name", "modified", "size", "type", "created"];
 const SORT_ORDER: &[&str] = &["ascending", "descending"];
 const SORT_SCOPE: &[&str] = &["folder", "global"];
 const VIEW_MODES: &[&str] = &["grid", "list"];
+const TITLE_BARS: &[&str] = &["gimbal", "desktop"];
 
 const PATH_FROM_CURRENT_FOLDER: ArgSpec = ArgSpec {
     name: "path",
@@ -575,6 +576,29 @@ pub const COMMANDS: &[CommandSpec] = &[
         effect: Effect::Files,
         undo: false,
         arguments: &[REQUIRED_PATH],
+    },
+    // P2bb: who draws the title bar. The required choice makes the command
+    // unbindable; the Settings rows are its only caller in practice.
+    CommandSpec {
+        name: "look.set-title-bar",
+        summary: "Choose whether Gimbal or the desktop draws the window title bar.",
+        effect: Effect::Settings,
+        undo: false,
+        arguments: &[ArgSpec {
+            name: "title_bar",
+            kind: ArgKind::Choice(TITLE_BARS),
+            presence: Presence::Required,
+            default: None,
+        }],
+    },
+    // P2bb: a window's type cannot change after it is built. This UI-only
+    // action rebuilds every open window from the same workspace model.
+    CommandSpec {
+        name: "look.reopen-windows",
+        summary: "Rebuild every open window so the title-bar choice applies.",
+        effect: Effect::Settings,
+        undo: false,
+        arguments: &[],
     },
     CommandSpec {
         name: "view.set-scale",

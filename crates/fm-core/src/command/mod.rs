@@ -322,13 +322,15 @@ pub const PREVIEW_EDITING_COMMANDS: &[&str] = &[
 /// agent, even when the value is unchanged. P2as's shortcut editor commands
 /// follow the same rule: only a click in the Settings dialog may rebind a key,
 /// so an agent can never rebind Delete. P2av's portals switch is here too: an
-/// agent must never redirect the desktop's Open and Save dialogs.
+/// agent must never redirect the desktop's Open and Save dialogs. P2bb's
+/// reopen action rebuilds every window, so only a click may run it.
 pub const UI_ONLY_SETTINGS_COMMANDS: &[&str] = &[
     "agent.set-enabled",
     "integration.set-file-chooser",
     "hotkey.set",
     "hotkey.remove",
     "hotkey.reset",
+    "look.reopen-windows",
 ];
 
 /// Commands that only an explicitly clicked menu entry may call. `file.new-file`

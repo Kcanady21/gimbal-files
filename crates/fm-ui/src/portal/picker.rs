@@ -420,7 +420,7 @@ enum ChoiceControl {
 pub(crate) struct Picker {
     id: WindowId,
     process: Weak<Process>,
-    window: adw::ApplicationWindow,
+    window: gtk::ApplicationWindow,
     /// The window's nav row and the address entry.
     path: gtk::Box,
     path_entry: gtk::Entry,
@@ -518,10 +518,25 @@ impl Picker {
             Rc::new(move |info: &gio::FileInfo| rules.borrow().keeps_info(info))
         };
 
-        let window = adw::ApplicationWindow::builder()
-            .application(application)
-            .title(call.title())
-            .build();
+        let window: gtk::ApplicationWindow = if crate::frame::title_bar_shell(
+            process.title_bar_mode(),
+            crate::frame::compositor_draws_title_bars(),
+        ) == crate::frame::TitleBarShell::Gimbal
+        {
+            adw::ApplicationWindow::builder()
+                .application(application)
+                .title(call.title())
+                .build()
+                .upcast::<gtk::ApplicationWindow>()
+        } else {
+            // The file chooser follows the same setting read-only; under
+            // "Desktop's" a plain GTK window gets the compositor's bar
+            // with its own Close.
+            gtk::ApplicationWindow::builder()
+                .application(application)
+                .title(call.title())
+                .build()
+        };
         let (width, height) = dialog_size(size, scale);
         window.set_default_size(width, height);
         window.add_css_class("gimbal-look");
@@ -532,7 +547,11 @@ impl Picker {
         window.set_modal(call.options.modal);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        window.set_content(Some(&root));
+        if let Some(adw_window) = window.downcast_ref::<adw::ApplicationWindow>() {
+            adw_window.set_content(Some(&root));
+        } else {
+            window.set_child(Some(&root));
+        }
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         row.add_css_class("gl-header");

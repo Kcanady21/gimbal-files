@@ -75,6 +75,8 @@ fn the_v1_catalogue_has_every_reviewed_command_in_order() {
         "preview.discard",
         "preview.save",
         "preview.save-as",
+        "look.set-title-bar",
+        "look.reopen-windows",
         "view.set-scale",
         "view.zoom-in",
         "view.zoom-out",
@@ -361,6 +363,24 @@ fn the_file_chooser_switch_is_ui_only_and_refused_for_every_other_caller() {
     // The boolean is required and must be a boolean.
     assert!(check(Caller::Ui, &["integration.set-file-chooser"]).is_err());
     assert!(check(Caller::Ui, &["integration.set-file-chooser", "enabled=yes"]).is_err());
+}
+
+#[test]
+fn reopen_windows_is_ui_only_and_refused_for_every_other_caller() {
+    let name = "look.reopen-windows";
+    let spec = Registry::new().command(name).expect("the reopen command");
+    assert_eq!(spec.effect, Effect::Settings);
+    assert!(!spec.undo);
+    assert!(spec.arguments().is_empty());
+
+    for caller in [Caller::Ui, Caller::Hotkey, Caller::Cli, Caller::Agent] {
+        let expected = caller == Caller::Ui;
+        assert_eq!(
+            caller_allowed(name, spec.effect, caller),
+            expected,
+            "{caller}"
+        );
+    }
 }
 
 #[test]
