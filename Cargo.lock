@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "fm-agent"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "fm-core",
  "gio",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "fm-cli"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "fm-agent",
  "fm-core",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "fm-core"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "bzip2",
  "flate2",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "fm-ui"
-version = "0.1.9"
+version = "0.2.0"
 dependencies = [
  "fm-agent",
  "fm-core",
