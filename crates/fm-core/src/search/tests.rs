@@ -1067,3 +1067,293 @@ fn no_filter_keeps_every_match_as_an_ordinary_search_does() {
     assert_eq!(rows.len(), 2);
     assert_eq!(report.matches, 2);
 }
+
+// ---------------------------------------------------------------------------
+// Archive search source
+// ---------------------------------------------------------------------------
+
+fn archive_scratch(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "gimbal-p2bj-search-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_nanos())
+            .unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("scratch");
+    root
+}
+
+fn write(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("parent");
+    }
+    fs::write(path, bytes).expect("fixture");
+}
+
+/// A tree with two folders, a nested file, a fuzzy typo and a root file.
+fn tree_sample(root: &Path) -> PathBuf {
+    let source = root.join("source");
+    write(&source.join("docs/2024/report.txt"), b"report");
+    write(&source.join("docs/2024/summary.md"), b"summary");
+    write(&source.join("docs/README.txt"), b"readme");
+    write(&source.join("notes/reprot.txt"), b"typo");
+    write(&source.join("root.txt"), b"root");
+    source
+}
+
+fn make_zip(root: &Path, source: &Path) -> PathBuf {
+    let zip = root.join("sample.zip");
+    crate::archive::create(
+        crate::archive::ArchiveKind::Zip,
+        &[
+            source.join("docs"),
+            source.join("notes"),
+            source.join("root.txt"),
+        ],
+        source,
+        &zip,
+        crate::archive::CreateOptions::default(),
+        &|| false,
+        &mut |_| {},
+    )
+    .expect("create zip");
+    zip
+}
+
+fn archive_source(zip: &Path) -> ArchiveSearchSource {
+    let index = crate::archive::list(zip, &crate::archive::ReadOptions::default(), &|| false)
+        .expect("list zip");
+    ArchiveSearchSource::ready(zip.to_path_buf(), Arc::new(index))
+}
+
+#[test]
+fn the_archive_source_maps_folders_entries_and_their_metadata() {
+    let root = archive_scratch("mapping");
+    let source = tree_sample(&root);
+    let zip = make_zip(&root, &source);
+    let search = archive_source(&zip);
+
+    assert_eq!(search.resolve_root(&zip).expect("archive root"), zip);
+    assert_eq!(
+        search
+            .resolve_root(&zip.join("docs"))
+            .expect("inner folder"),
+        zip.join("docs")
+    );
+    assert_eq!(
+        search
+            .resolve_root(&zip.join("root.txt"))
+            .expect_err("a file is not a root")
+            .kind(),
+        io::ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        search
+            .resolve_root(Path::new("/somewhere/else"))
+            .expect_err("another path is refused")
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let mut children = {
+        let mut reader = search.read_dir(&zip).expect("root children");
+        let mut paths = Vec::new();
+        while let Some(path) = reader.next_entry() {
+            paths.push(path.expect("child"));
+        }
+        paths
+    };
+    children.sort();
+    assert_eq!(
+        children,
+        [zip.join("docs"), zip.join("notes"), zip.join("root.txt")]
+    );
+
+    let report = search
+        .lstat(&zip.join("docs/2024/report.txt"))
+        .expect("file metadata");
+    assert_eq!(report.kind, EntryKind::File);
+    assert_eq!(report.size, 6);
+    assert_eq!(report.blocks, 1);
+    assert_eq!(report.nlink, 1);
+    assert_eq!(report.device, 1);
+    assert!(report.modified_sec > 0, "the zip records a time");
+
+    let folder = search.lstat(&zip.join("docs")).expect("folder metadata");
+    assert_eq!(folder.kind, EntryKind::Directory);
+    assert_eq!(folder.size, 0);
+    assert_eq!(folder.device, report.device);
+
+    let mut inodes = Vec::new();
+    for path in [
+        zip.clone(),
+        zip.join("docs"),
+        zip.join("notes"),
+        zip.join("docs/2024"),
+        zip.join("docs/2024/report.txt"),
+        zip.join("root.txt"),
+    ] {
+        inodes.push(search.lstat(&path).expect("metadata").inode);
+    }
+    let unique: std::collections::HashSet<u64> = inodes.iter().copied().collect();
+    assert_eq!(unique.len(), inodes.len(), "every entry has its own inode");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_synthesised_folder_gets_its_own_inode_beside_a_real_entry() {
+    let root = archive_scratch("synthesised");
+    let source = root.join("source");
+    write(&source.join("one/two/three.txt"), b"deep");
+    let zip = root.join("a.zip");
+    crate::archive::create(
+        crate::archive::ArchiveKind::Zip,
+        &[source.join("one/two/three.txt")],
+        &source,
+        &zip,
+        crate::archive::CreateOptions::default(),
+        &|| false,
+        &mut |_| {},
+    )
+    .expect("create zip");
+    let index = crate::archive::list(&zip, &crate::archive::ReadOptions::default(), &|| false)
+        .expect("list zip");
+    assert!(index.entry(Path::new("one")).expect("one").synthesised);
+    let search = ArchiveSearchSource::ready(zip.clone(), Arc::new(index));
+    let one = search.lstat(&zip.join("one")).expect("one");
+    let two = search.lstat(&zip.join("one/two")).expect("two");
+    let three = search.lstat(&zip.join("one/two/three.txt")).expect("three");
+    assert_eq!(one.kind, EntryKind::Directory);
+    assert_eq!(two.kind, EntryKind::Directory);
+    assert_ne!(one.inode, two.inode, "synthesised folders stay distinct");
+    assert_ne!(one.inode, three.inode);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn archive_results_equal_a_native_search_over_the_unpacked_tree() {
+    let root = archive_scratch("equal");
+    let source = tree_sample(&root);
+    let zip = make_zip(&root, &source);
+    let archive = archive_source(&zip);
+    let native = NativeSearchSource;
+    let canonical = fs::canonicalize(&source).expect("canonical source");
+
+    for query in ["report", "repor", "reprot", "2024", "readme", "sum", "rpt"] {
+        let archive_request = SearchRequest::new(zip.clone(), query);
+        let (archive_outcome, archive_rows, _) = run(&archive_request, &archive, &SystemClock);
+        let archive_report = finished(archive_outcome);
+        assert!(archive_report.is_complete(), "{query}");
+
+        let native_request = SearchRequest::new(source.clone(), query);
+        let (native_outcome, native_rows, _) = run(&native_request, &native, &SystemClock);
+        let native_report = finished(native_outcome);
+        assert!(native_report.is_complete(), "{query}");
+
+        let archive_rows: Vec<(String, OsString, MatchScore)> = archive_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.path
+                        .strip_prefix(&zip)
+                        .expect("inside the archive")
+                        .to_string_lossy()
+                        .into_owned(),
+                    row.name.clone(),
+                    row.score,
+                )
+            })
+            .collect();
+        let native_rows: Vec<(String, OsString, MatchScore)> = native_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.path
+                        .strip_prefix(&canonical)
+                        .expect("inside the tree")
+                        .to_string_lossy()
+                        .into_owned(),
+                    row.name.clone(),
+                    row.score,
+                )
+            })
+            .collect();
+        assert_eq!(archive_rows, native_rows, "query {query:?}");
+        assert_eq!(
+            archive_report.matches, native_report.matches,
+            "query {query:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn archive_search_stops_at_its_limits_and_its_cancel() {
+    let root = archive_scratch("limits");
+    let source = tree_sample(&root);
+    let zip = make_zip(&root, &source);
+    let archive = archive_source(&zip);
+
+    let mut request = SearchRequest::new(zip.clone(), "r");
+    request.limits = limits(1, 100, 30_000, 128);
+    let (outcome, _, _) = run(&request, &archive, &SystemClock);
+    let report = finished(outcome);
+    assert!(report.reasons.contains(&PartialReason::EntryLimit));
+
+    let mut request = SearchRequest::new(zip.clone(), "r");
+    request.limits = limits(1000, 1, 30_000, 128);
+    let (outcome, rows, _) = run(&request, &archive, &SystemClock);
+    let report = finished(outcome);
+    assert!(report.reasons.contains(&PartialReason::ResultLimit));
+    assert_eq!(rows.len(), 1);
+
+    let mut rows = Vec::new();
+    let outcome = search(
+        &SearchRequest::new(zip.clone(), "r"),
+        &archive,
+        &SystemClock,
+        &|| true,
+        &mut |_| {},
+        &mut |changes| {
+            apply_changes(&mut rows, &changes);
+            true
+        },
+    );
+    assert_eq!(outcome, SearchOutcome::Cancelled);
+    assert!(rows.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_encrypted_archive_entry_is_marked_with_a2s_warning() {
+    let root = archive_scratch("warning");
+    let zip = root.join("enc.zip");
+    fs::write(&zip, include_bytes!("../archive/fixtures/enc.zip")).expect("encrypted fixture");
+    let index = crate::archive::list(&zip, &crate::archive::ReadOptions::default(), &|| false)
+        .expect("zip names are never encrypted");
+    let encrypted = index
+        .children("")
+        .iter()
+        .find(|entry| entry.encrypted)
+        .expect("the fixture holds an encrypted entry");
+    let query = encrypted.name().to_string_lossy().into_owned();
+    let search = ArchiveSearchSource::ready(zip.clone(), Arc::new(index));
+    let (outcome, rows, _) = run(
+        &SearchRequest::new(zip.clone(), query),
+        &search,
+        &SystemClock,
+    );
+    assert!(finished(outcome).is_complete());
+    let row = rows.first().expect("the encrypted row matches");
+    assert!(row.archived);
+    assert_eq!(
+        row.warning.as_deref(),
+        Some("This entry is password-protected.")
+    );
+    let _ = fs::remove_dir_all(&root);
+}

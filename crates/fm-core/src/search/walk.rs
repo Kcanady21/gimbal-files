@@ -223,6 +223,7 @@ pub(super) fn walk(
                 && keeps(request, &path, &name, metadata.kind)
             {
                 report.matches = report.matches.saturating_add(1);
+                let details = source.details(&path);
                 let was_truncated = ranked.truncated;
                 // Reserve room for the at most two changes one consideration
                 // can produce, so no batch exceeds BATCH_ROWS row changes.
@@ -238,7 +239,13 @@ pub(super) fn walk(
                         name,
                         kind: metadata.kind,
                         size: (metadata.kind == EntryKind::File).then_some(metadata.size),
-                        modified_sec: Some(metadata.modified_sec),
+                        modified_sec: if details.archived {
+                            details.modified_sec
+                        } else {
+                            Some(metadata.modified_sec)
+                        },
+                        archived: details.archived,
+                        warning: details.warning,
                         score,
                     },
                     &mut changes,

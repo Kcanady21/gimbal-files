@@ -543,3 +543,55 @@ fn no_search_thread_exists_until_a_query_or_a_check_needs_one() {
     assert_eq!(service.worker_count(), MAX_WORKERS);
     assert_eq!(evidence.worker_count(), MAX_EVIDENCE_WORKERS);
 }
+
+#[test]
+fn archive_results_route_before_the_disk_probe() {
+    use fm_core::folder_size::EntryKind;
+    assert_eq!(result_route(false, EntryKind::File), ResultRoute::Probe);
+    assert_eq!(
+        result_route(false, EntryKind::Directory),
+        ResultRoute::Probe
+    );
+    assert_eq!(
+        result_route(true, EntryKind::Directory),
+        ResultRoute::Navigate
+    );
+    assert_eq!(
+        result_route(true, EntryKind::File),
+        ResultRoute::OpenArchiveEntry
+    );
+    assert_eq!(
+        result_route(true, EntryKind::Symlink),
+        ResultRoute::OpenArchiveEntry
+    );
+    assert_eq!(
+        result_route(true, EntryKind::Other),
+        ResultRoute::OpenArchiveEntry
+    );
+}
+
+#[test]
+fn the_results_menu_is_exactly_the_archive_row_menu() {
+    let file = PathBuf::from("/tmp/gimbal-search-menu/sample.zip/docs/report.txt");
+    let folder = PathBuf::from("/tmp/gimbal-search-menu/sample.zip/docs");
+    assert_eq!(
+        result_menu(false, &file),
+        crate::fileops::menu::archive_item_menu(false, std::slice::from_ref(&file))
+    );
+    assert_eq!(
+        result_menu(true, &folder),
+        crate::fileops::menu::archive_item_menu(true, std::slice::from_ref(&folder))
+    );
+    let menu = result_menu(false, &file);
+    let labels: Vec<&str> = menu.iter().map(|item| item.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Open", "Open With", "Copy", "Extract To…", "Properties"]
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|label| matches!(*label, "Rename" | "Trash" | "Move")),
+        "the archive menu is read-only"
+    );
+}

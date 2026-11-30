@@ -7,6 +7,7 @@
 //! child symlink directories, retains a bounded ranked set and reports partial
 //! scans honestly. It performs no indexing, content search or cache write.
 
+mod archive;
 mod matcher;
 mod walk;
 
@@ -21,6 +22,7 @@ use std::sync::Arc;
 
 use crate::folder_size::{DirReader, EntryKind, EntryMeta};
 
+pub use archive::ArchiveSearchSource;
 pub use matcher::{MatchClass, MatchScore, SearchQuery};
 pub use walk::NativeSearchSource;
 
@@ -121,6 +123,12 @@ pub struct SearchMatch {
     pub kind: EntryKind,
     pub size: Option<u64>,
     pub modified_sec: Option<i64>,
+    /// The match came from an archive's index rather than the filesystem.
+    pub archived: bool,
+    /// The sentence an archive row shows for an unsafe, encrypted or
+    /// unsupported entry. `None` for a filesystem match and for a normal
+    /// archive entry.
+    pub warning: Option<String>,
     pub score: MatchScore,
 }
 
@@ -246,6 +254,26 @@ pub trait SearchSource: Send + Sync {
     fn resolve_root(&self, root: &Path) -> io::Result<PathBuf>;
     fn lstat(&self, path: &Path) -> io::Result<EntryMeta>;
     fn read_dir(&self, path: &Path) -> io::Result<Box<dyn DirReader + '_>>;
+
+    /// Extra facts for one matched entry. The native walk leaves this empty;
+    /// [`ArchiveSearchSource`] fills in the archive-only warning and an absent
+    /// modification time. It runs on the worker for each match only.
+    fn details(&self, _path: &Path) -> MatchDetails {
+        MatchDetails::default()
+    }
+}
+
+/// The extra facts [`SearchSource::details`] may add to a match.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MatchDetails {
+    /// The match came from an archive's index.
+    pub archived: bool,
+    /// A2's sentence for an entry whose stored path is unsafe, whose bytes are
+    /// encrypted, or whose compression method A1 cannot read.
+    pub warning: Option<String>,
+    /// The entry's modification time, `None` when the archive records none.
+    /// Only read when `archived` is set.
+    pub modified_sec: Option<i64>,
 }
 
 /// Walk `request` on the caller's worker. `emit` receives at most

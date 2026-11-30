@@ -8,20 +8,28 @@ use std::rc::{Rc, Weak};
 use fm_core::folder_size::EntryKind;
 use fm_core::search::{MatchScore, SearchChange, SearchMatch};
 use fm_core::workspace::WindowId;
+use gtk::gdk;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 
 use crate::app::Process;
+use crate::dnd;
 use crate::look::tokens::*;
 use crate::search::{SearchView, scope_text, status_text, status_tooltip};
 
 #[derive(Clone, Debug)]
 struct ResultRow {
+    path: PathBuf,
     name: String,
     parent: String,
     meta: String,
     tooltip: String,
     kind: EntryKind,
+    /// Set for an archive result, so the bind uses A2's content-type icon.
+    content_type: Option<String>,
+    /// A2's warning sentence for an unsafe, encrypted or unsupported entry.
+    warning: Option<String>,
 }
 
 pub struct SearchPage {
@@ -144,7 +152,7 @@ impl SearchPage {
             scale: Cell::new(scale),
             hidden_included: Cell::new(true),
         });
-        page.wire_factory(&factory);
+        wire_factory(&page, &factory);
         page.wire_selection();
         page.apply_scale(scale);
         page
@@ -407,89 +415,211 @@ impl SearchPage {
             }
         });
     }
+}
 
-    fn wire_factory(self: &Rc<Self>, factory: &gtk::SignalListItemFactory) {
-        let scale = self.scale.clone();
-        factory.connect_setup(move |_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, scaled(GAP_M, scale.get()));
-            row.add_css_class("gl-search-row");
-            let icon = gtk::Image::new();
-            icon.add_css_class("gl-search-icon");
-            let name = gtk::Label::new(None);
-            name.add_css_class("gl-search-name");
-            name.set_xalign(0.0);
-            name.set_hexpand(true);
-            name.set_single_line_mode(true);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            name.set_width_chars(1);
-            name.set_max_width_chars(1);
-            let parent = gtk::Label::new(None);
-            parent.add_css_class("gl-search-parent");
-            parent.set_xalign(0.0);
-            parent.set_single_line_mode(true);
-            parent.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            parent.set_width_chars(12);
-            parent.set_max_width_chars(32);
-            let meta = gtk::Label::new(None);
-            meta.add_css_class("gl-search-meta");
-            meta.set_xalign(1.0);
-            meta.set_single_line_mode(true);
-            meta.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            meta.set_width_chars(18);
-            meta.set_max_width_chars(32);
-            row.append(&icon);
-            row.append(&name);
-            row.append(&parent);
-            row.append(&meta);
-            item.set_child(Some(&row));
-        });
-        factory.connect_bind(|_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
-            let Some(boxed) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
-                return;
-            };
-            let Ok(result) = boxed.try_borrow::<ResultRow>() else {
-                return;
-            };
-            let Some(row) = item.child().and_downcast::<gtk::Box>() else {
-                return;
-            };
-            let icon = row.first_child().and_downcast::<gtk::Image>();
-            let mut child = row.first_child();
-            if let Some(icon) = icon {
-                icon.set_icon_name(Some(icon_name(result.kind)));
-                child = icon.next_sibling();
-            }
-            if let Some(name) = child.clone().and_downcast::<gtk::Label>() {
-                name.set_text(&result.name);
-                name.update_property(&[gtk::accessible::Property::Label(&result.name)]);
-                child = name.next_sibling();
-            }
-            if let Some(parent) = child.clone().and_downcast::<gtk::Label>() {
-                parent.set_text(&result.parent);
-                child = parent.next_sibling();
-            }
-            if let Some(meta) = child.and_downcast::<gtk::Label>() {
-                meta.set_text(&result.meta);
-            }
-            row.set_tooltip_text(Some(&result.tooltip));
-            row.set_has_tooltip(true);
-            row.update_property(&[gtk::accessible::Property::Description(&result.tooltip)]);
-        });
-        factory.connect_unbind(|_, object| {
-            let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
-                return;
-            };
-            if let Some(row) = item.child().and_downcast::<gtk::Box>() {
-                row.set_has_tooltip(false);
-            }
+fn result_from_item(item: &gtk::ListItem) -> Option<ResultRow> {
+    let boxed = item.item().and_downcast::<glib::BoxedAnyObject>()?;
+    let result = boxed.try_borrow::<ResultRow>().ok()?;
+    Some(result.clone())
+}
+
+/// A right press on an archive result opens A2's archive row menu. A native
+/// result keeps the page's old behaviour: no menu.
+fn wire_row_menu(page: &Rc<SearchPage>, row: &gtk::Box, item: &gtk::ListItem) {
+    let click = gtk::GestureClick::new();
+    click.set_button(3);
+    let weak = Rc::downgrade(page);
+    let item = item.downgrade();
+    let anchor = row.clone();
+    click.connect_pressed(move |_, _, x, y| {
+        let Some(page) = weak.upgrade() else {
+            return;
+        };
+        let Some(process) = page.process.upgrade() else {
+            return;
+        };
+        let Some(item) = item.upgrade() else {
+            return;
+        };
+        let Some(result) = result_from_item(&item) else {
+            return;
+        };
+        if result.content_type.is_none() {
+            return;
+        }
+        process.search_result_menu(
+            page.window,
+            result.path,
+            result.kind == EntryKind::Directory,
+            anchor.upcast_ref(),
+            (x, y),
+        );
+    });
+    row.add_controller(click);
+}
+
+/// An archive result drags out exactly as the same row in the archive view:
+/// the private Gimbal type plus A3's extract-on-demand formats. A native
+/// result offers nothing, as before.
+fn wire_row_drag(page: &Rc<SearchPage>, row: &gtk::Box, item: &gtk::ListItem) {
+    let source = gtk::DragSource::new();
+    source.set_actions(gdk::DragAction::COPY);
+    let weak = Rc::downgrade(page);
+    let scale = page.scale.clone();
+    let item = item.downgrade();
+    let icon_widget: Rc<RefCell<Option<gtk::Widget>>> = Rc::new(RefCell::new(None));
+    {
+        let icon_widget = icon_widget.clone();
+        let scale = scale.clone();
+        source.connect_prepare(move |_, _, _| {
+            dnd::prepare_drag();
+            icon_widget.borrow_mut().take();
+            let page = weak.upgrade()?;
+            let process = page.process.upgrade()?;
+            let item = item.upgrade()?;
+            let result = result_from_item(&item)?;
+            result.content_type.as_ref()?;
+            let (archive, _) = fm_core::archive::split_path(&result.path)?;
+            let index = process.archive_cache().latest(&archive);
+            let export = crate::archive_export::ArchiveExport::new(
+                archive,
+                index.as_deref(),
+                std::slice::from_ref(&result.path),
+                false,
+                Rc::downgrade(&process),
+                page.window,
+            )?;
+            dnd::set_internal_drag(vec![dnd::DragItem {
+                path: result.path.clone(),
+                is_dir: result.kind == EntryKind::Directory,
+            }]);
+            let widget = dnd::drag_icon(None, 1, scale.get());
+            *icon_widget.borrow_mut() = Some(widget);
+            Some(export.upcast::<gdk::ContentProvider>())
         });
     }
+    {
+        let icon_widget = icon_widget.clone();
+        let scale = scale.clone();
+        source.connect_drag_begin(move |_, drag| {
+            let Some(widget) = icon_widget.borrow().clone() else {
+                return;
+            };
+            let drag_icon = gtk::DragIcon::for_drag(drag);
+            drag_icon.set_child(Some(&widget));
+            let hot = scaled(ICON_GRID, scale.get()) / 2;
+            drag.set_hotspot(hot, hot);
+        });
+    }
+    let end_icon = icon_widget.clone();
+    source.connect_drag_end(move |_, drag, _| {
+        dnd::clear_internal_drag();
+        end_icon.borrow_mut().take();
+        gtk::DragIcon::for_drag(drag).set_child(None::<&gtk::Widget>);
+    });
+    let cancel_icon = icon_widget;
+    source.connect_drag_cancel(move |_, drag, _| {
+        dnd::clear_internal_drag();
+        cancel_icon.borrow_mut().take();
+        gtk::DragIcon::for_drag(drag).set_child(None::<&gtk::Widget>);
+        // `false`: this press will not start a second drag.
+        false
+    });
+    row.add_controller(source);
+}
+
+fn wire_factory(page: &Rc<SearchPage>, factory: &gtk::SignalListItemFactory) {
+    let scale = page.scale.clone();
+    let page = page.clone();
+    factory.connect_setup(move |_, object| {
+        let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, scaled(GAP_M, scale.get()));
+        row.add_css_class("gl-search-row");
+        let icon = gtk::Image::new();
+        icon.add_css_class("gl-search-icon");
+        let name = gtk::Label::new(None);
+        name.add_css_class("gl-search-name");
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        name.set_single_line_mode(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        name.set_width_chars(1);
+        name.set_max_width_chars(1);
+        let parent = gtk::Label::new(None);
+        parent.add_css_class("gl-search-parent");
+        parent.set_xalign(0.0);
+        parent.set_single_line_mode(true);
+        parent.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        parent.set_width_chars(12);
+        parent.set_max_width_chars(32);
+        let meta = gtk::Label::new(None);
+        meta.add_css_class("gl-search-meta");
+        meta.set_xalign(1.0);
+        meta.set_single_line_mode(true);
+        meta.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        meta.set_width_chars(18);
+        meta.set_max_width_chars(32);
+        row.append(&icon);
+        row.append(&name);
+        row.append(&parent);
+        row.append(&meta);
+        item.set_child(Some(&row));
+        wire_row_menu(&page, &row, item);
+        wire_row_drag(&page, &row, item);
+    });
+    factory.connect_bind(|_, object| {
+        let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        let Some(boxed) = item.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let Ok(result) = boxed.try_borrow::<ResultRow>() else {
+            return;
+        };
+        let Some(row) = item.child().and_downcast::<gtk::Box>() else {
+            return;
+        };
+        let icon = row.first_child().and_downcast::<gtk::Image>();
+        let mut child = row.first_child();
+        if let Some(icon) = icon {
+            if let Some(content_type) = &result.content_type {
+                icon.set_from_gicon(&gio::content_type_get_icon(content_type));
+            } else {
+                icon.set_icon_name(Some(icon_name(result.kind)));
+            }
+            child = icon.next_sibling();
+        }
+        if let Some(name) = child.clone().and_downcast::<gtk::Label>() {
+            name.set_text(&result.name);
+            name.update_property(&[gtk::accessible::Property::Label(&result.name)]);
+            child = name.next_sibling();
+        }
+        if let Some(parent) = child.clone().and_downcast::<gtk::Label>() {
+            parent.set_text(&result.parent);
+            child = parent.next_sibling();
+        }
+        if let Some(meta) = child.and_downcast::<gtk::Label>() {
+            meta.set_text(&result.meta);
+        }
+        row.set_tooltip_text(Some(&result.tooltip));
+        row.set_has_tooltip(true);
+        row.remove_css_class("warn");
+        if result.warning.is_some() {
+            row.add_css_class("warn");
+        }
+        row.update_property(&[gtk::accessible::Property::Description(&result.tooltip)]);
+    });
+    factory.connect_unbind(|_, object| {
+        let Some(item) = object.downcast_ref::<gtk::ListItem>() else {
+            return;
+        };
+        if let Some(row) = item.child().and_downcast::<gtk::Box>() {
+            row.set_has_tooltip(false);
+        }
+    });
 }
 
 fn result_row(root: Option<&Path>, walked: Option<&Path>, hit: &SearchMatch) -> ResultRow {
@@ -508,7 +638,14 @@ fn result_row(root: Option<&Path>, walked: Option<&Path>, hit: &SearchMatch) -> 
                 .and_then(|date| date.format("%Y-%m-%d %H:%M").ok())
                 .map(|text| text.to_string())
         })
-        .unwrap_or_else(|| "Modified unavailable".to_string());
+        .unwrap_or_else(|| {
+            if hit.archived {
+                // A2's row shows a dash when the archive records no time.
+                "—".to_string()
+            } else {
+                "Modified unavailable".to_string()
+            }
+        });
     let kind = kind_label(hit.kind);
     let meta = match hit.kind {
         EntryKind::File => format!(
@@ -521,13 +658,29 @@ fn result_row(root: Option<&Path>, walked: Option<&Path>, hit: &SearchMatch) -> 
         EntryKind::Symlink => format!("Link · {modified}"),
         EntryKind::Other => format!("Special file · {modified}"),
     };
-    let tooltip = format!("{}\n{}\n{}", hit.display_name, hit.path.display(), meta);
+    let content_type = hit.archived.then(|| match hit.kind {
+        EntryKind::Directory => "inode/directory".to_string(),
+        EntryKind::Symlink => "inode/symlink".to_string(),
+        EntryKind::File | EntryKind::Other => {
+            gio::content_type_guess(Some(Path::new(&hit.display_name)), None)
+                .0
+                .to_string()
+        }
+    });
+    let mut tooltip = format!("{}\n{}\n{}", hit.display_name, hit.path.display(), meta);
+    if let Some(warning) = &hit.warning {
+        tooltip.push('\n');
+        tooltip.push_str(warning);
+    }
     ResultRow {
+        path: hit.path.clone(),
         name: hit.display_name.clone(),
         parent,
         meta,
         tooltip,
         kind: hit.kind,
+        content_type,
+        warning: hit.warning.clone(),
     }
 }
 

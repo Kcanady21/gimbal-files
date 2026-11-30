@@ -139,6 +139,25 @@ impl Entry {
         self.kind == EntryKind::Folder
     }
 
+    /// The one sentence a row shows beside an entry whose stored path is
+    /// unsafe, whose bytes are encrypted, or whose compression method A1
+    /// cannot read. A2's rows, the preview pane and archive search results
+    /// all show this text.
+    pub fn warning(&self) -> Option<String> {
+        if self.unsafe_path {
+            return Some("This stored name would write outside the archive.".to_string());
+        }
+        if self.encrypted {
+            return Some("This entry is password-protected.".to_string());
+        }
+        if let Some(method) = &self.unsupported {
+            return Some(format!(
+                "This entry uses a compression method Gimbal can't read ({method})."
+            ));
+        }
+        None
+    }
+
     /// Whether [`extract`] would write this entry's data with no password.
     pub fn is_readable_file(&self) -> bool {
         self.is_file_data() && !self.encrypted

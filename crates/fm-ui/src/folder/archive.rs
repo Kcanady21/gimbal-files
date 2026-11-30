@@ -27,8 +27,6 @@ pub const CACHE_LIMIT: usize = 4;
 pub const READ_ONLY: &str = "Archives are read-only in Gimbal.";
 /// A command that only makes sense for a real file or folder.
 pub const NOT_AVAILABLE: &str = "Not available inside an archive.";
-/// Search over an index is not wired yet.
-pub const SEARCH_LATER: &str = "Search inside archives comes in a later update.";
 
 /// One cached index's identity: the archive file, its size and its mtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,18 +114,7 @@ pub fn locked_selection(
 /// The sentence A2 shows beside an entry whose stored path is unsafe, whose
 /// bytes are encrypted, or whose compression method A1 cannot read.
 pub fn warning(entry: &Entry) -> Option<String> {
-    if entry.unsafe_path {
-        return Some("This stored name would write outside the archive.".to_string());
-    }
-    if entry.encrypted {
-        return Some("This entry is password-protected.".to_string());
-    }
-    if let Some(method) = &entry.unsupported {
-        return Some(format!(
-            "This entry uses a compression method Gimbal can't read ({method})."
-        ));
-    }
-    None
+    entry.warning()
 }
 
 /// The `standard::content-type` a row reports. Folders and links use GIO's
@@ -453,10 +440,6 @@ pub fn route(command: &str) -> Route {
         // Never edit in place.
         "file.trash" | "file.rename" | "file.new-folder" | "file.new-file" | "file.cut"
         | "file.move" | "file.compress" | "file.paste" => Route::Refuse(READ_ONLY),
-        // A1's index can answer a name match, but the search page is built
-        // around the filesystem walker; A2 disables it instead of starting a
-        // second search shape.
-        "search.open" => Route::Refuse(SEARCH_LATER),
         // These read or write real paths and have no archive meaning even
         // after A3. Copy, Copy To… and Open With now work on rows.
         "file.set-default-app" | "file.open-as-admin" => Route::Refuse(NOT_AVAILABLE),
@@ -905,8 +888,8 @@ mod tests {
         for command in ["file.set-default-app", "file.open-as-admin"] {
             assert_eq!(route(command), Route::Refuse(NOT_AVAILABLE), "{command}");
         }
-        assert_eq!(route("search.open"), Route::Refuse(SEARCH_LATER));
         for command in [
+            "search.open",
             "file.copy",
             "file.copy-to-clipboard",
             "file.open",

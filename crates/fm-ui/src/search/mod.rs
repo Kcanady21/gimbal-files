@@ -25,11 +25,13 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use fm_core::folder_size::{Clock, SystemClock};
+use fm_core::archive::{ArchiveIndex, ArchiveKey, Password, PasswordProblem};
+use fm_core::folder_size::{Clock, EntryKind as WalkKind, SystemClock};
 use fm_core::preview::Selection;
 use fm_core::search::{
-    NativeSearchSource, PartialReason, RootFailure, SearchChange, SearchLimits, SearchMatch,
-    SearchOutcome, SearchProgress, SearchRequest, SearchResultFilter, SearchSource, SkipExample,
+    ArchiveSearchSource, NativeSearchSource, PartialReason, RootFailure, SearchChange,
+    SearchLimits, SearchMatch, SearchOutcome, SearchProgress, SearchRequest, SearchResultFilter,
+    SearchSource, SkipExample,
 };
 use fm_core::workspace::{TabId, Window, WindowId};
 use gtk::prelude::*;
@@ -258,6 +260,10 @@ enum EvidenceJobKind {
         root: PathBuf,
         expected_walked: Option<PathBuf>,
     },
+    ArchiveCheck {
+        archive: PathBuf,
+        expected: Option<ArchiveKey>,
+    },
 }
 
 #[derive(Debug)]
@@ -378,6 +384,16 @@ impl EvidencePool {
                             } => EvidenceOutcome::RootCheck {
                                 outcome: root_runner(&root_path, expected_walked.as_deref()),
                             },
+                            EvidenceJobKind::ArchiveCheck { archive, expected } => {
+                                let current = ArchiveKey::for_path(&archive);
+                                EvidenceOutcome::RootCheck {
+                                    outcome: if current == expected {
+                                        Ok(())
+                                    } else {
+                                        Err(RootFailure::Changed)
+                                    },
+                                }
+                            }
                         };
                         if cancel.load(Ordering::SeqCst) {
                             continue;
@@ -467,6 +483,8 @@ pub enum StartOutcome {
 struct Job {
     token: u64,
     request: SearchRequest,
+    /// The source this job walks; `None` uses the service's native default.
+    source: Option<Arc<dyn SearchSource>>,
     cancel: Arc<AtomicBool>,
     events: Arc<BatchQueue>,
     progress: Arc<ProgressCell>,
@@ -543,6 +561,29 @@ impl SearchService {
         events: Arc<BatchQueue>,
         progress: Arc<ProgressCell>,
     ) -> StartOutcome {
+        self.enqueue(None, request, cancel, events, progress)
+    }
+
+    /// Start a scan over a source other than the service's native default.
+    fn start_with_source(
+        &self,
+        source: Arc<dyn SearchSource>,
+        request: SearchRequest,
+        cancel: Arc<AtomicBool>,
+        events: Arc<BatchQueue>,
+        progress: Arc<ProgressCell>,
+    ) -> StartOutcome {
+        self.enqueue(Some(source), request, cancel, events, progress)
+    }
+
+    fn enqueue(
+        &self,
+        source: Option<Arc<dyn SearchSource>>,
+        request: SearchRequest,
+        cancel: Arc<AtomicBool>,
+        events: Arc<BatchQueue>,
+        progress: Arc<ProgressCell>,
+    ) -> StartOutcome {
         if self.inner.stopped.load(Ordering::SeqCst) {
             return StartOutcome::Stopped;
         }
@@ -550,6 +591,7 @@ impl SearchService {
         let job = Job {
             token,
             request,
+            source,
             cancel,
             events,
             progress,
@@ -644,9 +686,10 @@ fn worker_loop(inner: Arc<ServiceInner>) {
         } else {
             let events = job.events.clone();
             let progress = job.progress.clone();
+            let source = job.source.as_deref().unwrap_or(inner.source.as_ref());
             fm_core::search::search(
                 &job.request,
-                inner.source.as_ref(),
+                source,
                 inner.clock.as_ref(),
                 &|| job.cancel.load(Ordering::SeqCst),
                 &mut |snapshot| progress.set(snapshot),
@@ -712,6 +755,67 @@ pub(crate) struct ActivationReady {
     pub target: Result<NativeNavTarget, String>,
 }
 
+/// Everything the search worker needs to walk one archive tab. The index is
+/// the UI cache's `Arc` when it has one; otherwise the worker lists the archive
+/// on its first use, with the window's unlocked password when it has one.
+#[derive(Clone)]
+pub struct ArchiveSearch {
+    pub archive: PathBuf,
+    /// Identity at submit; a different size or mtime means the results are
+    /// stale and the page stops.
+    pub key: Option<ArchiveKey>,
+    pub index: Option<Arc<ArchiveIndex>>,
+    pub password: Option<Password>,
+    /// Where a lazy listing records `PasswordNeeded`/`WrongPassword` for the
+    /// window to ask about.
+    pub problem: Arc<Mutex<Option<PasswordProblem>>>,
+}
+
+impl ArchiveSearch {
+    pub fn new(archive: PathBuf) -> Self {
+        Self {
+            key: ArchiveKey::for_path(&archive),
+            archive,
+            index: None,
+            password: None,
+            problem: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_index(mut self, index: Option<Arc<ArchiveIndex>>) -> Self {
+        self.index = index;
+        self
+    }
+
+    pub fn with_password(mut self, password: Option<Password>) -> Self {
+        self.password = password;
+        self
+    }
+
+    /// The source this search runs over. A cached index is cloned as the
+    /// shared `Arc`; only a miss defers the read to the worker.
+    fn source(&self) -> Arc<dyn SearchSource> {
+        match &self.index {
+            Some(index) => Arc::new(ArchiveSearchSource::ready(
+                self.archive.clone(),
+                index.clone(),
+            )),
+            None => Arc::new(ArchiveSearchSource::deferred(
+                self.archive.clone(),
+                self.password.clone(),
+                self.problem.clone(),
+            )),
+        }
+    }
+}
+
+/// A password the search worker needed while listing a deferred archive.
+#[derive(Clone, Debug)]
+pub struct ArchivePasswordRequest {
+    pub archive: PathBuf,
+    pub problem: PasswordProblem,
+}
+
 #[derive(Default)]
 pub struct SearchTick {
     /// Bounded ranked inserts/removals from the worker, in application order.
@@ -723,6 +827,11 @@ pub struct SearchTick {
     /// The active root (or its alias) disappeared while the results page was
     /// open. The session has already been removed and its work revoked.
     pub revoked: Option<RootFailure>,
+    /// The session's archive changed on disk, so its rows no longer describe
+    /// it. Also revoked.
+    pub archive_changed: bool,
+    /// A deferred archive listing needs the window's password prompt.
+    pub archive_password: Option<ArchivePasswordRequest>,
 }
 
 #[derive(Clone)]
@@ -738,6 +847,7 @@ struct PendingScan {
     root: PathBuf,
     limits: SearchLimits,
     filter: Option<Arc<dyn SearchResultFilter>>,
+    archive: Option<ArchiveSearch>,
 }
 
 struct PendingActivation {
@@ -776,6 +886,8 @@ struct WindowSession {
     query: String,
     /// The rule this query was submitted with, so a restart repeats it.
     filter: Option<Arc<dyn SearchResultFilter>>,
+    /// The archive this session searches, when its root is a through-path.
+    archive: Option<ArchiveSearch>,
     rows: Vec<SearchMatch>,
     total_matches: u64,
     truncated: bool,
@@ -1039,6 +1151,33 @@ impl SearchRuntime {
         query: String,
         filter: Option<Arc<dyn SearchResultFilter>>,
     ) -> Result<SearchView, String> {
+        self.submit_in(window, tab, root, query, filter, None)
+    }
+
+    /// Submit a query whose root is a through-path inside an archive. The
+    /// caller supplies the index it already has (the window's cache) or none,
+    /// so the worker lists the archive on its first use.
+    pub fn submit_in_archive(
+        &self,
+        window: WindowId,
+        tab: TabId,
+        root: PathBuf,
+        query: String,
+        filter: Option<Arc<dyn SearchResultFilter>>,
+        archive: ArchiveSearch,
+    ) -> Result<SearchView, String> {
+        self.submit_in(window, tab, root, query, filter, Some(archive))
+    }
+
+    fn submit_in(
+        &self,
+        window: WindowId,
+        tab: TabId,
+        root: PathBuf,
+        query: String,
+        filter: Option<Arc<dyn SearchResultFilter>>,
+        archive: Option<ArchiveSearch>,
+    ) -> Result<SearchView, String> {
         if query.is_empty() {
             return Err("Search needs a nonempty query.".to_string());
         }
@@ -1056,6 +1195,7 @@ impl SearchRuntime {
             session.root = root.clone();
             session.query = query.clone();
             session.filter = filter.clone();
+            session.archive = archive.clone();
             session.rows.clear();
             session.total_matches = 0;
             session.truncated = false;
@@ -1071,6 +1211,7 @@ impl SearchRuntime {
                 root: root.clone(),
                 limits,
                 filter,
+                archive,
             });
             start_pending(session, &self.service);
             self.install_root_monitor(session);
@@ -1088,6 +1229,7 @@ impl SearchRuntime {
             root: root.clone(),
             query: query.clone(),
             filter: filter.clone(),
+            archive: archive.clone(),
             rows: Vec::new(),
             total_matches: 0,
             truncated: false,
@@ -1104,6 +1246,7 @@ impl SearchRuntime {
                 root,
                 limits,
                 filter,
+                archive,
             }),
             activation: None,
             activation_ready: None,
@@ -1124,9 +1267,17 @@ impl SearchRuntime {
     /// wake the app; a worker performs the actual metadata/canonicalize check.
     fn install_root_monitor(&self, session: &mut WindowSession) {
         let wake = self.wake.borrow().clone();
-        let root = session.root.clone();
+        let archive = session
+            .archive
+            .as_ref()
+            .map(|archive| archive.archive.clone());
+        let root = archive.clone().unwrap_or_else(|| session.root.clone());
         let dirty = Arc::new(AtomicBool::new(false));
-        let parent = root.parent().map(Path::to_path_buf);
+        let parent = if archive.is_some() {
+            None
+        } else {
+            root.parent().map(Path::to_path_buf)
+        };
         let Ok(file) = gio::File::for_path(&root)
             .monitor_file(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>)
         else {
@@ -1140,11 +1291,12 @@ impl SearchRuntime {
         let mark = {
             let dirty = dirty.clone();
             let wake = wake.clone();
+            let shown = root.clone();
             move |event: gio::FileMonitorEvent| {
                 crate::log!(
                     "search",
                     "root monitor event {event:?} on {}",
-                    root.display()
+                    shown.display()
                 );
                 dirty.store(true, Ordering::SeqCst);
                 if let Some(wake) = &wake {
@@ -1154,6 +1306,7 @@ impl SearchRuntime {
         };
         let mark_file = mark.clone();
         file.connect_changed(move |_, _, _, event| mark_file(event));
+        let watched_archive = archive.is_some();
         let parent_monitor = parent.and_then(|parent| {
             match gio::File::for_path(&parent).monitor_directory(
                 gio::FileMonitorFlags::WATCH_MOVES,
@@ -1179,6 +1332,16 @@ impl SearchRuntime {
                 }
             }
         });
+        crate::log!(
+            "search",
+            "monitoring {} for {}",
+            root.display(),
+            if watched_archive {
+                "archive changes"
+            } else {
+                "root changes"
+            }
+        );
         session.root_monitor = Some(RootMonitor {
             file,
             parent: parent_monitor,
@@ -1190,7 +1353,7 @@ impl SearchRuntime {
     /// while results are visible. The same result filter applies: the view's
     /// rules have not changed, only the folder's contents may have.
     pub fn restart(&self, window: WindowId) -> Option<Result<SearchView, String>> {
-        let (tab, root, query, filter) = {
+        let (tab, root, query, filter, archive) = {
             let state = self.state.borrow();
             let session = state.sessions.get(&window)?;
             (
@@ -1198,9 +1361,35 @@ impl SearchRuntime {
                 session.root.clone(),
                 session.query.clone(),
                 session.filter.clone(),
+                session.archive.clone(),
             )
         };
-        Some(self.submit(window, tab, root, query, filter))
+        Some(self.submit_in(window, tab, root, query, filter, archive))
+    }
+
+    /// Submit the current archive query again after the window unlocked it.
+    /// The same index (or its absence) is reused; only the password and the
+    /// archive's current identity change.
+    pub fn resume_with_password(
+        &self,
+        window: WindowId,
+        password: Password,
+    ) -> Option<Result<SearchView, String>> {
+        let (tab, root, query, filter, mut archive) = {
+            let state = self.state.borrow();
+            let session = state.sessions.get(&window)?;
+            (
+                session.tab,
+                session.root.clone(),
+                session.query.clone(),
+                session.filter.clone(),
+                session.archive.clone()?,
+            )
+        };
+        archive.password = Some(password);
+        archive.key = ArchiveKey::for_path(&archive.archive);
+        archive.problem = Arc::new(Mutex::new(None));
+        Some(self.submit_in(window, tab, root, query, filter, Some(archive)))
     }
 
     /// The rule a query is filtered by has changed under it, so the same query
@@ -1213,12 +1402,17 @@ impl SearchRuntime {
         window: WindowId,
         filter: Option<Arc<dyn SearchResultFilter>>,
     ) -> Option<Result<SearchView, String>> {
-        let (tab, root, query) = {
+        let (tab, root, query, archive) = {
             let state = self.state.borrow();
             let session = state.sessions.get(&window)?;
-            (session.tab, session.root.clone(), session.query.clone())
+            (
+                session.tab,
+                session.root.clone(),
+                session.query.clone(),
+                session.archive.clone(),
+            )
         };
-        Some(self.submit(window, tab, root, query, filter))
+        Some(self.submit_in(window, tab, root, query, filter, archive))
     }
 
     pub fn close(&self, window: WindowId) -> bool {
@@ -1460,11 +1654,13 @@ impl SearchRuntime {
         tick.alive = true;
         session.take_monitor_event();
         if let Some(reason) = session.root_lost.take() {
+            let archive_changed = session.archive.is_some();
             if let Some(mut removed) = state.sessions.remove(&window) {
                 removed.revoke_work(&self.service);
             }
             tick.alive = false;
             tick.revoked = Some(reason);
+            tick.archive_changed = archive_changed;
             return tick;
         }
         if let Some(active) = session.current.clone() {
@@ -1550,9 +1746,15 @@ impl SearchRuntime {
         // with the folder actually searched.
         if session.root_dirty && session.root_check.is_none() {
             let cancel = Arc::new(AtomicBool::new(false));
-            let job = EvidenceJobKind::RootCheck {
-                root: session.root.clone(),
-                expected_walked: session.walked_root.clone(),
+            let job = match &session.archive {
+                Some(archive) => EvidenceJobKind::ArchiveCheck {
+                    archive: archive.archive.clone(),
+                    expected: archive.key.clone(),
+                },
+                None => EvidenceJobKind::RootCheck {
+                    root: session.root.clone(),
+                    expected_walked: session.walked_root.clone(),
+                },
             };
             match self.evidence.try_submit(window, job, cancel.clone()) {
                 Ok(id) => {
@@ -1576,6 +1778,18 @@ impl SearchRuntime {
         if session.current.is_none() && session.pending.is_some() {
             start_pending(session, &self.service);
             tick.changed = true;
+        }
+        if let Some(archive) = &session.archive
+            && let Some(problem) = archive
+                .problem
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take()
+        {
+            tick.archive_password = Some(ArchivePasswordRequest {
+                archive: archive.archive.clone(),
+                problem,
+            });
         }
         tick
     }
@@ -1663,7 +1877,17 @@ fn start_pending(session: &mut WindowSession, service: &SearchService) {
     let mut request = SearchRequest::new(pending.root.clone(), pending.query.clone());
     request.limits = pending.limits;
     request.filter = pending.filter.clone();
-    match service.start(request, cancel.clone(), events.clone(), progress.clone()) {
+    let started = match &pending.archive {
+        Some(archive) => service.start_with_source(
+            archive.source(),
+            request,
+            cancel.clone(),
+            events.clone(),
+            progress.clone(),
+        ),
+        None => service.start(request, cancel.clone(), events.clone(), progress.clone()),
+    };
+    match started {
         StartOutcome::Started(token) => {
             crate::log!(
                 "search",
@@ -1694,6 +1918,34 @@ fn start_pending(session: &mut WindowSession, service: &SearchService) {
 // ---------------------------------------------------------------------------
 // Pure routing, status and keyboard ownership
 // ---------------------------------------------------------------------------
+
+/// How a result is followed. A real filesystem path keeps the page's existing
+/// worker probe; an archive folder navigates the tab into it, and an archive
+/// file opens A3's read-only copy. This is the page's whole archive-specific
+/// activation rule, and it is pure so the routing is tested without GTK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultRoute {
+    Probe,
+    Navigate,
+    OpenArchiveEntry,
+}
+
+pub fn result_route(archived: bool, kind: WalkKind) -> ResultRoute {
+    if !archived {
+        ResultRoute::Probe
+    } else if kind == WalkKind::Directory {
+        ResultRoute::Navigate
+    } else {
+        ResultRoute::OpenArchiveEntry
+    }
+}
+
+/// The one menu a search result offers. It is A2's archive row menu exactly:
+/// Open, Open With (files), Copy, Extract To… and Properties, with no Rename,
+/// Trash or Move.
+pub fn result_menu(is_folder: bool, path: &Path) -> Vec<crate::fileops::menu::MenuItem> {
+    crate::fileops::menu::archive_item_menu(is_folder, &[path.to_path_buf()])
+}
 
 /// Commands refused while the read-only results page is visible. `nav.go`,
 /// `nav.refresh`, `search.open` and view settings are deliberately allowed.

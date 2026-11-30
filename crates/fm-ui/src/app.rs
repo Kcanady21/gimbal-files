@@ -2803,12 +2803,56 @@ impl Process {
             .map(|picker| picker as Rc<dyn crate::search::SearchSurface>)
     }
 
+    /// Whether this command is one the results page's archive menu issued for
+    /// paths inside the focused archive. The read-only results page refuses
+    /// file actions in general so a hotkey can never touch the hidden folder
+    /// selection; an explicit path from a result is the one exception.
+    fn names_archive_results(&self, window: WindowId, command: &CheckedCommand) -> bool {
+        if !matches!(
+            command.name(),
+            "file.open"
+                | "file.open-with"
+                | "file.copy-to-clipboard"
+                | "file.extract"
+                | "file.properties"
+        ) {
+            return false;
+        }
+        let Some(paths) = argument_paths(command, "paths").filter(|paths| !paths.is_empty()) else {
+            return false;
+        };
+        let Some(archive) = self.focused_archive(window) else {
+            return false;
+        };
+        paths.iter().all(|path| {
+            fm_core::archive::split_path(path)
+                .is_some_and(|(found, inner)| found == archive && !inner.as_os_str().is_empty())
+        })
+    }
+
     /// The exact tab and folder a new search captures. Split tiles share one
     /// focused tab, so this is only ever the focused tile's folder.
     fn search_target(&self, window: WindowId) -> Option<(TabId, PathBuf)> {
         let window = self.window_snapshot(window)?;
         let tab = window.tab(window.focused_tab)?;
         Some((tab.id, tab.folder.clone()))
+    }
+
+    /// The archive context for a search root, when the root is a through-path.
+    /// The index comes from the cache the archive tab already filled; a miss
+    /// is listed by the search worker rather than here.
+    fn archive_search_for(&self, root: &Path) -> Option<crate::search::ArchiveSearch> {
+        let (archive, _inner) = fm_core::archive::split_path(root)?;
+        // The exact key, never the preview's key-agnostic lookup: an index
+        // whose file has changed is stale, and the worker should list it again.
+        let index = crate::folder::archive::CacheKey::for_path(&archive)
+            .and_then(|key| self.archive_cache.get(&key));
+        let password = self.archive_password(&archive);
+        Some(
+            crate::search::ArchiveSearch::new(archive)
+                .with_index(index)
+                .with_password(password),
+        )
     }
 
     fn ensure_search_poll(self: &Rc<Self>) {
@@ -2867,8 +2911,16 @@ impl Process {
             );
             self.close_search(window);
             if let Some(surface) = self.search_surface(window) {
-                surface.search_message(&format!("Search unavailable — {}.", reason.label()));
+                if tick.archive_changed {
+                    surface.search_message("Search closed — the archive changed on disk.");
+                } else {
+                    surface.search_message(&format!("Search unavailable — {}.", reason.label()));
+                }
             }
+            return;
+        }
+        if let Some(need) = tick.archive_password {
+            self.prompt_search_archive_password(window, need);
             return;
         }
         let missing_root = tick.terminal
@@ -2933,6 +2985,57 @@ impl Process {
         if closed {
             self.stop_search_poll_if_idle();
         }
+    }
+
+    /// A deferred archive listing needed a password. Ask with P2bi's prompt and
+    /// submit the same query again on Unlock; Cancel closes the search, which is
+    /// the page's normal way out.
+    fn prompt_search_archive_password(
+        self: &Rc<Self>,
+        window: WindowId,
+        need: crate::search::ArchivePasswordRequest,
+    ) {
+        let archive = need.archive.clone();
+        let wrong = matches!(
+            need.problem,
+            fm_core::archive::PasswordProblem::Wrong { .. }
+        );
+        if wrong {
+            self.forget_archive_password(&archive);
+        }
+        let process = self.clone();
+        let archive_done = archive.clone();
+        self.prompt_archive_password(
+            window,
+            &archive,
+            wrong,
+            Rc::new(move |password| match password {
+                Some(password) => {
+                    process.remember_archive_password(&archive_done, password.clone());
+                    match process.search.resume_with_password(window, password) {
+                        Some(Ok(view)) => {
+                            if let Some(surface) = process.search_surface(window) {
+                                surface.begin_search(&view);
+                            }
+                            process.ensure_search_poll();
+                        }
+                        Some(Err(message)) => {
+                            if let Some(surface) = process.search_surface(window) {
+                                surface.search_message(&message);
+                            }
+                            crate::log!("search", "{message}");
+                        }
+                        None => process.close_search(window),
+                    }
+                }
+                None => {
+                    process.close_search(window);
+                    if let Some(surface) = process.search_surface(window) {
+                        surface.search_message("Search cancelled.");
+                    }
+                }
+            }),
+        );
     }
 
     fn restart_search(self: &Rc<Self>, window: WindowId) {
@@ -3031,6 +3134,42 @@ impl Process {
             self.close_search(window);
             return;
         };
+        // An archive result does not exist on disk, so it is routed before
+        // the worker probe. The model/session is revalidated first: a stale
+        // row can never open or navigate elsewhere.
+        if hit.archived {
+            if !self
+                .search
+                .activation_valid(window, generation, &hit.path, &snapshot)
+            {
+                self.close_search(window);
+                if let Some(surface) = self.search_surface(window) {
+                    surface.search_revoked();
+                }
+                return;
+            }
+            match crate::search::result_route(hit.archived, hit.kind) {
+                crate::search::ResultRoute::Navigate => {
+                    self.nav_go_path(window, hit.path);
+                }
+                crate::search::ResultRoute::OpenArchiveEntry => {
+                    match self.open_archive_entry(window, &hit.path, None, false) {
+                        Ok(()) => self.close_search(window),
+                        Err(error) => {
+                            let text = format!("Search result unavailable: {error}");
+                            self.search.notice(window, &text);
+                            if let Some(surface) = self.search_surface(window)
+                                && let Some(view) = self.search.view(window)
+                            {
+                                surface.search_status(&view);
+                            }
+                        }
+                    }
+                }
+                crate::search::ResultRoute::Probe => {}
+            }
+            return;
+        }
         match self
             .search
             .begin_activation(window, generation, hit.path, &snapshot)
@@ -3055,6 +3194,25 @@ impl Process {
                 self.stop_search_poll_if_idle();
             }
         }
+    }
+
+    /// A right press on an archive result. The menu is A2's archive row menu;
+    /// every action carries the result's own path, so the hidden folder
+    /// selection is never consulted.
+    pub(crate) fn search_result_menu(
+        self: &Rc<Self>,
+        window: WindowId,
+        path: PathBuf,
+        is_folder: bool,
+        anchor: &gtk::Widget,
+        at: (f64, f64),
+    ) {
+        let Some(ui) = self.window(window) else {
+            return;
+        };
+        *self.openwith_anchor.borrow_mut() = Some(anchor.clone());
+        let menu = crate::search::result_menu(is_folder, &path);
+        dialogs::show_menu(&ui, "search result menu", anchor, &menu, Some(at));
     }
 
     /// A worker finished the activation lookup. Revalidate the complete model
@@ -4000,11 +4158,16 @@ impl Process {
             .is_some_and(|surface| surface.search_active())
             || self.search.view(window).is_some();
         if search_active && let Some(message) = crate::search::refusal_for(command.name()) {
-            self.search.notice(window, message);
-            if let Some(surface) = self.search_surface(window) {
-                surface.search_notice(message);
+            // The results menu names its own archive paths. A keyboard or
+            // no-argument command still never reaches the hidden folder
+            // selection, because it carries no paths to check.
+            if !(caller == Caller::Ui && self.names_archive_results(window, command)) {
+                self.search.notice(window, message);
+                if let Some(surface) = self.search_surface(window) {
+                    surface.search_notice(message);
+                }
+                return Outcome::Failed(message.to_string());
             }
-            return Outcome::Failed(message.to_string());
         }
 
         // The visible page owns these keys and actions. Nothing here may fall
@@ -4774,7 +4937,13 @@ impl Process {
                     // The surface says which of its matches are worth ranking:
                     // no surface, and no main window, filter nothing.
                     let filter = surface.as_ref().and_then(|surface| surface.search_filter());
-                    match self.search.submit(window, tab, root, query, filter) {
+                    let submitted = match self.archive_search_for(&root) {
+                        Some(archive) => self
+                            .search
+                            .submit_in_archive(window, tab, root, query, filter, archive),
+                        None => self.search.submit(window, tab, root, query, filter),
+                    };
+                    match submitted {
                         Ok(view) => {
                             crate::log!(
                                 "search",
@@ -8355,6 +8524,8 @@ mod tests {
             kind: fm_core::folder_size::EntryKind::File,
             size: Some(1),
             modified_sec: Some(1_700_000_000),
+            archived: false,
+            warning: None,
             score,
         };
         let first = row(
@@ -8418,6 +8589,173 @@ mod tests {
         assert_eq!(page.row_paths_for_tests()[1], second.path);
         assert!(page.selection_for_tests().selected_item().is_some());
         assert_eq!(page.row_score_for_tests(1), Some(second.score));
+    }
+
+    #[test]
+    fn an_archive_that_changes_on_disk_stops_its_search() {
+        use fm_core::archive::{ArchiveKind, CreateOptions, ReadOptions, create};
+
+        let scratch = search_scratch("archive-changed");
+        let source = scratch.root.join("source");
+        write_fixture(&source.join("docs/report.txt"));
+        let zip = scratch.root.join("a.zip");
+        create(
+            ArchiveKind::Zip,
+            &[source.join("docs")],
+            &source,
+            &zip,
+            CreateOptions::default(),
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("create the archive");
+        let index = fm_core::archive::list(&zip, &ReadOptions::default(), &|| false)
+            .expect("list the archive");
+        let process = headless_search_process(&scratch);
+        let key = crate::folder::archive::CacheKey::for_path(&zip).expect("archive key");
+        process.archive_cache().insert(key, Arc::new(index));
+        let window = process.seed_window(zip.clone());
+        start_search(&process, window, "report");
+        let view = wait_for_search(&process, window);
+        assert_eq!(view.root, zip);
+        assert_eq!(view.rows, 1, "{view:?}");
+
+        std::fs::write(&zip, b"changed on disk").expect("change the archive");
+        process.search_root_event_for_tests(window);
+        wait_for_root_revocation(&process, window);
+    }
+
+    #[test]
+    fn real_archive_search_finds_a_nested_entry() {
+        let scratch = search_scratch("gtk-archive");
+        let config = scratch.root.join("xdg-config");
+        let state = scratch.root.join("xdg-state");
+        let data = scratch.root.join("xdg-data");
+        let cache = scratch.root.join("xdg-cache");
+        for folder in [&config, &state, &data, &cache] {
+            std::fs::create_dir_all(folder).expect("scratch XDG folder");
+        }
+        let executable = std::env::current_exe().expect("the test executable");
+        let output = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "app::tests::real_archive_search_finds_a_nested_entry_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("GIMBAL_P2BJ_SCRATCH", &scratch.root)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("XDG_STATE_HOME", &state)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .expect("the archive search regression process");
+        assert!(
+            output.status.success(),
+            "the real archive search regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process through the subprocess widget regression"]
+    fn real_archive_search_finds_a_nested_entry_inner() {
+        use fm_core::archive::{ArchiveKind, CreateOptions, ReadOptions, create};
+
+        let _guard = gtk_test_lock();
+        gtk::init().expect("the archive search regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+
+        let context = glib::MainContext::default();
+        let root = std::env::var_os("GIMBAL_P2BJ_SCRATCH")
+            .map(PathBuf::from)
+            .expect("the outer test passes its scratch folder");
+        let tree = root.join("tree");
+        write_fixture(&tree.join("docs/2024/report.txt"));
+        write_fixture(&tree.join("docs/README.txt"));
+        write_fixture(&tree.join("README.md"));
+        let zip = root.join("sample.zip");
+        create(
+            ArchiveKind::Zip,
+            &[tree.join("docs"), tree.join("README.md")],
+            &tree,
+            &zip,
+            CreateOptions::default(),
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("create the search zip");
+        let index = fm_core::archive::list(&zip, &ReadOptions::default(), &|| false)
+            .expect("list the search zip");
+
+        let application = adw::Application::builder()
+            .application_id("org.gimbal.Files.SearchArchiveWidgetTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        application
+            .register(None::<&gio::Cancellable>)
+            .expect("register the owned non-unique test application");
+        let runtime = Rc::new(crate::search::SearchRuntime::with_service(Arc::new(
+            crate::search::SearchService::new(),
+        )));
+        let scratch = SearchScratch { root: root.clone() };
+        let process = gtk_search_process(&scratch, &application, runtime);
+        let key = crate::folder::archive::CacheKey::for_path(&zip).expect("the zip key");
+        process.archive_cache().insert(key, Arc::new(index));
+        let window = seed_gtk_window(&process, zip.clone());
+        let ui = process.window(window).expect("real window");
+        ui.window().present();
+        assert!(
+            ui.header().search_icon_sensitive_for_tests(),
+            "the archive tab's search button is enabled"
+        );
+
+        process.dispatch_for_window(
+            window,
+            Caller::Ui,
+            Invocation::new(
+                "search.open",
+                vec![("query".to_string(), "report".to_string())],
+            ),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut view = None;
+        while std::time::Instant::now() < deadline {
+            context.iteration(false);
+            view = process.search_view_for_tests(window);
+            let count = ui.content().search_page().store_count_for_tests();
+            if view.as_ref().is_some_and(|view| {
+                matches!(
+                    view.phase,
+                    crate::search::SearchPhase::Complete | crate::search::SearchPhase::Partial(_)
+                ) && count >= 1
+            }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let view = view.expect("the archive search started");
+        assert_eq!(view.root, zip);
+        assert_eq!(view.query, "report");
+        let page = ui.content().search_page();
+        let mut rows = page.row_texts_for_tests();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![("report.txt".to_string(), "docs/2024".to_string())],
+            "{view:?}"
+        );
+        assert!(
+            page.list_mapped_for_tests(),
+            "the archive result list was never mapped"
+        );
+
+        ui.window().close();
+        let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_dir_all(&tree);
     }
 
     #[test]

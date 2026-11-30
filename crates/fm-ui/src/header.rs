@@ -54,8 +54,6 @@ pub struct HeaderView {
     pub can_back: bool,
     pub can_forward: bool,
     pub can_up: bool,
-    /// The focused tab is inside an archive; the search button is disabled.
-    pub archive: bool,
 }
 
 impl HeaderView {
@@ -218,7 +216,6 @@ pub fn view(window: &Window) -> HeaderView {
         && folder
             .parent()
             .is_some_and(|parent| parent != folder.as_path());
-    let archive = tab.is_some_and(tab_in_archive);
     HeaderView {
         pills,
         tab_count: window.tab_count(),
@@ -226,7 +223,6 @@ pub fn view(window: &Window) -> HeaderView {
         can_back,
         can_forward,
         can_up,
-        archive,
     }
 }
 
@@ -700,6 +696,11 @@ impl Header {
     }
 
     #[cfg(test)]
+    pub(crate) fn search_icon_sensitive_for_tests(&self) -> bool {
+        self.search_icon.is_sensitive()
+    }
+
+    #[cfg(test)]
     pub(crate) fn search_hint_visible_for_tests(&self) -> bool {
         self.search_hint.get_visible()
     }
@@ -1061,12 +1062,8 @@ impl Header {
             .set_sensitive(if trash { true } else { view.can_back });
         self.forward.set_sensitive(view.can_forward && !trash);
         self.up.set_sensitive(view.can_up && !trash);
-        self.search_icon.set_sensitive(!view.archive);
-        self.search_icon.set_tooltip_text(if view.archive {
-            Some(crate::folder::archive::SEARCH_LATER)
-        } else {
-            None
-        });
+        self.search_icon.set_sensitive(true);
+        self.search_icon.set_tooltip_text(None);
     }
 
     pub fn dismiss_empty_search(self: &Rc<Self>) {
@@ -3976,7 +3973,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_at_an_archive_gets_an_archive_pill_and_disables_search() {
+    fn a_tab_at_an_archive_gets_an_archive_pill() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3989,7 +3986,6 @@ mod tests {
         let mut workspace = Workspace::with_home(scratch.clone());
         workspace.window_new(Some(archive.clone())).unwrap();
         let shown = view(&first(&workspace));
-        assert!(shown.archive, "the focused tab is inside the archive");
         assert!(shown.pills[0].archive, "the pill carries the marker");
         assert_eq!(shown.pills[0].label, "a.zip");
         let _ = std::fs::remove_dir_all(&scratch);
