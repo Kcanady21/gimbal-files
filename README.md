@@ -92,11 +92,11 @@ Your configuration and session are left alone.
 ## NixOS
 
 Gimbal Files is built from source on x86_64 NixOS. The first release with a
-flake is `v0.1.10`. Add it as an input in your NixOS flake.
+flake is `v0.2.0`. Add it as an input in your NixOS flake.
 
 ```nix
 inputs.gimbal-files = {
-  url = "github:Kcanady21/gimbal-files/v0.1.10";
+  url = "github:Kcanady21/gimbal-files/v0.2.0";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```

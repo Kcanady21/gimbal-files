@@ -183,3 +183,7 @@ For Kyle:
 
 Order after commit: release 0.1.10, then apply the patch in gimbal-nix and run
 `nix flake update gimbal-files`.
+
+**Update (Nov 29):** the next release was numbered **0.2.0**, not 0.1.10, so the first tag
+with the flake is `v0.2.0` (`5a0caf3`). The README and `P2bc-gimbal-nix.patch` now pin
+`v0.2.0`.
