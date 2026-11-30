@@ -2606,6 +2606,14 @@ fn open_settings_menu(ui: &Rc<WindowUi>, anchor: &gtk::Button) {
                         vec![("title_bar".to_string(), choice.as_str().to_string())],
                     ),
                 );
+                // Read the setting back rather than trusting `choice`: an
+                // unwritable config.toml leaves it unchanged.
+                let saved = ui_choice
+                    .process_upgrade()
+                    .map_or(choice, |process| process.title_bar_mode());
+                if reopen_applies_change(window_shell_mode(ui_choice.window()), saved) {
+                    ask_to_reopen_windows(&ui_choice);
+                }
             });
         }
 
@@ -3721,6 +3729,110 @@ fn take_down(popover: &gtk::Popover) {
     }
 }
 
+/// The title bar this window was built with. The Settings section only
+/// exists where the compositor can draw a bar, so the window type says it:
+/// an `AdwApplicationWindow` is Gimbal's bar (`frame.rs`, `title_bar_shell`).
+fn window_shell_mode(window: &gtk::ApplicationWindow) -> TitleBarMode {
+    if window.is::<adw::ApplicationWindow>() {
+        TitleBarMode::Gimbal
+    } else {
+        TitleBarMode::Desktop
+    }
+}
+
+/// Whether reopening would change anything: the saved setting differs from
+/// the bar this window shows. Choosing the bar a window already has (or
+/// switching back after "Later") asks nothing.
+fn reopen_applies_change(shown: TitleBarMode, saved: TitleBarMode) -> bool {
+    shown != saved
+}
+
+/// After a title-bar change, ask whether to reopen the windows now (Kyle,
+/// Nov 30: the Settings menu closes on a choice, so the Reopen windows row
+/// meant opening it again). A popover on the window's content box, like the
+/// password prompt (`fileops::dialogs::prompt_anchor` says why not
+/// `window.child()`). Escape, a click outside and Later leave the windows as
+/// they are; the Settings row still reopens them later.
+fn ask_to_reopen_windows(ui: &Rc<WindowUi>) {
+    let window = ui.window();
+    let anchor = match window.downcast_ref::<adw::ApplicationWindow>() {
+        Some(adw_window) => adw_window.content(),
+        None => window.child(),
+    };
+    let Some(anchor) = anchor else {
+        return;
+    };
+    let popover = gtk::Popover::new();
+    popover.set_parent(&anchor);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        anchor.width() / 2,
+        anchor.height() / 3,
+        1,
+        1,
+    )));
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.add_css_class("gl-menu");
+    let heading = gtk::Label::builder()
+        .label(REOPEN_QUESTION)
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    heading.add_css_class("gl-menu-item");
+    let note = gtk::Label::builder()
+        .label(REOPEN_NOTE)
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    note.add_css_class("gl-menu-note");
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    buttons.set_halign(gtk::Align::End);
+    let later = gtk::Button::with_label("Later");
+    later.add_css_class("gl-menu-item");
+    let reopen = gtk::Button::with_label("Reopen now");
+    reopen.add_css_class("gl-menu-item");
+    buttons.append(&later);
+    buttons.append(&reopen);
+    content.append(&heading);
+    content.append(&note);
+    content.append(&buttons);
+    popover.set_child(Some(&content));
+
+    ui.begin_dialog();
+    let ui_closed = ui.clone();
+    popover.connect_closed(move |popover| {
+        ui_closed.end_dialog();
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+    });
+    let later_popover = popover.clone();
+    later.connect_clicked(move |_| take_down(&later_popover));
+    let reopen_popover = popover.clone();
+    let reopen_ui = ui.clone();
+    reopen.connect_clicked(move |_| {
+        take_down(&reopen_popover);
+        // As the Settings row does: let this click return before the window
+        // that holds the button is destroyed and rebuilt.
+        let ui = reopen_ui.clone();
+        glib::idle_add_local_once(move || {
+            ui.dispatch(
+                Caller::Ui,
+                Invocation::new("look.reopen-windows", Vec::new()),
+            );
+        });
+    });
+
+    crate::popup::show_named("reopen windows", &popover);
+    // Enter reopens; Escape (the popover's own) is Later.
+    reopen.grab_focus();
+}
+
+const REOPEN_QUESTION: &str = "Reopen windows now to apply the new title bar?";
+const REOPEN_NOTE: &str = "Tabs and window sizes are kept.";
+
 fn close_on_closed(popover: &gtk::Popover) {
     popover.connect_closed(|popover| {
         if popover.parent().is_some() {
@@ -3780,6 +3892,24 @@ fn expand_home(text: &str, home: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use fm_core::workspace::Workspace;
+
+    #[test]
+    fn reopening_is_offered_only_when_the_saved_bar_differs_from_the_window() {
+        use TitleBarMode::{Desktop, Gimbal};
+        // A real change: ask.
+        assert!(reopen_applies_change(Gimbal, Desktop));
+        assert!(reopen_applies_change(Desktop, Gimbal));
+        // The bar the window already has (a re-click, or switching back
+        // after "Later"): nothing to apply.
+        assert!(!reopen_applies_change(Gimbal, Gimbal));
+        assert!(!reopen_applies_change(Desktop, Desktop));
+    }
+
+    #[test]
+    fn the_reopen_question_names_what_it_applies_and_what_is_kept() {
+        assert!(REOPEN_QUESTION.contains("title bar"));
+        assert!(REOPEN_NOTE.contains("Tabs"));
+    }
 
     #[test]
     fn the_test_button_sends_the_portal_its_exact_signature() {

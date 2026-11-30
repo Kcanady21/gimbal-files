@@ -256,3 +256,28 @@ branch in `rebuild_window_buttons`. `look/css.rs` and `look/blur.rs` were **not*
 - **Fix (Claude):** new rule `.gl-trash.last { margin-left: 0; margin-right: {gl}px; }` in `look/css.rs`. `rebuild_window_buttons` sets the `last` class whenever no window button follows Trash: under Desktop's, or when the layout puts every button on the left. The gap moves from Trash's left side to its right, so the header's total width and `header_fits` are unchanged. A stylesheet test covers the rule at 100% and 50%. **[observed]**
 - **Gates:** `scripts/check.sh` passed, with 1261 passed, 0 failed and 33 ignored. **[observed]**
 - **Live check:** `/tmp/gimbal-p2bb-gap/run.sh`.
+
+## Follow-up (Nov 30): ask to reopen after a title-bar change
+
+Kyle's request: the Settings menu closes on a choice, so applying a new title bar meant opening
+Settings again for the **Reopen windows** row. Now choosing Gimbal's or Desktop's asks right
+away (Claude, `header.rs` only):
+
+- After `look.set-title-bar`, the row reads the saved setting back (an unwritable `config.toml`
+  leaves it unchanged) and compares it with this window's bar (`window_shell_mode`: an
+  `AdwApplicationWindow` is Gimbal's bar, because the section only exists where the compositor
+  can draw one). If they differ (`reopen_applies_change`), a popover asks: "Reopen windows now to
+  apply the new title bar?" with "Tabs and window sizes are kept.", plus **Later** and **Reopen
+  now**.
+- Reopen now has focus, so Enter reopens. Later, Escape and a click outside leave the windows as
+  they are. Reopen dispatches `look.reopen-windows` from an idle, the same way the row does, so
+  the click returns before its window is rebuilt.
+- Choosing the bar the window already has, including switching back after Later, asks nothing.
+- The popover hangs off the window's content box, not `window.child()`, for the reason P2bi's
+  re-check found (`fileops::dialogs::prompt_anchor`: `AdwDialogHost` stretches popovers). It
+  blocks hotkeys while open (`begin_dialog` / `end_dialog`).
+- The Settings note and the Reopen windows row stay, for after a Later.
+
+Tests: `reopening_is_offered_only_when_the_saved_bar_differs_from_the_window`,
+`the_reopen_question_names_what_it_applies_and_what_is_kept`. Gates [observed]: 1356 passed, 0
+failed, 41 ignored.
