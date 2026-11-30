@@ -14,7 +14,7 @@ use std::time::SystemTime;
 use super::limit::Budget;
 use super::path::{self, NameRules, Placement};
 use super::source::{self, Pump, Reporter, Want};
-use super::{ArchiveError, ArchiveIndex, ArchiveLimits, Entry, EntryKind, Progress, quoted};
+use super::{ArchiveError, ArchiveIndex, Entry, EntryKind, Progress, ReadOptions, quoted};
 
 /// What to do when a file already exists where an entry would go.
 pub enum ConflictPolicy<'a> {
@@ -105,13 +105,13 @@ pub fn extract(
     entries: &[OsString],
     target_dir: &Path,
     policy: ConflictPolicy<'_>,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractReport, ArchiveError> {
-    let index = super::list(path, limits, cancel)?;
+    let index = super::list(path, options, cancel)?;
     extract_from_index(
-        path, &index, entries, target_dir, policy, limits, cancel, progress,
+        path, &index, entries, target_dir, policy, options, cancel, progress,
     )
 }
 
@@ -127,7 +127,7 @@ pub fn extract_from_index(
     entries: &[OsString],
     target_dir: &Path,
     policy: ConflictPolicy<'_>,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractReport, ArchiveError> {
@@ -139,7 +139,7 @@ pub fn extract_from_index(
         wanted,
         target_dir,
         policy,
-        limits,
+        options,
         cancel,
         progress,
     )
@@ -157,12 +157,12 @@ pub fn extract_one(
     entry: impl AsRef<Path>,
     dest: &Path,
     policy: ConflictPolicy<'_>,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractReport, ArchiveError> {
-    let index = super::list(path, limits, cancel)?;
-    extract_one_from_index(path, &index, entry, dest, policy, limits, cancel, progress)
+    let index = super::list(path, options, cancel)?;
+    extract_one_from_index(path, &index, entry, dest, policy, options, cancel, progress)
 }
 
 /// [`extract_one`] with an index the caller already read; see
@@ -174,7 +174,7 @@ pub fn extract_one_from_index(
     entry: impl AsRef<Path>,
     dest: &Path,
     policy: ConflictPolicy<'_>,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractReport, ArchiveError> {
@@ -240,7 +240,7 @@ pub fn extract_one_from_index(
         wanted,
         target_dir,
         policy,
-        limits,
+        options,
         cancel,
         progress,
     )
@@ -256,7 +256,7 @@ fn extract_indexed(
     wanted: Vec<usize>,
     target_dir: &Path,
     mut policy: ConflictPolicy<'_>,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<ExtractReport, ArchiveError> {
@@ -269,7 +269,7 @@ fn extract_indexed(
         .map(|&position| entries[position].size)
         .fold(0u64, u64::saturating_add);
     let mut reporter = Reporter::new(wanted.len(), Some(total_bytes), progress);
-    let mut budget = Budget::new(limits, source::file_len(path)?);
+    let mut budget = Budget::new(&options.limits, source::file_len(path)?);
 
     let mut report = ExtractReport { items: Vec::new() };
     let mut checked: HashSet<PathBuf> = HashSet::new();
@@ -284,7 +284,7 @@ fn extract_indexed(
         }
         let entry = &entries[position];
         reporter.current(&entry.path);
-        let outcome = match classify(entry) {
+        let outcome = match classify(entry, path, options) {
             Some(outcome) => outcome,
             None if entry.kind == EntryKind::Folder => {
                 match extract_folder(entry, target_dir, &mut checked, &mut folder_times) {
@@ -324,8 +324,10 @@ fn extract_indexed(
         let mut sink_error: Option<ArchiveError> = None;
 
         let result = source::format_for(kind).for_each(
+            path,
             source::reopen(path)?,
             &want,
+            options,
             cancel,
             &mut |ordinal, reader| {
                 let Some(&position) = by_ordinal.get(&ordinal) else {
@@ -342,7 +344,22 @@ fn extract_indexed(
                         Ok(())
                     }
                     Err(error) => {
-                        sink_error = Some(error);
+                        // A ZipCrypto or 7z wrong password can pass its weak
+                        // verifier and only fail at the CRC. The sink stops
+                        // the backend with Cancelled, so the precise error is
+                        // mapped here.
+                        sink_error = Some(
+                            if file.entry.encrypted
+                                && options.has_password()
+                                && matches!(error, ArchiveError::Damaged { .. })
+                            {
+                                ArchiveError::WrongPassword {
+                                    maybe_damaged: true,
+                                }
+                            } else {
+                                error
+                            },
+                        );
                         Err(ArchiveError::Cancelled)
                     }
                 }
@@ -368,15 +385,15 @@ fn extract_indexed(
 }
 
 /// Why an entry is refused or skipped without touching the filesystem.
-fn classify(entry: &Entry) -> Option<Outcome> {
+fn classify(entry: &Entry, path: &Path, options: &ReadOptions<'_>) -> Option<Outcome> {
     if entry.unsafe_path {
         return Some(Outcome::Refused(ArchiveError::UnsafeEntry {
             entry: entry.path.clone(),
         }));
     }
-    if entry.encrypted {
-        return Some(Outcome::Refused(ArchiveError::Encrypted {
-            entry: entry.path.clone(),
+    if entry.encrypted && !options.has_password() {
+        return Some(Outcome::Refused(ArchiveError::PasswordNeeded {
+            archive: path.to_path_buf(),
         }));
     }
     if let Some(method) = &entry.unsupported {

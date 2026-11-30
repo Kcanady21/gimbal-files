@@ -259,6 +259,9 @@ to {{ background-color: alpha(@accent_bg_color, 0.0); }}
 .gl-menu {{ padding: {gs}px; }}
 .gl-menu-item {{ all: unset; min-height: {g2xl}px; padding: {gs}px {gm}px; border-radius: {ri}px; color: {FG}; font-size: {trow}px; }}
 .gl-menu-item:hover {{ background-color: {HOVER}; }}
+/* Headings (Settings sections, the password prompt's title) borrow the row's
+   size and padding but aren't clickable, so they never light up (Kyle, Nov 30). */
+label.gl-menu-item:hover {{ background-color: transparent; }}
 .gl-menu-item:disabled {{ color: alpha({FG}, 0.45); }}
 .gl-menu-item:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-menu-note {{ padding: {gs}px {gm}px; color: alpha({FG}, 0.75); font-size: {tsmall}px; }}
@@ -618,6 +621,21 @@ mod tests {
         assert!(plain.contains(
             ".gl-drop-line { background-color: @accent_color; min-height: 2px; border-radius: 999px; }"
         ));
+    }
+
+    #[test]
+    fn menu_headings_do_not_light_up_like_rows() {
+        let plain = css(1.0, None, PLAIN);
+        let row = plain
+            .find(".gl-menu-item:hover { background-color:")
+            .expect("the row hover");
+        let heading = plain
+            .find("label.gl-menu-item:hover { background-color: transparent; }")
+            .expect("the heading rule");
+        assert!(
+            heading > row,
+            "the heading rule must come after the row hover"
+        );
     }
 
     #[test]

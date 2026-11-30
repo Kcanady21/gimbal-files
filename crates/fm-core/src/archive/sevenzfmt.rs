@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 7z, through the `sevenz-rust2` crate.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sevenz_rust2::encoder_options::{EncoderOptions, Lzma2Options};
 use sevenz_rust2::{
     Archive, ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod,
-    Error, Password,
+    Error, Password as SevenZPassword,
 };
 
 use super::create::{Item, ItemKind};
@@ -18,7 +18,7 @@ use super::index::RawEntry;
 use super::limit::check_count;
 use super::path::{self, NameRules};
 use super::source::{self, Format, Reporter, Want};
-use super::{ArchiveError, ArchiveLimits, CompressionLevel, CreateOptions, EntryKind};
+use super::{ArchiveError, CompressionLevel, CreateOptions, EntryKind, ReadOptions};
 
 pub(crate) const FORMAT: SevenZFormat = SevenZFormat;
 
@@ -27,14 +27,16 @@ pub(crate) struct SevenZFormat;
 impl Format for SevenZFormat {
     fn read_index(
         &self,
+        path: &Path,
         file: &mut File,
-        limits: &ArchiveLimits,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<RawEntry>, ArchiveError> {
         file.seek(SeekFrom::Start(0))
             .map_err(|error| ArchiveError::io("rewind the 7z archive", error))?;
-        let archive = Archive::read(file, &Password::empty()).map_err(read_error)?;
-        check_count(limits, archive.files.len())?;
+        let archive = Archive::read(file, &sevenz_password(options))
+            .map_err(|error| read_error(path, options.has_password(), error))?;
+        check_count(&options.limits, archive.files.len())?;
 
         let mut unsupported = vec![None::<String>; archive.files.len()];
         for (block_index, block) in archive.blocks.iter().enumerate() {
@@ -102,15 +104,18 @@ impl Format for SevenZFormat {
 
     fn for_each(
         &self,
+        path: &Path,
         file: File,
         want: &Want,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
         sink: &mut dyn FnMut(u32, &mut dyn Read) -> Result<(), ArchiveError>,
     ) -> Result<(), ArchiveError> {
         if want.is_empty() {
             return Ok(());
         }
-        let mut reader = ArchiveReader::new(file, Password::empty()).map_err(read_error)?;
+        let mut reader = ArchiveReader::new(file, sevenz_password(options))
+            .map_err(|error| read_error(path, options.has_password(), error))?;
         reader.set_thread_count(1);
 
         let by_pointer: HashMap<usize, usize> = reader
@@ -119,6 +124,9 @@ impl Format for SevenZFormat {
             .iter()
             .enumerate()
             .map(|(index, entry)| (std::ptr::from_ref(entry) as usize, index))
+            .collect();
+        let encrypted: HashSet<usize> = (0..reader.archive().files.len())
+            .filter(|&index| reader.archive().is_file_encrypted(index))
             .collect();
 
         let mut sink_error: Option<ArchiveError> = None;
@@ -129,10 +137,22 @@ impl Format for SevenZFormat {
             let pointer = std::ptr::from_ref(entry) as usize;
             let index = by_pointer.get(&pointer).copied();
             let wanted = index.is_some_and(|index| want.contains(index as u32));
+            let entry_encrypted = index.is_some_and(|index| encrypted.contains(&index));
 
             if wanted {
                 if let Err(error) = sink(index.unwrap() as u32, data) {
-                    sink_error = Some(error);
+                    sink_error = Some(
+                        if entry_encrypted
+                            && options.has_password()
+                            && matches!(error, ArchiveError::Damaged { .. })
+                        {
+                            ArchiveError::WrongPassword {
+                                maybe_damaged: true,
+                            }
+                        } else {
+                            error
+                        },
+                    );
                     return Err(Error::Other("the entry could not be written".into()));
                 }
             } else if let Err(error) = source::drain(data, cancel) {
@@ -156,7 +176,7 @@ impl Format for SevenZFormat {
                 if cancel() {
                     return Err(ArchiveError::Cancelled);
                 }
-                Err(map_error(error))
+                Err(map_error(path, options.has_password(), error))
             }
         }
     }
@@ -207,14 +227,40 @@ fn system_time(time: sevenz_rust2::NtTime) -> SystemTime {
     }
 }
 
-fn read_error(error: Error) -> ArchiveError {
-    match error {
-        Error::PasswordRequired | Error::MaybeBadPassword(_) => ArchiveError::Encrypted {
-            entry: OsString::new(),
+fn sevenz_password(options: &ReadOptions<'_>) -> SevenZPassword {
+    match options.password {
+        Some(password) => match password.as_str() {
+            Some(text) => SevenZPassword::from(text),
+            // 7z stores a password as UTF-16 text; the dialog always gives
+            // UTF-8, so this is only for a store filled some other way.
+            None => SevenZPassword::from(String::from_utf8_lossy(password.as_bytes()).as_ref()),
         },
+        None => SevenZPassword::empty(),
+    }
+}
+
+fn read_error(path: &Path, password_used: bool, error: Error) -> ArchiveError {
+    match error {
+        Error::PasswordRequired | Error::MaybeBadPassword(_) => {
+            if password_used {
+                ArchiveError::WrongPassword {
+                    maybe_damaged: true,
+                }
+            } else {
+                ArchiveError::PasswordNeeded {
+                    archive: path.to_path_buf(),
+                }
+            }
+        }
         Error::UnsupportedCompressionMethod(method) if method.contains("AES") => {
-            ArchiveError::Encrypted {
-                entry: OsString::new(),
+            if password_used {
+                ArchiveError::WrongPassword {
+                    maybe_damaged: true,
+                }
+            } else {
+                ArchiveError::PasswordNeeded {
+                    archive: path.to_path_buf(),
+                }
             }
         }
         Error::Io(error, _) => ArchiveError::io("read the 7z archive", error),
@@ -231,15 +277,18 @@ fn read_error(error: Error) -> ArchiveError {
     }
 }
 
-fn map_error(error: Error) -> ArchiveError {
-    read_error(error)
+fn map_error(path: &Path, password_used: bool, error: Error) -> ArchiveError {
+    read_error(path, password_used, error)
 }
 
 fn write_failed(error: Error, cancel: &dyn Fn() -> bool) -> ArchiveError {
     if cancel() {
         return ArchiveError::Cancelled;
     }
-    read_error(error)
+    match error {
+        Error::Io(error, _) => ArchiveError::io("write the 7z archive", error),
+        other => ArchiveError::damaged(other.to_string()),
+    }
 }
 
 fn level(level: CompressionLevel) -> u32 {

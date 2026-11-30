@@ -211,6 +211,30 @@ impl ArchiveIndex {
             Placement::Unsafe(_) => None,
         }
     }
+
+    /// Whether a selection touches an encrypted entry. A folder counts when
+    /// anything below it is encrypted; an empty selection means the whole
+    /// archive. The UI asks before a job, and the planner refuses without a
+    /// password, so the question comes before anything is unpacked.
+    pub fn touches_encrypted(&self, selection: &[OsString]) -> bool {
+        if selection.is_empty() {
+            return self.entries.iter().any(|entry| entry.encrypted);
+        }
+        selection.iter().any(|name| {
+            let mut prefix = name.clone();
+            prefix.push("/");
+            let prefix = prefix.as_os_str().as_encoded_bytes();
+            self.entries.iter().any(|entry| {
+                entry.encrypted
+                    && (entry.path == *name
+                        || entry
+                            .path
+                            .as_os_str()
+                            .as_encoded_bytes()
+                            .starts_with(prefix))
+            })
+        })
+    }
 }
 
 #[cfg(test)]

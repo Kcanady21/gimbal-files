@@ -20,7 +20,7 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 
 use gtk::gdk::subclass::prelude::*;
 use gtk::prelude::*;
@@ -38,6 +38,9 @@ pub const EXPORT_CAP_BYTES: u64 = 1 << 30;
 
 /// What the status line says when the cap keeps a selection inside Gimbal.
 pub const TOO_LARGE: &str = "Too large to hand to another app; use Extract To… first.";
+
+/// What an export says if a locked archive is somehow asked for files.
+pub const LOCKED: &str = "Unlock the archive and drag again.";
 
 /// Gimbal's private value for rows inside an archive. It carries through-path
 /// URIs, so a Gimbal drop or paste can turn them into an Extract job.
@@ -142,6 +145,9 @@ struct Spec {
     archive: PathBuf,
     entries: Vec<OsString>,
     over_cap: bool,
+    /// The selection touches an encrypted entry the window has not unlocked.
+    /// The provider keeps the private type only and the caller asks first.
+    locked: bool,
     /// False when the archive's index was not available, so the cap could not
     /// be measured. The provider then keeps the private type only, but the
     /// "too large" sentence would be misleading and is not shown.
@@ -186,7 +192,7 @@ mod imp {
     impl ContentProviderImpl for ArchiveExport {
         fn formats(&self) -> gdk::ContentFormats {
             match self.spec.borrow().as_ref() {
-                Some(spec) => content_formats(spec.over_cap, spec.clipboard),
+                Some(spec) => content_formats(spec.over_cap || spec.locked, spec.clipboard),
                 None => gdk::ContentFormats::new(&[]),
             }
         }
@@ -235,7 +241,19 @@ mod imp {
                         )));
                         return;
                     }
-                    let over_cap = imp.spec.borrow().as_ref().is_some_and(|spec| spec.over_cap);
+                    let (over_cap, locked) = {
+                        let spec = imp.spec.borrow();
+                        spec.as_ref()
+                            .map(|spec| (spec.over_cap, spec.locked))
+                            .unwrap_or((true, false))
+                    };
+                    if locked {
+                        sender.resolve(Err(glib::Error::new(
+                            gio::IOErrorEnum::NotSupported,
+                            LOCKED,
+                        )));
+                        return;
+                    }
                     if over_cap {
                         sender.resolve(Err(glib::Error::new(
                             gio::IOErrorEnum::NotSupported,
@@ -317,12 +335,36 @@ impl ArchiveExport {
             }
             None => (true, false),
         };
+        let locked = match (process.upgrade(), index) {
+            (Some(process), Some(index)) => {
+                process.archive_selection_locked(&archive, index, &entries)
+            }
+            (Some(process), None) => !process.archive_unlocked(&archive),
+            _ => true,
+        };
+        if locked && let Some(process) = process.upgrade() {
+            // The other app asks for the bytes after the drop, with no window
+            // to prompt in. Ask now; the current drag keeps the private type.
+            let archive_done = archive.clone();
+            let process_done = process.clone();
+            process.prompt_archive_password(
+                window,
+                &archive,
+                false,
+                Rc::new(move |password| {
+                    if let Some(password) = password {
+                        process_done.remember_archive_password(&archive_done, password);
+                    }
+                }),
+            );
+        }
         let export: Self = glib::Object::builder().build();
         *export.imp().spec.borrow_mut() = Some(Spec {
             paths: paths.to_vec(),
             archive,
             entries,
             over_cap,
+            locked,
             size_known,
             clipboard,
             process,
@@ -348,7 +390,7 @@ impl ArchiveExport {
             .spec
             .borrow()
             .as_ref()
-            .is_some_and(|spec| spec.size_known && spec.over_cap)
+            .is_some_and(|spec| spec.size_known && spec.over_cap && !spec.locked)
     }
 
     /// The window the status line belongs to.
@@ -482,7 +524,7 @@ fn show_status(imp: &imp::ArchiveExport, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm_core::archive::{ArchiveKind, ArchiveLimits, CreateOptions};
+    use fm_core::archive::{ArchiveKind, CreateOptions, ReadOptions};
     use std::rc::Rc;
     use std::time::{Duration, Instant};
 
@@ -525,7 +567,7 @@ mod tests {
         )
         .expect("archive");
         let index =
-            fm_core::archive::list(&archive, &ArchiveLimits::default(), &|| false).expect("index");
+            fm_core::archive::list(&archive, &ReadOptions::default(), &|| false).expect("index");
         (archive, index)
     }
 
@@ -687,8 +729,8 @@ mod tests {
     }
 
     #[test]
-    fn an_all_refused_export_fails_with_a1s_sentence() {
-        run_inner("archive_export::tests::an_all_refused_export_fails_with_a1s_sentence_inner");
+    fn a_locked_export_offers_only_the_private_type() {
+        run_inner("archive_export::tests::a_locked_export_offers_only_the_private_type_inner");
     }
 
     #[test]
@@ -874,6 +916,7 @@ mod tests {
                     outcome: ItemOutcome::Refused("secret.txt is password-protected.".to_string()),
                 },
             ],
+            ..Report::default()
         };
         let files = crate::fileops::export_outcome(&report).expect("one good copy");
         assert_eq!(
@@ -885,7 +928,7 @@ mod tests {
 
     #[test]
     #[ignore = "runs in its own process through the subprocess archive-export regression"]
-    fn an_all_refused_export_fails_with_a1s_sentence_inner() {
+    fn a_locked_export_offers_only_the_private_type_inner() {
         gtk::init().expect("the archive-export regression needs a GTK display");
         adw::init().expect("libadwaita init");
 
@@ -903,7 +946,7 @@ mod tests {
         let window = process.seed_window(encrypted.clone());
         let fileops = process.fileops().expect("fileops");
 
-        let index = fm_core::archive::list(&encrypted, &ArchiveLimits::default(), &|| false)
+        let index = fm_core::archive::list(&encrypted, &ReadOptions::default(), &|| false)
             .expect("encrypted index");
         let entry = index
             .children("")
@@ -920,9 +963,9 @@ mod tests {
             window,
         )
         .expect("refused provider");
-        let reason = write(content_of(&refused), URI_LIST, &fileops).expect_err("all refused");
-        assert!(reason.contains("password-protected"), "{reason}");
-        assert!(cache_folders().is_empty(), "a refused export left a folder");
+        let reason = write(content_of(&refused), URI_LIST, &fileops).expect_err("locked");
+        assert_eq!(reason, LOCKED);
+        assert!(cache_folders().is_empty(), "a locked export left a folder");
 
         let _ = std::fs::remove_dir_all(&scratch);
     }

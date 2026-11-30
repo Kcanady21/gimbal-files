@@ -817,6 +817,166 @@ fn present_conflict(
     dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
 }
 
+/// The line a wrong password shows under the entry.
+pub const WRONG_PASSWORD: &str = "That password didn't work.";
+
+/// The dialog's two states, independent of GTK: a first attempt, and the
+/// retry after a wrong password. Cancel is the caller's `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordPromptState {
+    pub wrong: bool,
+}
+
+impl PasswordPromptState {
+    pub fn first() -> Self {
+        Self { wrong: false }
+    }
+
+    pub fn retry() -> Self {
+        Self { wrong: true }
+    }
+
+    pub fn line(&self) -> Option<&'static str> {
+        self.wrong.then_some(WRONG_PASSWORD)
+    }
+}
+
+/// The dialog's title: the archive's own name.
+pub fn password_title(archive: &Path) -> String {
+    let name = archive
+        .file_name()
+        .unwrap_or(archive.as_os_str())
+        .to_string_lossy();
+    format!("{name} is password-protected")
+}
+
+/// Ask for an archive password. A wrong attempt closes this form and the
+/// caller opens it again with `wrong`, so the entry is selected and the line
+/// shows; Cancel, Escape or a click outside answers `None` and nothing is
+/// remembered.
+///
+/// It is a popover on the main window, like the Rename and Compress forms,
+/// not a separate modal window. (Kyle's P2bi live run: with Mango's
+/// focus-follows-mouse, a modal `gtk::Window` lost keyboard focus to the main
+/// window under the pointer; the main window ignores input while a modal is
+/// open, and the prompt could sit behind it, so neither took input. An
+/// `AdwDialog` would fall back to the same separate window in the "Desktop's
+/// title bar" mode, whose window is a plain `gtk::ApplicationWindow`.) A
+/// popover belongs to the main window's surface and holds the keyboard while
+/// it is open, in both title-bar modes.
+pub fn prompt_password(
+    ui: &Rc<WindowUi>,
+    archive: &Path,
+    wrong: bool,
+    done: Rc<dyn Fn(Option<fm_core::archive::Password>)>,
+) {
+    let Some(anchor) = prompt_anchor(ui.window()) else {
+        done(None);
+        return;
+    };
+    // Centred near the top third of the window, whatever opened the prompt
+    // (a menu, a double-click, a drag start or a job's retry).
+    let at = (
+        f64::from(anchor.width()) / 2.0,
+        f64::from(anchor.height()) / 3.0,
+    );
+    let popover = popover_at(&anchor, Some(at));
+    let title = password_title(archive);
+
+    let content = vbox(&["gl-menu"]);
+    let heading = gtk::Label::builder()
+        .label(&title)
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    heading.add_css_class("gl-menu-item");
+    let entry = gtk::PasswordEntry::new();
+    entry.set_show_peek_icon(true);
+    entry.set_placeholder_text(Some("Password"));
+    let state = if wrong {
+        PasswordPromptState::retry()
+    } else {
+        PasswordPromptState::first()
+    };
+    let error = gtk::Label::builder()
+        .label(WRONG_PASSWORD)
+        .halign(gtk::Align::Start)
+        .xalign(0.0)
+        .wrap(true)
+        .visible(state.line().is_some())
+        .build();
+    error.add_css_class("dim-label");
+
+    let buttons = hbox(&[]);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("Cancel");
+    cancel.add_css_class("gl-menu-item");
+    let unlock = gtk::Button::with_label("Unlock");
+    unlock.add_css_class("gl-menu-item");
+    buttons.append(&cancel);
+    buttons.append(&unlock);
+
+    content.append(&heading);
+    content.append(&entry);
+    content.append(&error);
+    content.append(&buttons);
+    popover.set_child(Some(&content));
+
+    ui.begin_dialog();
+    ui.set_editing(true);
+    let answered = Rc::new(std::cell::Cell::new(false));
+
+    // The first answer wins; closing the popover afterwards (or a click
+    // outside, which closes it) is then a no-op.
+    let finish = {
+        let answered = answered.clone();
+        let done = done.clone();
+        let popover = popover.clone();
+        Rc::new(move |answer: Option<fm_core::archive::Password>| {
+            if answered.replace(true) {
+                return;
+            }
+            take_down(&popover);
+            done(answer);
+        })
+    };
+
+    let unlock_finish = finish.clone();
+    let unlock_entry = entry.clone();
+    unlock.connect_clicked(move |_| {
+        let password = fm_core::archive::Password::new(unlock_entry.text().as_str());
+        unlock_finish(Some(password));
+    });
+    let enter_finish = finish.clone();
+    let enter_entry = entry.clone();
+    entry.connect_activate(move |_| {
+        let password = fm_core::archive::Password::new(enter_entry.text().as_str());
+        enter_finish(Some(password));
+    });
+    let cancel_finish = finish.clone();
+    cancel.connect_clicked(move |_| cancel_finish(None));
+
+    // Escape and a click outside close the popover through GTK; both are a
+    // Cancel. `closed` also releases the hotkey block exactly once.
+    let ui_closed = ui.clone();
+    let closed_finish = finish.clone();
+    popover.connect_closed(move |popover| {
+        ui_closed.end_dialog();
+        ui_closed.set_editing(false);
+        closed_finish(None);
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+    });
+
+    crate::popup::show_named("password prompt", &popover);
+    entry.grab_focus();
+    if wrong {
+        entry.select_region(0, -1);
+    }
+}
+
 /// The details behind a status summary: each failed item and its message.
 pub fn show_details(ui: &Rc<WindowUi>, text: &str) {
     let dialog = adw::AlertDialog::new(Some("File operation details"), Some(text));
@@ -828,6 +988,23 @@ pub fn show_details(ui: &Rc<WindowUi>, text: &str) {
     let ui_closed = ui.clone();
     dialog.connect_closed(move |_| ui_closed.end_dialog());
     dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
+/// The widget a window-wide popover hangs off: the window's own content box.
+///
+/// Not `window.child()`: on an `AdwApplicationWindow` (Gimbal's title bar)
+/// that is libadwaita's `AdwDialogHost`, whose `size_allocate` gives every
+/// child, a popover included, the whole window's size and never calls
+/// `gtk_popover_present` (libadwaita-1.9.1:src/adw-dialog-host.c:341). After
+/// the next reallocation the prompt was laid out window-wide inside its small
+/// surface, cut off on the right with its buttons out of sight (Kyle, Nov 30).
+/// A plain box allocates popovers through its layout manager
+/// (gtk-4.22.4:gtk/gtklayoutmanager.c:363).
+fn prompt_anchor(window: &gtk::ApplicationWindow) -> Option<gtk::Widget> {
+    match window.downcast_ref::<adw::ApplicationWindow>() {
+        Some(adw_window) => adw_window.content(),
+        None => window.child(),
+    }
 }
 
 fn popover_at(anchor: &gtk::Widget, at: Option<(f64, f64)>) -> gtk::Popover {
@@ -901,5 +1078,119 @@ mod tests {
             rename_prefill(Path::new("/tmp/résumé.pdf")),
             ("résumé.pdf".to_string(), 6)
         );
+    }
+
+    #[test]
+    fn the_password_dialog_names_the_archive_and_only_warns_after_a_retry() {
+        assert_eq!(
+            password_title(Path::new("/tmp/photos.zip")),
+            "photos.zip is password-protected"
+        );
+        assert_eq!(PasswordPromptState::first().line(), None);
+        assert_eq!(
+            PasswordPromptState::retry().line(),
+            Some("That password didn't work.")
+        );
+    }
+
+    /// Kyle's Nov 30 report: under Gimbal's title bar the password prompt was
+    /// cut off on the right. A real GTK process with scratch XDG dirs shows a
+    /// popover from `prompt_anchor` on both window types, reallocates the
+    /// window, and checks the popover keeps its own size.
+    #[test]
+    fn real_prompt_popover_keeps_its_size_after_a_reallocation() {
+        let scratch = std::env::temp_dir().join(format!(
+            "gimbal-p2bi-prompt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        for dir in ["config", "state", "data"] {
+            std::fs::create_dir_all(scratch.join(dir)).expect("scratch dir");
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "fileops::dialogs::tests::real_prompt_popover_keeps_its_size_after_a_reallocation_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_CONFIG_HOME", scratch.join("config"))
+            .env("XDG_STATE_HOME", scratch.join("state"))
+            .env("XDG_DATA_HOME", scratch.join("data"))
+            .output()
+            .expect("the real prompt regression");
+        let _ = std::fs::remove_dir_all(&scratch);
+        assert!(
+            output.status.success(),
+            "the real prompt regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the inner prompt regression did not run"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process through the subprocess prompt regression"]
+    fn real_prompt_popover_keeps_its_size_after_a_reallocation_inner() {
+        gtk::init().expect("the prompt regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+        let pump = |millis: u64| {
+            let context = glib::MainContext::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+            while std::time::Instant::now() < deadline {
+                while context.iteration(false) {}
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let windows: [gtk::ApplicationWindow; 2] = [
+            adw::ApplicationWindow::builder().build().upcast(),
+            gtk::ApplicationWindow::builder().build(),
+        ];
+        for window in windows {
+            let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            match window.downcast_ref::<adw::ApplicationWindow>() {
+                Some(adw_window) => adw_window.set_content(Some(&root)),
+                None => window.set_child(Some(&root)),
+            }
+            window.set_default_size(900, 600);
+            window.present();
+            pump(200);
+
+            let anchor = prompt_anchor(&window).expect("an anchor");
+            assert_eq!(anchor, root.clone().upcast::<gtk::Widget>());
+            let popover = popover_at(
+                &anchor,
+                Some((
+                    f64::from(anchor.width()) / 2.0,
+                    f64::from(anchor.height()) / 3.0,
+                )),
+            );
+            popover.set_child(Some(&gtk::PasswordEntry::new()));
+            popover.popup();
+            pump(200);
+            // What used to stretch the prompt: any later window allocation.
+            window.set_default_size(1000, 650);
+            if let Some(child) = window.child() {
+                child.queue_allocate();
+            }
+            pump(300);
+
+            let (_, natural, _, _) = popover.measure(gtk::Orientation::Horizontal, -1);
+            assert!(
+                popover.width() <= natural,
+                "{}: the popover was laid out {} wide (natural {natural}) on a {} wide window",
+                window.type_().name(),
+                popover.width(),
+                anchor.width()
+            );
+            popover.popdown();
+            popover.unparent();
+            window.destroy();
+            pump(50);
+        }
     }
 }

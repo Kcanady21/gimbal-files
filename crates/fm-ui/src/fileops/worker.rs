@@ -15,9 +15,10 @@ use fm_agent::protect;
 
 use crate::agent::JobAuthorization;
 
+use fm_core::archive::{PasswordProblem, PasswordStore};
 use fm_core::fileops::{
-    Decisions, EmptyConfirmation, ExecuteError, FileOperations, ItemOutcome, ItemResult, Plan,
-    Progress, Report, Request, SelectedConfirmation,
+    Decisions, EmptyConfirmation, ExecuteError, FileOperations, ItemOutcome, ItemResult,
+    PasswordAccess, Plan, Progress, Report, Request, SelectedConfirmation,
 };
 use gtk::gio;
 use gtk::gio::prelude::*;
@@ -81,6 +82,8 @@ pub enum WorkerEvent {
         id: u64,
         request: Request,
         message: String,
+        /// Set when the refusal is a password question rather than an error.
+        password_need: Option<PasswordProblem>,
     },
     /// The newest undo record, phrased for the background menu and its
     /// `dry-run=true` lines. `steps` lets the agent bridge refuse an undo that
@@ -120,12 +123,16 @@ pub struct Senders {
     pub control: Sender<WorkerMsg>,
 }
 
-pub fn spawn_with_pause(events: Sender<WorkerEvent>, pause: Option<PauseHook>) -> Senders {
+pub fn spawn_with_pause(
+    events: Sender<WorkerEvent>,
+    pause: Option<PauseHook>,
+    passwords: Arc<PasswordStore>,
+) -> Senders {
     let (jobs_tx, jobs_rx) = std::sync::mpsc::channel();
     let (control_tx, control_rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("gimbal-fileops".to_string())
-        .spawn(move || run(jobs_rx, control_rx, events, pause))
+        .spawn(move || run(jobs_rx, control_rx, events, pause, passwords))
         .expect("the file-operations thread starts");
     Senders {
         jobs: jobs_tx,
@@ -138,8 +145,9 @@ fn run(
     control: Receiver<WorkerMsg>,
     events: Sender<WorkerEvent>,
     pause_hook: Option<PauseHook>,
+    passwords: Arc<PasswordStore>,
 ) {
-    let mut operations = FileOperations::new();
+    let mut operations = FileOperations::with_password_store(passwords);
 
     while let Ok(WorkerMsg::Start {
         id,
@@ -163,6 +171,14 @@ fn run(
             continue;
         }
 
+        // The window's own jobs may read a password the user unlocked; an
+        // agent or CLI job never does, even if the same archive is unlocked.
+        let access = if authorization.is_some() {
+            PasswordAccess::Automation
+        } else {
+            PasswordAccess::Window
+        };
+
         // Declared request paths are resolved here, on the worker, from the
         // same authorization. This repeats the transport check for callbacks
         // and any future path that did not pass through a typed run request.
@@ -173,11 +189,12 @@ fn run(
                 id,
                 request,
                 message: error.to_string(),
+                password_need: None,
             });
             continue;
         }
 
-        let plan = operations.plan(&request);
+        let plan = operations.plan_with(&request, access);
         log_plan(id, &plan);
 
         if let Some(problem) = plan.problem() {
@@ -185,6 +202,7 @@ fn run(
                 id,
                 request,
                 message: problem.to_string(),
+                password_need: plan.password_need(),
             });
             continue;
         }
@@ -202,6 +220,7 @@ fn run(
                 id,
                 request,
                 message: error.to_string(),
+                password_need: None,
             });
             continue;
         }
@@ -316,7 +335,7 @@ fn run(
 
                 let sender = events.clone();
                 let mut last = Instant::now();
-                let result = operations.execute(
+                let result = operations.execute_with(
                     &plan,
                     &decisions,
                     &cancellable,
@@ -328,6 +347,7 @@ fn run(
                             let _ = sender.send(WorkerEvent::Progress { id, progress });
                         }
                     },
+                    access,
                 );
 
                 finish_operation(id, request, plan, result, &mut operations, &events);
@@ -364,6 +384,7 @@ fn revalidate(
             id,
             request: request.clone(),
             message: error.to_string(),
+            password_need: None,
         });
         return false;
     }
@@ -378,6 +399,7 @@ fn revalidate(
             id,
             request: request.clone(),
             message: error.to_string(),
+            password_need: None,
         });
         return false;
     }
@@ -467,6 +489,7 @@ fn finish_operation(
                 id,
                 request,
                 message: error_message(&error),
+                password_need: None,
             });
         }
     }
@@ -549,6 +572,7 @@ fn finish_cancelled(id: u64, request: Request, plan: Plan, events: &Sender<Worke
                 outcome: ItemOutcome::Cancelled,
             })
             .collect(),
+        password_need: None,
     };
     crate::log!(
         "fileops",
@@ -682,7 +706,7 @@ mod tests {
         let scratch = Scratch::new("final-guard");
         let (authorization, source, dest) = fixture(&scratch);
         let (events, received) = channel();
-        let senders = spawn_with_pause(events, None);
+        let senders = spawn_with_pause(events, None, Arc::new(PasswordStore::new()));
         let executing = Arc::new(AtomicBool::new(false));
         senders
             .jobs
@@ -743,7 +767,7 @@ mod tests {
         mutate: impl FnOnce(),
     ) {
         let (events, received) = channel();
-        let senders = spawn_with_pause(events, None);
+        let senders = spawn_with_pause(events, None, Arc::new(PasswordStore::new()));
         let executing = Arc::new(AtomicBool::new(false));
         senders
             .jobs
@@ -829,7 +853,7 @@ mod tests {
         fs::create_dir_all(&folder).expect("folder");
         let target = folder.join("empty.txt");
         let (events, received) = channel();
-        let senders = spawn_with_pause(events, None);
+        let senders = spawn_with_pause(events, None, Arc::new(PasswordStore::new()));
         let executing = Arc::new(AtomicBool::new(false));
         senders
             .jobs
@@ -882,7 +906,7 @@ mod tests {
         let scratch = Scratch::new("undo-revalidate");
         let (authorization, source, dest) = fixture(&scratch);
         let (events, received) = channel();
-        let senders = spawn_with_pause(events, None);
+        let senders = spawn_with_pause(events, None, Arc::new(PasswordStore::new()));
         // First copy for real so the same worker owns an undo record.
         let executing = Arc::new(AtomicBool::new(false));
         senders
@@ -980,7 +1004,7 @@ mod tests {
             }
         });
         let (events, received) = channel();
-        let senders = spawn_with_pause(events, Some(hook));
+        let senders = spawn_with_pause(events, Some(hook), Arc::new(PasswordStore::new()));
         let executing = Arc::new(AtomicBool::new(false));
         senders
             .jobs

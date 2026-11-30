@@ -5,18 +5,19 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipArchive, ZipReadOptions, ZipWriter};
 
 use super::create::{Item, ItemKind};
 use super::index::RawEntry;
 use super::limit::check_count;
 use super::path::{self, NameRules};
 use super::source::{self, Format, Reporter, Want};
-use super::{ArchiveError, ArchiveLimits, CompressionLevel, CreateOptions, EntryKind};
+use super::{ArchiveError, CompressionLevel, CreateOptions, EntryKind, Password, ReadOptions};
 
 pub(crate) const FORMAT: ZipFormat = ZipFormat;
 
@@ -25,14 +26,15 @@ pub(crate) struct ZipFormat;
 impl Format for ZipFormat {
     fn read_index(
         &self,
+        path: &Path,
         file: &mut File,
-        limits: &ArchiveLimits,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<RawEntry>, ArchiveError> {
         file.seek(SeekFrom::Start(0))
             .map_err(|error| ArchiveError::io("rewind the zip archive", error))?;
-        let mut archive = ZipArchive::new(file).map_err(read_error)?;
-        check_count(limits, archive.len())?;
+        let mut archive = ZipArchive::new(file).map_err(|error| read_error(path, false, error))?;
+        check_count(&options.limits, archive.len())?;
         let metadata = archive.metadata();
         let mut entries = Vec::with_capacity(archive.len());
 
@@ -40,7 +42,9 @@ impl Format for ZipFormat {
             if cancel() {
                 return Err(ArchiveError::Cancelled);
             }
-            let entry = metadata.entry(index).map_err(read_error)?;
+            let entry = metadata
+                .entry(index)
+                .map_err(|error| read_error(path, options.has_password(), error))?;
             let kind = if entry.is_dir() {
                 EntryKind::Folder
             } else if entry.is_symlink() {
@@ -50,7 +54,7 @@ impl Format for ZipFormat {
             };
             let placement = path::place(entry.name_raw(), NameRules::WindowsLike);
             let link_target = if kind == EntryKind::Symlink && !entry.encrypted() {
-                symlink_target(&mut archive, index)?
+                symlink_target(path, &mut archive, index)?
             } else {
                 None
             };
@@ -80,15 +84,19 @@ impl Format for ZipFormat {
 
     fn for_each(
         &self,
+        path: &Path,
         file: File,
         want: &Want,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
         sink: &mut dyn FnMut(u32, &mut dyn Read) -> Result<(), ArchiveError>,
     ) -> Result<(), ArchiveError> {
         if want.is_empty() {
             return Ok(());
         }
-        let mut archive = ZipArchive::new(file).map_err(read_error)?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|error| read_error(path, options.has_password(), error))?;
+        let metadata = archive.metadata();
         for index in 0..archive.len() {
             let ordinal = index as u32;
             if !want.contains(ordinal) {
@@ -97,17 +105,37 @@ impl Format for ZipFormat {
             if cancel() {
                 return Err(ArchiveError::Cancelled);
             }
-            let mut entry = archive.by_index(index).map_err(|error| {
-                if matches!(error, ZipError::UnsupportedArchive(message) if message.contains("password"))
-                {
-                    ArchiveError::Encrypted {
-                        entry: OsString::from(format!("entry {}", index + 1)),
-                    }
-                } else {
-                    read_error(error)
+            let encrypted = metadata
+                .entry(index)
+                .map_err(|error| read_error(path, options.has_password(), error))?
+                .encrypted();
+            if encrypted && !options.has_password() {
+                return Err(ArchiveError::PasswordNeeded {
+                    archive: path.to_path_buf(),
+                });
+            }
+            // A password given for a plain entry would make the crate treat
+            // the bytes as ZipCrypto, so only encrypted entries get one.
+            let password = if encrypted {
+                options.password.map(Password::as_bytes)
+            } else {
+                None
+            };
+            let mut entry = archive
+                .by_index_with_options(index, ZipReadOptions::new().password(password))
+                .map_err(|error| read_error(path, options.has_password(), error))?;
+            match sink(ordinal, &mut entry) {
+                Ok(()) => {}
+                // A ZipCrypto wrong password is not always caught by its one
+                // check byte. The entry then fails its CRC or decoder; that is
+                // a wrong password or a damaged archive, never a success.
+                Err(ArchiveError::Damaged { .. }) if encrypted && options.has_password() => {
+                    return Err(ArchiveError::WrongPassword {
+                        maybe_damaged: true,
+                    });
                 }
-            })?;
-            sink(ordinal, &mut entry)?;
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -115,11 +143,14 @@ impl Format for ZipFormat {
 
 /// Reads a zip symlink's target, which the crate stores as the entry's data.
 fn symlink_target<R: Read + Seek>(
+    path: &Path,
     archive: &mut ZipArchive<R>,
     index: usize,
 ) -> Result<Option<OsString>, ArchiveError> {
     const LIMIT: u64 = 4096;
-    let mut entry = archive.by_index(index).map_err(read_error)?;
+    let mut entry = archive
+        .by_index(index)
+        .map_err(|error| read_error(path, false, error))?;
     let mut bytes = Vec::new();
     entry
         .by_ref()
@@ -134,17 +165,18 @@ fn symlink_target<R: Read + Seek>(
     Ok(Some(OsString::from_vec(bytes)))
 }
 
-fn read_error(error: ZipError) -> ArchiveError {
+fn read_error(path: &Path, password_used: bool, error: ZipError) -> ArchiveError {
     match error {
         ZipError::Io(error) => ArchiveError::io("read the zip archive", error),
         ZipError::InvalidArchive(reason) => ArchiveError::damaged(reason),
+        ZipError::UnsupportedArchive(reason) if reason.contains("password") => {
+            password_failure(path, password_used)
+        }
         ZipError::UnsupportedArchive(reason) => ArchiveError::damaged(reason),
         ZipError::FileNotFound => {
             ArchiveError::damaged("its index names an entry its data does not hold")
         }
-        ZipError::InvalidPassword => ArchiveError::Encrypted {
-            entry: OsString::new(),
-        },
+        ZipError::InvalidPassword => password_failure(path, password_used),
         ZipError::CompressionMethodNotSupported(id) => {
             ArchiveError::damaged(format!("compression method {id} is not supported"))
         }
@@ -155,6 +187,18 @@ fn read_error(error: ZipError) -> ArchiveError {
             ArchiveError::damaged("an entry does not state its unpacked size")
         }
         other => ArchiveError::damaged(other.to_string()),
+    }
+}
+
+fn password_failure(path: &Path, password_used: bool) -> ArchiveError {
+    if password_used {
+        ArchiveError::WrongPassword {
+            maybe_damaged: false,
+        }
+    } else {
+        ArchiveError::PasswordNeeded {
+            archive: path.to_path_buf(),
+        }
     }
 }
 

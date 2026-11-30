@@ -10,9 +10,12 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use sevenz_rust2::encoder_options::AesEncoderOptions;
+use sevenz_rust2::{ArchiveEntry, ArchiveWriter, Password as SevenZPassword};
 use tar::{Builder, EntryType, Header};
-use zip::ZipWriter;
+use zip::unstable::write::FileOptionsExt;
 use zip::write::SimpleFileOptions;
+use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use super::*;
 
@@ -76,7 +79,7 @@ fn names(index: &ArchiveIndex, folder: &str) -> Vec<String> {
 
 fn index_of(path: &Path) -> ArchiveIndex {
     let cancel = || false;
-    list(path, &ArchiveLimits::default(), &cancel).expect("list the archive")
+    list(path, &ReadOptions::default(), &cancel).expect("list the archive")
 }
 
 fn extract_all(path: &Path, target: &Path) -> ExtractReport {
@@ -87,7 +90,7 @@ fn extract_all(path: &Path, target: &Path) -> ExtractReport {
         &[],
         target,
         ConflictPolicy::Skip,
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
         &mut progress,
     )
@@ -145,7 +148,7 @@ fn zip_round_trip() {
         &dest,
         "sub/b.bin",
         &mut bytes,
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
     )
     .unwrap();
@@ -347,7 +350,7 @@ fn zip_slip_entries_are_listed_and_refused() {
         &dest,
         "../evil",
         &mut bytes,
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
     )
     .unwrap_err();
@@ -382,7 +385,7 @@ fn zip_bomb_trips_the_ratio_and_leaves_nothing() {
         &[],
         &out,
         ConflictPolicy::Skip,
-        &limits,
+        &ReadOptions::new(limits),
         &cancel,
         &mut progress,
     )
@@ -412,11 +415,11 @@ fn an_encrypted_zip_is_listed_and_refused() {
         &dest,
         "secret.txt",
         &mut bytes,
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
     )
     .unwrap_err();
-    assert!(matches!(error, ArchiveError::Encrypted { .. }));
+    assert!(matches!(error, ArchiveError::PasswordNeeded { .. }));
 }
 
 #[test]
@@ -477,7 +480,7 @@ fn cancel_stops_extraction_without_a_partial_file() {
         &[],
         &out,
         ConflictPolicy::Skip,
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
         &mut progress,
     )
@@ -550,7 +553,7 @@ fn every_conflict_policy() {
             &[],
             &out,
             chosen,
-            &ArchiveLimits::default(),
+            &ReadOptions::default(),
             &cancel,
             &mut progress,
         )
@@ -593,7 +596,7 @@ fn ask_can_choose_and_cancel() {
         &[],
         &out,
         ConflictPolicy::Ask(&mut answer),
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
         &mut progress,
     )
@@ -606,7 +609,7 @@ fn ask_can_choose_and_cancel() {
         &[],
         &out,
         ConflictPolicy::Ask(&mut answer),
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
         &mut progress,
     )
@@ -634,7 +637,7 @@ fn the_entry_limit_is_enforced() {
         ..ArchiveLimits::default()
     };
     let cancel = || false;
-    let error = list(&dest, &limits, &cancel).unwrap_err();
+    let error = list(&dest, &ReadOptions::new(limits), &cancel).unwrap_err();
     assert!(matches!(error, ArchiveError::Limit { .. }));
 }
 
@@ -661,7 +664,7 @@ fn a_named_folder_extracts_only_its_contents() {
         &[OsString::from("keep")],
         &out,
         ConflictPolicy::Skip,
-        &ArchiveLimits::default(),
+        &ReadOptions::default(),
         &cancel,
         &mut progress,
     )
@@ -1024,4 +1027,299 @@ fn every_created_format_keeps_a_files_time() {
         let modified = index.entry(Path::new("dated.txt")).unwrap().modified;
         assert_eq!(modified, Some(when), "{kind:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// P2bi: password-protected zip and 7z
+// ---------------------------------------------------------------------------
+
+fn aes_zip(path: &Path, password: &str) {
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .name(b"secret.txt")
+        .compression_method(CompressionMethod::Deflated)
+        .with_aes_encryption(AesMode::Aes256, password);
+    zip.start_file_with_options(options).unwrap();
+    zip.write_all(b"the aes payload").unwrap();
+    zip.finish().unwrap();
+}
+
+fn zipcrypto_zip(path: &Path, password: &str) {
+    let file = File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .name(b"secret.txt")
+        .compression_method(CompressionMethod::Deflated)
+        .with_deprecated_encryption(password.as_bytes())
+        .unwrap();
+    zip.start_file_with_options(options).unwrap();
+    zip.write_all(b"the zipcrypto payload").unwrap();
+    zip.finish().unwrap();
+}
+
+fn encrypted_7z(path: &Path, source: &Path, password: &str, encrypt_header: bool) {
+    let file = File::create(path).unwrap();
+    let mut writer = ArchiveWriter::new(file).unwrap();
+    writer.set_encrypt_header(encrypt_header);
+    writer.set_content_methods(vec![
+        AesEncoderOptions::new(SevenZPassword::from(password)).into(),
+    ]);
+    let entry = ArchiveEntry::from_path(source, "secret.txt".to_string());
+    let mut input = File::open(source).unwrap();
+    writer.push_archive_entry(entry, Some(&mut input)).unwrap();
+    writer.finish().unwrap();
+}
+
+fn options_with(password: &Password) -> ReadOptions<'_> {
+    ReadOptions::with_password(ArchiveLimits::default(), password)
+}
+
+#[test]
+fn an_aes_zip_needs_the_right_password() {
+    let scratch = Scratch::new("aes-zip");
+    let archive = scratch.join("aes.zip");
+    aes_zip(&archive, "sentinel-p2bi");
+
+    let index = index_of(&archive);
+    let secret = index.entry(Path::new("secret.txt")).unwrap();
+    assert!(secret.encrypted);
+    assert!(index.touches_encrypted(&[]));
+
+    // No password: the entry is refused, and nothing lands.
+    let out = scratch.join("no-password");
+    let report = extract_all(&archive, &out);
+    assert_eq!(report.refused(), 1);
+    assert!(!out.join("secret.txt").exists());
+
+    let mut bytes = Vec::new();
+    let cancel = || false;
+    let error = read_entry(
+        &archive,
+        "secret.txt",
+        &mut bytes,
+        &ReadOptions::default(),
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::PasswordNeeded { .. }),
+        "{error}"
+    );
+
+    // The right password reads the bytes.
+    let password = Password::new("sentinel-p2bi");
+    let options = options_with(&password);
+    let written = read_entry(&archive, "secret.txt", &mut bytes, &options, &cancel).unwrap();
+    assert_eq!(written, 15);
+    assert_eq!(bytes, b"the aes payload");
+
+    // The wrong one is refused at the AES verifier, and leaves no file.
+    let wrong = Password::new("not-the-password");
+    let wrong_options = options_with(&wrong);
+    let mut discard = Vec::new();
+    let error = read_entry(
+        &archive,
+        "secret.txt",
+        &mut discard,
+        &wrong_options,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ArchiveError::WrongPassword {
+                maybe_damaged: false
+            }
+        ),
+        "{error}"
+    );
+    let out = scratch.join("wrong-password");
+    let mut progress = |_progress: Progress| {};
+    let error = extract(
+        &archive,
+        &[],
+        &out,
+        ConflictPolicy::Skip,
+        &wrong_options,
+        &cancel,
+        &mut progress,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::WrongPassword { .. }),
+        "{error}"
+    );
+    assert!(!out.join("secret.txt").exists());
+}
+
+#[test]
+fn a_zipcrypto_false_accept_is_a_wrong_password_not_a_success() {
+    let scratch = Scratch::new("zipcrypto-false-accept");
+    let archive = scratch.join("legacy.zip");
+    zipcrypto_zip(&archive, "sentinel-p2bi");
+    let cancel = || false;
+
+    // ZipCrypto's one check byte lets roughly one wrong password in 256 pass.
+    // Find one, then read: the entry's CRC must turn it into WrongPassword.
+    let mut false_accept = None;
+    for candidate in 0..2048 {
+        let password = Password::new(&format!("wrong-{candidate}"));
+        let options = options_with(&password);
+        let mut bytes = Vec::new();
+        if let Err(ArchiveError::WrongPassword {
+            maybe_damaged: true,
+        }) = read_entry(&archive, "secret.txt", &mut bytes, &options, &cancel)
+        {
+            false_accept = Some(password);
+            break;
+        }
+    }
+    let password = false_accept.expect("a ZipCrypto check byte accepts some wrong password");
+    let options = options_with(&password);
+    let out = scratch.join("false-accept");
+    let mut progress = |_progress: Progress| {};
+    let error = extract(
+        &archive,
+        &[],
+        &out,
+        ConflictPolicy::Skip,
+        &options,
+        &cancel,
+        &mut progress,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ArchiveError::WrongPassword {
+                maybe_damaged: true
+            }
+        ),
+        "{error}"
+    );
+    assert!(!out.join("secret.txt").exists());
+
+    // The right password still works.
+    let password = Password::new("sentinel-p2bi");
+    let options = options_with(&password);
+    let out = scratch.join("right-password");
+    let mut progress = |_progress: Progress| {};
+    let report = extract(
+        &archive,
+        &[],
+        &out,
+        ConflictPolicy::Skip,
+        &options,
+        &cancel,
+        &mut progress,
+    )
+    .unwrap();
+    assert_eq!(report.extracted(), 1);
+    assert_eq!(read(&out.join("secret.txt")), b"the zipcrypto payload");
+}
+
+#[test]
+fn a_7z_with_plain_names_lists_without_a_password() {
+    let scratch = Scratch::new("7z-plain-names");
+    let source = scratch.join("source.txt");
+    write(&source, b"the 7z payload");
+    let archive = scratch.join("plain.7z");
+    encrypted_7z(&archive, &source, "sentinel-p2bi", false);
+
+    let index = index_of(&archive);
+    assert!(index.entry(Path::new("secret.txt")).unwrap().encrypted);
+
+    let cancel = || false;
+    let mut bytes = Vec::new();
+    let error = read_entry(
+        &archive,
+        "secret.txt",
+        &mut bytes,
+        &ReadOptions::default(),
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::PasswordNeeded { .. }),
+        "{error}"
+    );
+
+    let right = Password::new("sentinel-p2bi");
+    let options = options_with(&right);
+    let written = read_entry(&archive, "secret.txt", &mut bytes, &options, &cancel).unwrap();
+    assert_eq!(written, 14);
+    assert_eq!(bytes, b"the 7z payload");
+
+    let wrong = Password::new("not-the-password");
+    let wrong_options = options_with(&wrong);
+    let mut discard = Vec::new();
+    let error = read_entry(
+        &archive,
+        "secret.txt",
+        &mut discard,
+        &wrong_options,
+        &cancel,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::WrongPassword { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_7z_with_encrypted_names_needs_a_password_to_list() {
+    let scratch = Scratch::new("7z-encrypted-names");
+    let source = scratch.join("source.txt");
+    write(&source, b"the 7z payload");
+    let archive = scratch.join("names.7z");
+    encrypted_7z(&archive, &source, "sentinel-p2bi", true);
+
+    let cancel = || false;
+    let error = list(&archive, &ReadOptions::default(), &cancel).unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::PasswordNeeded { .. }),
+        "{error}"
+    );
+
+    let wrong = Password::new("not-the-password");
+    let wrong_options = options_with(&wrong);
+    let error = list(&archive, &wrong_options, &cancel).unwrap_err();
+    assert!(
+        matches!(error, ArchiveError::WrongPassword { .. }),
+        "{error}"
+    );
+
+    let right = Password::new("sentinel-p2bi");
+    let options = options_with(&right);
+    let index = list(&archive, &options, &cancel).unwrap();
+    assert!(index.entry(Path::new("secret.txt")).unwrap().encrypted);
+    let mut bytes = Vec::new();
+    let written = read_entry(&archive, "secret.txt", &mut bytes, &options, &cancel).unwrap();
+    assert_eq!(written, 14);
+    assert_eq!(bytes, b"the 7z payload");
+}
+
+#[test]
+fn an_encrypted_entry_is_touched_through_its_folder() {
+    let scratch = Scratch::new("touch-selection");
+    let file = File::create(scratch.join("a.zip")).unwrap();
+    let mut zip = ZipWriter::new(file);
+    zip.start_file_with_options(SimpleFileOptions::default().name(b"plain.txt"))
+        .unwrap();
+    zip.write_all(b"plain").unwrap();
+    let options = SimpleFileOptions::default()
+        .name(b"docs/secret.txt")
+        .with_aes_encryption(AesMode::Aes256, "sentinel-p2bi");
+    zip.start_file_with_options(options).unwrap();
+    zip.write_all(b"secret").unwrap();
+    zip.finish().unwrap();
+
+    let index = index_of(&scratch.join("a.zip"));
+    assert!(!index.touches_encrypted(&[OsString::from("plain.txt")]));
+    assert!(index.touches_encrypted(&[OsString::from("docs")]));
+    assert!(index.touches_encrypted(&[OsString::from("docs/secret.txt")]));
+    assert!(index.touches_encrypted(&[]));
 }

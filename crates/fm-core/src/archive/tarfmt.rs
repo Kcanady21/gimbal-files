@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bzip2::read::MultiBzDecoder;
@@ -20,7 +21,7 @@ use super::index::RawEntry;
 use super::limit::check_count;
 use super::path::{self, NameRules};
 use super::source::{self, Format, Reporter, Want};
-use super::{ArchiveError, ArchiveKind, ArchiveLimits, CompressionLevel, CreateOptions, EntryKind};
+use super::{ArchiveError, ArchiveKind, CompressionLevel, CreateOptions, EntryKind, ReadOptions};
 
 pub(crate) const TAR: TarFormat = TarFormat(ArchiveKind::Tar);
 pub(crate) const TAR_GZ: TarFormat = TarFormat(ArchiveKind::TarGz);
@@ -33,8 +34,9 @@ pub(crate) struct TarFormat(ArchiveKind);
 impl Format for TarFormat {
     fn read_index(
         &self,
+        _path: &Path,
         file: &mut File,
-        limits: &ArchiveLimits,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<RawEntry>, ArchiveError> {
         let file = source::rewind_clone(file)?;
@@ -49,7 +51,7 @@ impl Format for TarFormat {
             if cancel() {
                 return Err(ArchiveError::Cancelled);
             }
-            check_count(limits, ordinal + 1)?;
+            check_count(&options.limits, ordinal + 1)?;
             let mut entry = entry.map_err(|error| read_error(error, cancel))?;
 
             let stored = entry.path_bytes().into_owned();
@@ -94,8 +96,10 @@ impl Format for TarFormat {
 
     fn for_each(
         &self,
+        _path: &Path,
         file: File,
         want: &Want,
+        _options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
         sink: &mut dyn FnMut(u32, &mut dyn Read) -> Result<(), ArchiveError>,
     ) -> Result<(), ArchiveError> {

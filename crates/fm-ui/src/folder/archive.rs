@@ -103,6 +103,16 @@ impl Cache {
     }
 }
 
+/// Whether a selection must ask for the archive's password before a job.
+/// `unlocked` is the in-memory store's answer for this exact file.
+pub fn locked_selection(
+    unlocked: bool,
+    index: &ArchiveIndex,
+    entries: &[std::ffi::OsString],
+) -> bool {
+    !unlocked && index.touches_encrypted(entries)
+}
+
 /// The sentence A2 shows beside an entry whose stored path is unsafe, whose
 /// bytes are encrypted, or whose compression method A1 cannot read.
 pub fn warning(entry: &Entry) -> Option<String> {
@@ -233,7 +243,7 @@ pub fn entry_facts(index: &ArchiveIndex, archive: &Path, entry: &Entry) -> Archi
     let archive_name = properties::display_name(archive);
     let mut notes = Vec::new();
     if entry.encrypted {
-        notes.push("Encrypted: extracting needs a password.".to_string());
+        notes.push("Encrypted: you'll be asked for the password.".to_string());
     }
     if let Some(warning) = warning(entry) {
         // `warning` puts encryption first; the note above already says it.
@@ -457,7 +467,7 @@ pub fn route(command: &str) -> Route {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm_core::archive::{ArchiveKind, ArchiveLimits, CreateOptions, create};
+    use fm_core::archive::{ArchiveKind, CreateOptions, ReadOptions, create};
     use fm_core::command::COMMANDS;
     use std::ffi::OsString;
 
@@ -492,7 +502,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        let index = fm_core::archive::list(&dest, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&dest, &ReadOptions::default(), &|| false).unwrap();
         let entry = index.entry(Path::new(name)).unwrap().clone();
         let _ = std::fs::remove_dir_all(&root);
         entry
@@ -511,7 +521,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        Arc::new(fm_core::archive::list(&dest, &ArchiveLimits::default(), &|| false).unwrap())
+        Arc::new(fm_core::archive::list(&dest, &ReadOptions::default(), &|| false).unwrap())
     }
 
     fn properties_zip(name: &str) -> (PathBuf, PathBuf, ArchiveIndex) {
@@ -538,7 +548,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&zip, &ReadOptions::default(), &|| false).unwrap();
         (root, zip, index)
     }
 
@@ -593,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn an_encrypted_entry_says_extracting_needs_a_password_once() {
+    fn an_encrypted_entry_says_a_password_will_be_asked_for() {
         let root = scratch("facts-encrypted");
         let path = root.join("enc.zip");
         std::fs::write(
@@ -601,7 +611,7 @@ mod tests {
             include_bytes!("../../../fm-core/src/archive/fixtures/enc.zip"),
         )
         .unwrap();
-        let index = fm_core::archive::list(&path, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&path, &ReadOptions::default(), &|| false).unwrap();
         let entry = index
             .children("")
             .iter()
@@ -611,7 +621,7 @@ mod tests {
         assert!(
             facts
                 .notes
-                .contains(&"Encrypted: extracting needs a password.".to_string())
+                .contains(&"Encrypted: you'll be asked for the password.".to_string())
         );
         assert!(
             !facts
@@ -639,7 +649,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&zip, &ReadOptions::default(), &|| false).unwrap();
         let entry = index
             .entry(Path::new("one"))
             .expect("the synthesised parent");
@@ -685,7 +695,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        let index = fm_core::archive::list(&tar, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&tar, &ReadOptions::default(), &|| false).unwrap();
         let entry = index.entry(Path::new("docs")).unwrap();
         let facts = entry_facts(&index, &tar, entry);
         assert!(facts.packed_text.is_none());
@@ -815,7 +825,7 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&zip, &ReadOptions::default(), &|| false).unwrap();
 
         let synthesised = index.entry(Path::new("one")).expect("a synthesised parent");
         assert!(synthesised.synthesised);
@@ -844,8 +854,7 @@ mod tests {
             include_bytes!("../../../fm-core/src/archive/fixtures/enc.zip"),
         )
         .unwrap();
-        let index =
-            fm_core::archive::list(&encrypted, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = fm_core::archive::list(&encrypted, &ReadOptions::default(), &|| false).unwrap();
         let entry = index
             .children("")
             .iter()
@@ -861,6 +870,21 @@ mod tests {
             info.attribute_string("gimbal::archive-entry").as_deref(),
             Some(entry.path.to_string_lossy().as_ref())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_encrypted_selection_is_locked_until_the_window_unlocks_it() {
+        let root = scratch("locked-selection");
+        let encrypted = root.join("enc.zip");
+        std::fs::write(
+            &encrypted,
+            include_bytes!("../../../fm-core/src/archive/fixtures/enc.zip"),
+        )
+        .unwrap();
+        let index = fm_core::archive::list(&encrypted, &ReadOptions::default(), &|| false).unwrap();
+        assert!(locked_selection(false, &index, &[]));
+        assert!(!locked_selection(true, &index, &[]));
         let _ = std::fs::remove_dir_all(&root);
     }
 

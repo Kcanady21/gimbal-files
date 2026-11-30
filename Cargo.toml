@@ -31,10 +31,13 @@ minisign-verify = "=0.3.0"
 # off and fm-core switches on only what it uses: zip's own `deflate` default
 # brings zopfli and zlib-rs, and sevenz-rust2's default brings the C bzip2.
 # lzma-rust2 serves both 7z (sevenz-rust2's own LZMA crate) and tar.xz.
-# zip reads its dates without the `time` feature, and 7z encryption is visible
-# from the archive's coder IDs, so neither `zip/time` nor `sevenz-rust2/aes256`
-# is on: Gimbal never decrypts (a later brief).
-zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+# zip reads its dates without the `time` feature. P2bi adds `aes-crypto` for
+# WinZip AES (aes, hmac, pbkdf2, sha1 and getrandom/std); ZipCrypto needs no
+# feature. `zeroize` is Gimbal's own dependency for the password type; zip
+# already clears its key buffers unconditionally, so its `zeroize` feature
+# (an empty marker) stays off.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2", "aes-crypto"] }
+zeroize = "=1.9.1"
 tar = { version = "=0.4.46", default-features = false }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std", "xz", "encoder"] }
@@ -43,7 +46,9 @@ lzma-rust2 = { version = "=0.26.0", default-features = false, features = ["std",
 # Replaced the unmaintained bzip2-rs 0.1.2 in review (Kyle, Nov 29).
 bzip2 = "=0.6.1"
 ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
-sevenz-rust2 = { version = "=0.27.0", default-features = false, features = ["compress"] }
+# P2bi adds `aes256` (aes, cbc, getrandom and sha2, already in the tree) so a
+# password-protected 7z, including one with an encrypted header, can be read.
+sevenz-rust2 = { version = "=0.27.0", default-features = false, features = ["compress", "aes256"] }
 fm-core = { path = "crates/fm-core" }
 fm-ui = { path = "crates/fm-ui" }
 fm-agent = { path = "crates/fm-agent" }

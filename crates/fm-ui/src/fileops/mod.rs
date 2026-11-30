@@ -148,7 +148,7 @@ impl FileOps {
             });
         }
         let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let senders = worker::spawn_with_pause(event_tx, pause);
+        let senders = worker::spawn_with_pause(event_tx, pause, process.archive_passwords());
         let baobab = menu::find_on_path("baobab", std::env::var_os("PATH").as_deref()).is_some();
         Rc::new(Self {
             jobs: senders.jobs,
@@ -591,7 +591,23 @@ impl FileOps {
                         process.archive_opened(current.window, &request, &copy);
                     }
                 }
-                if matches!(request, Request::ExportArchiveEntries { .. }) {
+                if let Some(need) = report.password_need()
+                    && current.authorization.is_none()
+                {
+                    let export_done = if matches!(request, Request::ExportArchiveEntries { .. }) {
+                        self.export_done.borrow_mut().remove(&id)
+                    } else {
+                        None
+                    };
+                    self.prompt_password(
+                        current.window,
+                        id,
+                        &request,
+                        need,
+                        current.clear_clipboard,
+                        export_done,
+                    );
+                } else if matches!(request, Request::ExportArchiveEntries { .. }) {
                     self.resolve_export(id, export_outcome(&report));
                 }
                 self.start_next();
@@ -600,6 +616,7 @@ impl FileOps {
                 id,
                 request,
                 message,
+                password_need,
             } => {
                 let current = {
                     let mut slot = self.current.borrow_mut();
@@ -619,7 +636,23 @@ impl FileOps {
                 if let Some(process) = self.process.borrow().upgrade() {
                     process.fileop_refused(current.window, id, &request, &message);
                 }
-                if matches!(request, Request::ExportArchiveEntries { .. }) {
+                if let Some(need) = password_need
+                    && current.authorization.is_none()
+                {
+                    let export_done = if matches!(request, Request::ExportArchiveEntries { .. }) {
+                        self.export_done.borrow_mut().remove(&id)
+                    } else {
+                        None
+                    };
+                    self.prompt_password(
+                        current.window,
+                        id,
+                        &request,
+                        need,
+                        current.clear_clipboard,
+                        export_done,
+                    );
+                } else if matches!(request, Request::ExportArchiveEntries { .. }) {
                     self.resolve_export(id, Err(message.clone()));
                 }
                 self.start_next();
@@ -663,6 +696,68 @@ impl FileOps {
         if let Some(job) = next {
             self.start(job);
         }
+    }
+
+    /// Ask for the archive's password, then run the same request again. A wrong
+    /// password is forgotten first, so the dialog is not skipped by the old one.
+    fn prompt_password(
+        self: &Rc<Self>,
+        window: WindowId,
+        id: u64,
+        request: &Request,
+        need: fm_core::archive::PasswordProblem,
+        clear_clipboard: bool,
+        export_done: Option<ExportDone>,
+    ) {
+        let Some(archive) = archive_of(request) else {
+            if let Some(done) = export_done {
+                done(Err(cancel_message(request)));
+            }
+            return;
+        };
+        let Some(process) = self.process.borrow().upgrade() else {
+            if let Some(done) = export_done {
+                done(Err(cancel_message(request)));
+            }
+            return;
+        };
+        let wrong = matches!(need, fm_core::archive::PasswordProblem::Wrong { .. });
+        if wrong {
+            process.forget_archive_password(&archive);
+        }
+        let fileops = self.clone();
+        let process_done = process.clone();
+        let archive_done = archive.clone();
+        let request_done = request.clone();
+        let export_done = RefCell::new(export_done);
+        process.prompt_archive_password(
+            window,
+            &archive,
+            wrong,
+            Rc::new(move |password| match password {
+                Some(password) => {
+                    process_done.remember_archive_password(&archive_done, password);
+                    let new_id =
+                        fileops.submit(window, request_done.clone(), clear_clipboard, None);
+                    if let Some(done) = export_done.borrow_mut().take() {
+                        fileops.export_done.borrow_mut().insert(new_id, done);
+                    }
+                    crate::log!(
+                        "fileops",
+                        "password accepted for {}; job {new_id} queued",
+                        archive_done.display()
+                    );
+                }
+                None => {
+                    let message = cancel_message(&request_done);
+                    if let Some(done) = export_done.borrow_mut().take() {
+                        done(Err(message));
+                    } else {
+                        process_done.fileop_refused(window, id, &request_done, &message);
+                    }
+                }
+            }),
+        );
     }
 
     /// Hand one export job's result to the content provider that asked for it.
@@ -909,6 +1004,24 @@ pub(crate) fn export_outcome(report: &Report) -> Result<ExportFiles, String> {
 /// Select and scroll to what a job just wrote, but only when the job's window
 /// still shows the folder it landed in. If the user navigated away, leave the
 /// new selection and scroll position alone.
+/// The archive a request reads from, for the password dialog.
+fn archive_of(request: &Request) -> Option<PathBuf> {
+    match request {
+        Request::Extract { archive, .. }
+        | Request::OpenArchiveEntry { archive, .. }
+        | Request::ExportArchiveEntries { archive, .. } => Some(archive.clone()),
+        _ => None,
+    }
+}
+
+/// What the status line says when the password dialog is cancelled.
+fn cancel_message(request: &Request) -> String {
+    match request {
+        Request::OpenArchiveEntry { .. } => "Opening cancelled.".to_string(),
+        _ => "Extraction cancelled.".to_string(),
+    }
+}
+
 fn reveal_created(
     process: &Rc<Process>,
     window: WindowId,

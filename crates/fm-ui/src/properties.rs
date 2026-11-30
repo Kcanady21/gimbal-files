@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use fm_core::admin::{Scope, gfile};
-use fm_core::archive::{ArchiveIndex, ArchiveLimits};
+use fm_core::archive::{ArchiveIndex, ReadOptions};
 use fm_core::folder_size::{
     DirReader, EntryKind, EntryMeta, NativeSource, RootIdentity, RootProbe, RootState, ScanPolicy,
     ScanResult, ScanSource, SystemClock, probe_native, scan_with_root,
@@ -530,6 +530,9 @@ fn start_archive_index(
 ) {
     let archive = request.archive().to_path_buf();
     let cache = ui.process_upgrade().map(|process| process.archive_cache());
+    let password = ui
+        .process_upgrade()
+        .and_then(|process| process.archive_password(&archive));
     let cancel = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = std::sync::mpsc::channel();
     let thread_cancel = cancel.clone();
@@ -537,10 +540,14 @@ fn start_archive_index(
     let spawned = std::thread::Builder::new()
         .name("properties-archive".to_string())
         .spawn(move || {
-            let result =
-                fm_core::archive::list(&thread_archive, &ArchiveLimits::default(), &|| {
-                    thread_cancel.load(Ordering::Relaxed)
-                });
+            let limits = fm_core::archive::ArchiveLimits::default();
+            let options = password.as_ref().map_or_else(
+                || ReadOptions::new(limits),
+                |password| ReadOptions::with_password(limits, password),
+            );
+            let result = fm_core::archive::list(&thread_archive, &options, &|| {
+                thread_cancel.load(Ordering::Relaxed)
+            });
             let _ = sender.send(result);
         });
     if spawned.is_err() {
@@ -1320,7 +1327,7 @@ fn io_error(error: glib::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm_core::archive::{ArchiveKind, ArchiveLimits, CreateOptions, create, list};
+    use fm_core::archive::{ArchiveKind, CreateOptions, ReadOptions, create, list};
 
     fn scratch(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -1441,7 +1448,7 @@ mod tests {
             &mut |_| {},
         )
         .expect("scratch zip");
-        let index = list(&zip, &ArchiveLimits::default(), &|| false).expect("index");
+        let index = list(&zip, &ReadOptions::default(), &|| false).expect("index");
 
         let parent = gtk::Window::new();
         parent.set_default_size(800, 600);

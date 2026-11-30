@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::index::RawEntry;
 use super::limit::Budget;
 use super::{
-    ArchiveError, ArchiveKind, ArchiveLimits, Entry, EntryKind, PROGRESS_INTERVAL_MS, Progress,
+    ArchiveError, ArchiveKind, Entry, EntryKind, PROGRESS_INTERVAL_MS, Progress, ReadOptions,
     quoted,
 };
 
@@ -20,8 +20,9 @@ pub(crate) trait Format {
     /// format needs to reach its headers.
     fn read_index(
         &self,
+        path: &Path,
         file: &mut File,
-        limits: &ArchiveLimits,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<RawEntry>, ArchiveError>;
 
@@ -29,8 +30,10 @@ pub(crate) trait Format {
     /// `sink` gets the entry's ordinal and a reader over its unpacked bytes.
     fn for_each(
         &self,
+        path: &Path,
         file: File,
         want: &Want,
+        options: &ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
         sink: &mut dyn FnMut(u32, &mut dyn Read) -> Result<(), ArchiveError>,
     ) -> Result<(), ArchiveError>;
@@ -93,8 +96,13 @@ pub(crate) fn format_for(kind: ArchiveKind) -> &'static dyn Format {
     }
 }
 
-/// Refuses an entry whose data Gimbal will not read.
-pub(crate) fn check_readable(entry: &Entry) -> Result<(), ArchiveError> {
+/// Refuses an entry whose data Gimbal will not read, or cannot read without
+/// a password.
+pub(crate) fn check_readable(
+    entry: &Entry,
+    archive: &Path,
+    options: &ReadOptions<'_>,
+) -> Result<(), ArchiveError> {
     if entry.unsafe_path {
         return Err(ArchiveError::UnsafeEntry {
             entry: entry.path.clone(),
@@ -105,9 +113,9 @@ pub(crate) fn check_readable(entry: &Entry) -> Result<(), ArchiveError> {
             entry: entry.path.clone(),
         });
     }
-    if entry.encrypted {
-        return Err(ArchiveError::Encrypted {
-            entry: entry.path.clone(),
+    if entry.encrypted && !options.has_password() {
+        return Err(ArchiveError::PasswordNeeded {
+            archive: archive.to_path_buf(),
         });
     }
     if let Some(method) = &entry.unsupported {

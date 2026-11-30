@@ -19,7 +19,7 @@ use gtk::glib;
 use gtk::graphene;
 use gtk::prelude::*;
 
-use fm_core::archive::{ArchiveIndex, ArchiveLimits, Entry};
+use fm_core::archive::{ArchiveIndex, Entry, ReadOptions};
 use fm_core::config::{SortBy, SortOrder, SortRule, ViewMode};
 use fm_core::folder_size::RootIdentity;
 use fm_core::preview::{self as core_preview, FileRevision};
@@ -263,6 +263,13 @@ struct ArchiveView {
     index: Option<Arc<ArchiveIndex>>,
 }
 
+/// Why an archive could not be listed. A 7z whose names are encrypted is the
+/// only case a password can fix, so it gets its own arm.
+enum ArchiveLoadError {
+    Password { wrong: bool },
+    Other(String),
+}
+
 /// One `archive::list` running on a worker thread. The generation makes a
 /// result from a folder the user already left harmless.
 struct ArchiveWorker {
@@ -272,7 +279,7 @@ struct ArchiveWorker {
     receiver: Receiver<(
         u64,
         folder_archive::CacheKey,
-        Result<Arc<ArchiveIndex>, String>,
+        Result<Arc<ArchiveIndex>, ArchiveLoadError>,
     )>,
 }
 
@@ -1844,14 +1851,30 @@ impl FolderView {
         let flag = cancel.clone();
         let path = archive.to_path_buf();
         let thread_key = key.clone();
+        let password = self
+            .process
+            .upgrade()
+            .and_then(|process| process.archive_password(archive));
         let spawned = std::thread::Builder::new()
             .name("gimbal-archive-list".to_string())
             .spawn(move || {
-                let result = fm_core::archive::list(&path, &ArchiveLimits::default(), &|| {
-                    flag.load(Ordering::Relaxed)
-                })
-                .map(Arc::new)
-                .map_err(|error| error.to_string());
+                let limits = fm_core::archive::ArchiveLimits::default();
+                let options = password.as_ref().map_or_else(
+                    || ReadOptions::new(limits),
+                    |password| ReadOptions::with_password(limits, password),
+                );
+                let result =
+                    fm_core::archive::list(&path, &options, &|| flag.load(Ordering::Relaxed))
+                        .map(Arc::new)
+                        .map_err(|error| match error {
+                            fm_core::archive::ArchiveError::PasswordNeeded { .. } => {
+                                ArchiveLoadError::Password { wrong: false }
+                            }
+                            fm_core::archive::ArchiveError::WrongPassword { .. } => {
+                                ArchiveLoadError::Password { wrong: true }
+                            }
+                            other => ArchiveLoadError::Other(other.to_string()),
+                        });
                 let _ = sender.send((generation, thread_key, result));
             });
         if let Err(error) = spawned {
@@ -1900,7 +1923,9 @@ impl FolderView {
                 Err(TryRecvError::Disconnected) => Some((
                     worker.generation,
                     worker.key.clone(),
-                    Err("the archive reading thread stopped".to_string()),
+                    Err(ArchiveLoadError::Other(
+                        "the archive reading thread stopped".to_string(),
+                    )),
                 )),
             }
         };
@@ -1928,7 +1953,7 @@ impl FolderView {
     fn apply_archive_index(
         &self,
         key: folder_archive::CacheKey,
-        result: Result<Arc<ArchiveIndex>, String>,
+        result: Result<Arc<ArchiveIndex>, ArchiveLoadError>,
     ) {
         match result {
             Ok(index) => {
@@ -1984,7 +2009,42 @@ impl FolderView {
                 self.update_status();
                 self.restore_scroll();
             }
-            Err(message) => self.show_error(&message),
+            Err(ArchiveLoadError::Other(message)) => self.show_error(&message),
+            Err(ArchiveLoadError::Password { wrong }) => {
+                let Some(process) = self.process.upgrade() else {
+                    return;
+                };
+                let archive = key.path.clone();
+                let archive_done = archive.clone();
+                if wrong {
+                    process.forget_archive_password(&archive);
+                }
+                let weak = self.me.borrow().clone();
+                let window = self.window;
+                let done = process.clone();
+                process.prompt_archive_password(
+                    window,
+                    &archive,
+                    wrong,
+                    Rc::new(move |password| match password {
+                        Some(password) => {
+                            done.remember_archive_password(&archive_done, password);
+                            if let Some(view) = weak.upgrade() {
+                                view.start_archive_load(&archive_done);
+                            }
+                        }
+                        None => {
+                            // Back where the user was: the folder that holds
+                            // the archive, not a second prompt.
+                            let parent = archive_done
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| PathBuf::from("/"));
+                            done.nav_go_path(window, parent);
+                        }
+                    }),
+                );
+            }
         }
     }
 
@@ -5222,7 +5282,7 @@ mod tests {
         // A drag out of an archive now offers `text/uri-list` under the cap,
         // so another application can take the copies the provider makes. It
         // still offers Gimbal's private type and value for a drop back inside.
-        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false)
+        let index = fm_core::archive::list(&zip, &ReadOptions::default(), &|| false)
             .expect("the zip's index");
         let export = crate::archive_export::ArchiveExport::new(
             zip.clone(),

@@ -69,7 +69,7 @@ pub fn archive_totals(index: &ArchiveIndex) -> Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive::{ArchiveKind, ArchiveLimits, CreateOptions, create, list};
+    use crate::archive::{ArchiveKind, CreateOptions, ReadOptions, create, list};
 
     fn scratch(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
@@ -122,7 +122,7 @@ mod tests {
             ArchiveKind::Zip,
             &[source.join("docs"), source.join("root.txt")],
         );
-        let index = list(&archive, &ArchiveLimits::default(), &|| false).expect("index");
+        let index = list(&archive, &ReadOptions::default(), &|| false).expect("index");
 
         let docs = folder_totals(&index, "docs");
         assert_eq!(docs.bytes, 15);
@@ -147,7 +147,7 @@ mod tests {
         let root = scratch("tar");
         let source = names_source(&root);
         let archive = build_kind(&root, &source, ArchiveKind::TarGz, &[source.join("docs")]);
-        let index = list(&archive, &ArchiveLimits::default(), &|| false).expect("index");
+        let index = list(&archive, &ReadOptions::default(), &|| false).expect("index");
         let docs = folder_totals(&index, "docs");
         assert_eq!(docs.bytes, 15);
         assert_eq!(docs.packed, None);
@@ -161,7 +161,7 @@ mod tests {
         let source = root.join("source");
         std::fs::create_dir_all(source.join("docs/deep")).expect("folders");
         let archive = build_kind(&root, &source, ArchiveKind::Zip, &[source.join("docs")]);
-        let index = list(&archive, &ArchiveLimits::default(), &|| false).expect("index");
+        let index = list(&archive, &ReadOptions::default(), &|| false).expect("index");
         let docs = folder_totals(&index, "docs");
         assert_eq!(docs.files, 0);
         assert_eq!(docs.folders, 1);
@@ -174,7 +174,7 @@ mod tests {
         let root = scratch("encrypted");
         let encrypted = root.join("enc.zip");
         std::fs::write(&encrypted, include_bytes!("fixtures/enc.zip")).expect("fixture");
-        let index = list(&encrypted, &ArchiveLimits::default(), &|| false).expect("index");
+        let index = list(&encrypted, &ReadOptions::default(), &|| false).expect("index");
         assert!(archive_totals(&index).encrypted >= 1);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -22,13 +22,17 @@
 //!   listed and skipped.
 //! - [`ArchiveLimits`] bound the entry count, the bytes unpacked and the
 //!   compression ratio of one operation, which is what stops a "zip bomb".
-//! - An encrypted entry is listed and refused. Gimbal never decrypts.
+//! - An encrypted entry is listed, and read only with a password supplied
+//!   through [`ReadOptions`]. Without one it is refused with
+//!   [`ArchiveError::PasswordNeeded`]; a wrong one is
+//!   [`ArchiveError::WrongPassword`].
 
 mod create;
 mod detect;
 mod extract;
 mod index;
 mod limit;
+mod password;
 mod path;
 mod sevenzfmt;
 mod source;
@@ -54,6 +58,7 @@ pub use extract::{
     ConflictChoice, ConflictPolicy, ExtractReport, ItemOutcome, Outcome, SkipReason, extract,
     extract_from_index, extract_one, extract_one_from_index,
 };
+pub use password::{ArchiveKey, Password, PasswordProblem, PasswordStore, ReadOptions};
 use source::{Pump, Want};
 pub use stats::{Totals, archive_totals, folder_totals};
 
@@ -108,7 +113,8 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
     /// The Unix permission bits where the archive has them.
     pub unix_mode: Option<u32>,
-    /// The entry's data is encrypted. It can be listed but not read.
+    /// The entry's data is encrypted. It can be listed but needs a password
+    /// to be read.
     pub encrypted: bool,
     /// The stored name would not stay inside the target folder.
     pub unsafe_path: bool,
@@ -133,12 +139,15 @@ impl Entry {
         self.kind == EntryKind::Folder
     }
 
-    /// Whether [`extract`] would write this entry's data.
+    /// Whether [`extract`] would write this entry's data with no password.
     pub fn is_readable_file(&self) -> bool {
-        self.kind == EntryKind::File
-            && !self.unsafe_path
-            && !self.encrypted
-            && self.unsupported.is_none()
+        self.is_file_data() && !self.encrypted
+    }
+
+    /// Whether this entry holds file data at all (it is a safe file with a
+    /// method Gimbal reads), whether or not it is encrypted.
+    pub fn is_file_data(&self) -> bool {
+        self.kind == EntryKind::File && !self.unsafe_path && self.unsupported.is_none()
     }
 }
 
@@ -210,8 +219,13 @@ pub enum ArchiveError {
         entry: Option<OsString>,
         reason: String,
     },
-    /// An entry, or the whole archive when `entry` is empty, is encrypted.
-    Encrypted { entry: OsString },
+    /// The archive, or one of its entries, is encrypted and this read had no
+    /// password. `archive` is the file the user can unlock in the window.
+    PasswordNeeded { archive: PathBuf },
+    /// A password was supplied but it did not work. For ZipCrypto and 7z the
+    /// same failure can mean the archive is damaged, because neither format
+    /// carries a strong verifier.
+    WrongPassword { maybe_damaged: bool },
     /// The entry's stored name would write outside the target folder.
     UnsafeEntry { entry: OsString },
     /// No entry of the archive has this path.
@@ -253,6 +267,17 @@ impl ArchiveError {
             source: Arc::new(source),
         }
     }
+
+    /// Why this error should open the password dialog, when it should.
+    pub fn password_problem(&self) -> Option<PasswordProblem> {
+        match self {
+            ArchiveError::PasswordNeeded { .. } => Some(PasswordProblem::Needed),
+            ArchiveError::WrongPassword { maybe_damaged } => Some(PasswordProblem::Wrong {
+                maybe_damaged: *maybe_damaged,
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ArchiveError {
@@ -273,12 +298,16 @@ impl fmt::Display for ArchiveError {
             } => {
                 write!(f, "This archive is damaged ({reason}).")
             }
-            ArchiveError::Encrypted { entry } if entry.is_empty() => {
-                f.write_str("This archive is password-protected.")
+            ArchiveError::PasswordNeeded { archive } => {
+                let name = archive.file_name().unwrap_or_else(|| archive.as_os_str());
+                write!(f, "{} is password-protected.", quoted(name))
             }
-            ArchiveError::Encrypted { entry } => {
-                write!(f, "{} is password-protected.", quoted(entry))
-            }
+            ArchiveError::WrongPassword {
+                maybe_damaged: true,
+            } => f.write_str("That password didn't work, or the archive is damaged."),
+            ArchiveError::WrongPassword {
+                maybe_damaged: false,
+            } => f.write_str("That password didn't work."),
             ArchiveError::UnsafeEntry { entry } => write!(
                 f,
                 "{} is stored with a path outside the archive, so Gimbal did not extract it.",
@@ -349,32 +378,33 @@ pub(crate) fn quoted(text: &OsStr) -> String {
 ///
 /// The kind comes from the file's own first bytes and name, through
 /// [`ArchiveKind::detect`]. Nothing is unpacked. A folder the archive never
-/// lists is added for every entry that needs one.
+/// lists is added for every entry that needs one. A 7z whose file names are
+/// encrypted needs `options.password`; a zip never does.
 pub fn list(
     path: &Path,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<ArchiveIndex, ArchiveError> {
     let mut file = source::open(path)?;
     let kind = source::kind_of(path, &mut file)?;
-    let raw = source::format_for(kind).read_index(&mut file, limits, cancel)?;
+    let raw = source::format_for(kind).read_index(path, &mut file, options, cancel)?;
     Ok(ArchiveIndex::build(kind, raw))
 }
 
 /// Streams the bytes of one file inside `path` to `sink`, and returns how
 /// many were written.
 ///
-/// `limits` apply to the entry. An encrypted, unsafe or non-file entry is an
-/// error and nothing is written.
+/// `options.limits` apply to the entry. An encrypted entry without a password,
+/// an unsafe entry or a non-file entry is an error and nothing is written.
 pub fn read_entry(
     path: &Path,
     entry_path: impl AsRef<Path>,
     sink: &mut dyn io::Write,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, ArchiveError> {
-    let index = list(path, limits, cancel)?;
-    read_entry_from_index(path, &index, entry_path, sink, limits, cancel)
+    let index = list(path, options, cancel)?;
+    read_entry_from_index(path, &index, entry_path, sink, options, cancel)
 }
 
 /// [`read_entry`] with an index the caller already read from `path`; see
@@ -384,7 +414,7 @@ pub fn read_entry_from_index(
     index: &ArchiveIndex,
     entry_path: impl AsRef<Path>,
     sink: &mut dyn io::Write,
-    limits: &ArchiveLimits,
+    options: &ReadOptions<'_>,
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64, ArchiveError> {
     let entry = index
@@ -393,19 +423,21 @@ pub fn read_entry_from_index(
             entry: entry_path.as_ref().as_os_str().to_os_string(),
         })?
         .clone();
-    source::check_readable(&entry)?;
+    source::check_readable(&entry, path, options)?;
 
     let file = source::open(path)?;
     let archive_bytes = source::len_of(&file)?;
-    let mut budget = limit::Budget::new(limits, archive_bytes);
+    let mut budget = limit::Budget::new(&options.limits, archive_bytes);
     budget.check_entry(&entry)?;
     budget.admit(entry.size)?;
 
     let mut pump = Pump::new(cancel, &mut budget, None);
     let mut written = None;
     source::format_for(index.kind()).for_each(
+        path,
         file,
         &Want::one(entry.ordinal),
+        options,
         cancel,
         &mut |_ordinal, reader| {
             written = Some(pump.transfer(reader, Some(&mut *sink), &entry)?);

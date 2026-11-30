@@ -514,6 +514,7 @@ mod tests {
     fn report(outcomes: &[ItemOutcome]) -> Report {
         Report {
             cancelled: outcomes.contains(&ItemOutcome::Cancelled),
+            password_need: None,
             items: outcomes
                 .iter()
                 .enumerate()
@@ -734,6 +735,7 @@ mod tests {
         };
         let made = Report {
             cancelled: false,
+            password_need: None,
             items: vec![ItemResult {
                 action: Action::NewFolder,
                 source: std::path::PathBuf::from("/tmp"),
@@ -751,6 +753,7 @@ mod tests {
         };
         let made = Report {
             cancelled: false,
+            password_need: None,
             items: vec![ItemResult {
                 action: Action::NewFile,
                 source: std::path::PathBuf::from("/tmp"),
@@ -776,6 +779,7 @@ mod tests {
         };
         let report = Report {
             cancelled: false,
+            password_need: None,
             items: vec![
                 ItemResult {
                     action: Action::Compress,
@@ -827,6 +831,7 @@ mod tests {
         let identity = fm_core::fileops::TrashIdentity::new(uri, None, None, None);
         let empty_report = Report {
             cancelled: true,
+            password_need: None,
             items: vec![
                 ItemResult {
                     action: Action::Empty,

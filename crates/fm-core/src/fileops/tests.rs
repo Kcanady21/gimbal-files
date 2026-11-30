@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glib::translate::IntoGlib;
+use zip::write::SimpleFileOptions;
+use zip::{AesMode, CompressionMethod, ZipWriter};
 
 use super::*;
 use crate::command::{Caller, Invocation, Registry};
@@ -1296,7 +1298,7 @@ fn request_mapping_refuses_unfilled_context_paths() {
 
 #[test]
 fn compress_writes_archives_that_a1_lists_back() {
-    use crate::archive::{ArchiveKind, ArchiveLimits, list};
+    use crate::archive::{ArchiveKind, list};
     let scratch = Scratch::new("compress-run");
     let base = scratch.join("photos");
     fs::create_dir_all(base.join("sub")).unwrap();
@@ -1329,7 +1331,7 @@ fn compress_writes_archives_that_a1_lists_back() {
 
         let dest = base.join(name);
         assert_eq!(report.items[0].target.as_deref(), Some(dest.as_path()));
-        let index = list(&dest, &ArchiveLimits::default(), &|| false).unwrap();
+        let index = list(&dest, &crate::archive::ReadOptions::default(), &|| false).unwrap();
         assert_eq!(
             index.entry(Path::new("a.txt")).map(|entry| entry.size),
             Some(5),
@@ -1487,6 +1489,19 @@ fn extract_request(archive: &Path, to: &Path) -> Request {
         wrap: None,
         scope: Scope::User,
     }
+}
+
+/// A one-entry AES zip, made by the crate itself.
+fn make_aes_zip(path: &Path, password: &str) {
+    let file = fs::File::create(path).unwrap();
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .name(b"secret.txt")
+        .compression_method(CompressionMethod::Deflated)
+        .with_aes_encryption(AesMode::Aes256, password);
+    zip.start_file_with_options(options).unwrap();
+    std::io::Write::write_all(&mut zip, b"the aes payload").unwrap();
+    zip.finish().unwrap();
 }
 
 fn all(plan: &Plan, decision: Decision) -> Decisions {
@@ -1848,22 +1863,16 @@ fn an_encrypted_entry_is_refused_with_a1s_sentence() {
     fs::write(&archive, include_bytes!("../archive/fixtures/enc.zip")).unwrap();
     let dest = scratch.join("dest");
     fs::create_dir_all(&dest).unwrap();
-    let mut operations = FileOperations::new();
-    let report = run(
-        &mut operations,
-        &extract_request(&archive, &dest),
-        &Decisions::new(Vec::new()),
-        &gio::Cancellable::new(),
-    );
-    assert!(!report.cancelled);
+    let operations = FileOperations::new();
+    let plan = operations.plan(&extract_request(&archive, &dest));
     assert!(
-        report.items.iter().any(|item| matches!(
-            &item.outcome,
-            ItemOutcome::Refused(reason) if reason.contains("password-protected")
-        )),
+        plan.problem()
+            .is_some_and(|problem| problem.contains("password-protected")),
         "{:?}",
-        report.lines()
+        plan.problem()
     );
+    assert!(plan.password_need().is_some());
+    assert!(plan.steps().is_empty());
     assert!(fs::read_dir(&dest).unwrap().next().is_none());
 }
 
@@ -1972,15 +1981,13 @@ fn an_all_refused_export_plan_shows_a1s_sentence() {
     let scratch = Scratch::new("export-refused");
     let archive = scratch.join("enc.zip");
     fs::write(&archive, include_bytes!("../archive/fixtures/enc.zip")).unwrap();
-    let entry = crate::archive::list(&archive, &crate::archive::ArchiveLimits::default(), &|| {
-        false
-    })
-    .unwrap()
-    .children("")
-    .first()
-    .expect("the fixture's entry")
-    .path
-    .clone();
+    let entry = crate::archive::list(&archive, &crate::archive::ReadOptions::default(), &|| false)
+        .unwrap()
+        .children("")
+        .first()
+        .expect("the fixture's entry")
+        .path
+        .clone();
     let request = Request::ExportArchiveEntries {
         archive,
         entries: vec![entry],
@@ -3759,4 +3766,96 @@ fn an_archive_changed_after_planning_is_read_again_not_from_the_plan() {
         .unwrap();
     assert!(report.all_succeeded(), "{:?}", report.lines());
     assert_eq!(read(&dest.join("one/a.txt")), "second, and longer");
+}
+
+// ---------------------------------------------------------------------------
+// P2bi: passwords reach the worker, and never a request, plan or log
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_stored_password_extracts_without_entering_a_request_plan_or_report() {
+    let scratch = Scratch::new("p2bi-leak");
+    let archive = scratch.join("aes.zip");
+    make_aes_zip(&archive, "sentinel-p2bi");
+    let out = scratch.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let store = Arc::new(crate::archive::PasswordStore::new());
+    store.insert(&archive, crate::archive::Password::new("sentinel-p2bi"));
+    let mut operations = FileOperations::with_password_store(store);
+
+    let request = extract_request(&archive, &out);
+    let plan = operations.plan(&request);
+    assert!(plan.problem().is_none(), "{:?}", plan.problem());
+    assert!(!format!("{request:?}").contains("sentinel-p2bi"));
+    assert!(!format!("{plan:?}").contains("sentinel-p2bi"));
+
+    crate::fileops::clear_captured_log();
+    let report = operations
+        .execute(
+            &plan,
+            &Decisions::new(Vec::new()),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(read(&out.join("secret.txt")), "the aes payload");
+    assert_eq!(report.password_need(), None);
+    assert!(!format!("{report:?}").contains("sentinel-p2bi"));
+    assert!(!report.lines().join(" | ").contains("sentinel-p2bi"));
+    assert!(
+        !crate::fileops::captured_log()
+            .join("\n")
+            .contains("sentinel-p2bi")
+    );
+    assert_eq!(
+        format!("{:?}", crate::archive::Password::new("sentinel-p2bi")),
+        "Password(…)"
+    );
+}
+
+#[test]
+fn a_window_job_without_a_password_is_refused_before_extracting() {
+    let scratch = Scratch::new("p2bi-needed");
+    let archive = scratch.join("aes.zip");
+    make_aes_zip(&archive, "sentinel-p2bi");
+    let out = scratch.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let operations = FileOperations::new();
+
+    let plan = operations.plan(&extract_request(&archive, &out));
+    assert!(plan.password_need().is_some());
+    assert!(
+        plan.problem()
+            .is_some_and(|problem| problem.contains("password-protected")),
+        "{:?}",
+        plan.problem()
+    );
+    assert!(plan.steps().is_empty());
+    assert!(!out.join("secret.txt").exists());
+}
+
+#[test]
+fn an_automation_job_never_uses_a_stored_password() {
+    let scratch = Scratch::new("p2bi-automation");
+    let archive = scratch.join("aes.zip");
+    make_aes_zip(&archive, "sentinel-p2bi");
+    let out = scratch.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let store = Arc::new(crate::archive::PasswordStore::new());
+    store.insert(&archive, crate::archive::Password::new("sentinel-p2bi"));
+    let operations = FileOperations::with_password_store(store);
+
+    let plan = operations.plan_with(&extract_request(&archive, &out), PasswordAccess::Automation);
+    let problem = plan.problem().expect("automation is refused");
+    assert!(problem.contains("password-protected"), "{problem}");
+    assert!(
+        problem.contains("Unlock it in the Gimbal window first."),
+        "{problem}"
+    );
+    assert_eq!(plan.password_need(), Some(PasswordProblem::Needed));
+    assert!(plan.steps().is_empty());
+
+    // The window's own plan still sees the stored password.
+    let window = operations.plan(&extract_request(&archive, &out));
+    assert!(window.problem().is_none(), "{:?}", window.problem());
 }

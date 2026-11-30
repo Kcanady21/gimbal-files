@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use crate::commands;
 use crate::dnd::{self, DropIntent};
@@ -183,6 +184,10 @@ pub struct Process {
     /// the archive's path, size and mtime (P2bd). Moving between folders in
     /// one archive never re-reads it.
     archive_cache: Rc<crate::folder::archive::Cache>,
+    /// Passwords the user unlocked in this process, keyed by archive path,
+    /// size and mtime. Never written to disk, and shared with the file-op
+    /// worker so a job can read one without it entering a request.
+    archive_passwords: Arc<fm_core::archive::PasswordStore>,
     /// The file-job id the handler just queued, read by the socket bridge.
     command_job: Cell<Option<u64>>,
     /// A bridge job token reserved before an asynchronous handler (clipboard
@@ -491,6 +496,7 @@ impl Process {
             agent_poll: RefCell::new(None),
             update: RefCell::new(None),
             archive_cache: Rc::new(crate::folder::archive::Cache::new()),
+            archive_passwords: Arc::new(fm_core::archive::PasswordStore::new()),
             command_job: Cell::new(None),
             reserved_job: RefCell::new(None),
             pending_authorization: RefCell::new(None),
@@ -649,6 +655,7 @@ impl Process {
             agent_poll: RefCell::new(None),
             update: RefCell::new(Some(update::UpdateRuntime::idle())),
             archive_cache: Rc::new(crate::folder::archive::Cache::new()),
+            archive_passwords: Arc::new(fm_core::archive::PasswordStore::new()),
             command_job: Cell::new(None),
             reserved_job: RefCell::new(None),
             pending_authorization: RefCell::new(None),
@@ -1878,23 +1885,32 @@ impl Process {
         match fm_core::fileops::classify_copy_sources(&paths) {
             Ok(fm_core::fileops::CopySources::Archive { archive, entries }) => {
                 if let Some(fileops) = self.fileops() {
-                    let id = fileops.submit(
-                        window,
-                        Request::Extract {
-                            archive,
-                            entries,
-                            to: target.clone(),
-                            wrap: None,
-                            scope: fm_core::admin::Scope::User,
-                        },
-                        false,
-                        None,
-                    );
-                    crate::log!(
-                        "dnd",
-                        "drop {count} archive entr(y/ies) into {} -> extract job {id}",
-                        target.display()
-                    );
+                    let request = Request::Extract {
+                        archive,
+                        entries,
+                        to: target.clone(),
+                        wrap: None,
+                        scope: fm_core::admin::Scope::User,
+                    };
+                    let settle = fileops.clone();
+                    let settle_request = request.clone();
+                    let settle_target = target.clone();
+                    let run = Rc::new(move || {
+                        let id = settle.submit(window, settle_request.clone(), false, None);
+                        crate::log!(
+                            "dnd",
+                            "drop {count} archive entr(y/ies) into {} -> extract job {id}",
+                            settle_target.display()
+                        );
+                    });
+                    if !self.gate_archive_password(window, &request, run) {
+                        let id = fileops.submit(window, request, false, None);
+                        crate::log!(
+                            "dnd",
+                            "drop {count} archive entr(y/ies) into {} -> extract job {id}",
+                            target.display()
+                        );
+                    }
                 }
                 return;
             }
@@ -2282,6 +2298,114 @@ impl Process {
         self.archive_cache.clone()
     }
 
+    /// The password the window unlocked for `archive`, while its size and
+    /// mtime still match.
+    pub(crate) fn archive_password(&self, archive: &Path) -> Option<fm_core::archive::Password> {
+        self.archive_passwords.get(archive)
+    }
+
+    pub(crate) fn archive_passwords(&self) -> Arc<fm_core::archive::PasswordStore> {
+        self.archive_passwords.clone()
+    }
+
+    pub(crate) fn archive_unlocked(&self, archive: &Path) -> bool {
+        self.archive_password(archive).is_some()
+    }
+
+    /// Keep an unlocked password for this process and the file-op worker.
+    pub(crate) fn remember_archive_password(
+        &self,
+        archive: &Path,
+        password: fm_core::archive::Password,
+    ) {
+        self.archive_passwords.insert(archive, password);
+    }
+
+    /// Forget a password that did not work, so the next attempt asks again.
+    pub(crate) fn forget_archive_password(&self, archive: &Path) {
+        self.archive_passwords.remove(archive);
+    }
+
+    /// Whether a selection touches an encrypted entry this window has not
+    /// unlocked. Uses the index the tab already read, so the question comes
+    /// before the job.
+    pub(crate) fn archive_selection_locked(
+        &self,
+        archive: &Path,
+        index: &fm_core::archive::ArchiveIndex,
+        entries: &[std::ffi::OsString],
+    ) -> bool {
+        crate::folder::archive::locked_selection(self.archive_unlocked(archive), index, entries)
+    }
+
+    /// Ask for an archive password before a job that the index says touches an
+    /// encrypted entry. Returns `true` when the request was parked on the
+    /// dialog; `run` submits it after the unlock.
+    pub(crate) fn gate_archive_password(
+        self: &Rc<Self>,
+        window: WindowId,
+        request: &Request,
+        run: Rc<dyn Fn()>,
+    ) -> bool {
+        let (archive, entries) = match request {
+            Request::Extract {
+                archive, entries, ..
+            }
+            | Request::ExportArchiveEntries {
+                archive, entries, ..
+            } => (archive.clone(), entries.clone()),
+            Request::OpenArchiveEntry { archive, entry, .. } => {
+                (archive.clone(), vec![entry.clone()])
+            }
+            _ => return false,
+        };
+        let Some(index) = self.archive_cache.latest(&archive) else {
+            return false;
+        };
+        if !self.archive_selection_locked(&archive, &index, &entries) {
+            return false;
+        }
+        let process = self.clone();
+        let request_done = request.clone();
+        let archive_done = archive.clone();
+        self.prompt_archive_password(
+            window,
+            &archive,
+            false,
+            Rc::new(move |password| match password {
+                Some(password) => {
+                    process.remember_archive_password(&archive_done, password);
+                    run();
+                }
+                None => {
+                    let message = match request_done {
+                        Request::OpenArchiveEntry { .. } => "Opening cancelled.",
+                        _ => "Extraction cancelled.",
+                    };
+                    process.fileop_refused(window, 0, &request_done, message);
+                }
+            }),
+        );
+        true
+    }
+
+    /// Ask for `archive`'s password in a small dialog. `done` gets `None` when
+    /// the user cancels; a password is stored by the caller through
+    /// [`Process::remember_archive_password`].
+    pub(crate) fn prompt_archive_password(
+        self: &Rc<Self>,
+        window: WindowId,
+        archive: &Path,
+        wrong: bool,
+        done: Rc<dyn Fn(Option<fm_core::archive::Password>)>,
+    ) {
+        let Some(ui) = self.window(window) else {
+            done(None);
+            return;
+        };
+        crate::fileops::dialogs::prompt_password(&ui, archive, wrong, done);
+    }
+
     /// The archive the focused tab is inside, if any. A tab at an archive's
     /// root (`~/Downloads/a.zip`) counts.
     pub(crate) fn focused_archive(&self, window: WindowId) -> Option<PathBuf> {
@@ -2460,7 +2584,14 @@ impl Process {
             chooser,
             scope,
         };
-        fileops.submit(window, request, false, None);
+        let settle = fileops.clone();
+        let settle_request = request.clone();
+        let run = Rc::new(move || {
+            settle.submit(window, settle_request.clone(), false, None);
+        });
+        if !self.gate_archive_password(window, &request, run) {
+            fileops.submit(window, request, false, None);
+        }
         Ok(())
     }
 
@@ -4984,7 +5115,22 @@ impl Process {
                     "too many file jobs are already waiting".to_string(),
                 ));
             }
+            let ui_job = self.pending_authorization.borrow().is_none();
             let authorization = self.take_pending_authorization();
+            if ui_job {
+                let fileops_gate = fileops.clone();
+                let request_gate = request.clone();
+                let process = self.clone();
+                let name = command.name().to_string();
+                let run = Rc::new(move || {
+                    let id = fileops_gate.submit(window, request_gate.clone(), false, None);
+                    process.command_job.set(Some(id));
+                    crate::log!("fileops", "{name} queued as job {id}");
+                });
+                if self.gate_archive_password(window, &request, run) {
+                    return Some(Outcome::Done);
+                }
+            }
             let id = fileops.submit(window, request, false, authorization);
             self.command_job.set(Some(id));
             crate::log!("fileops", "{} queued as job {id}", command.name());
@@ -5002,6 +5148,16 @@ impl Process {
         if !fileops.can_accept() {
             crate::log!("fileops", "too many file jobs are already waiting");
             return None;
+        }
+        let settle = fileops.clone();
+        let settle_request = request.clone();
+        let run = Rc::new(move || {
+            settle.submit(window, settle_request.clone(), clear_clipboard, None);
+        });
+        if self.gate_archive_password(window, &request, run) {
+            // The request is parked on the password dialog; the caller only
+            // uses `is_some` to count an accepted request.
+            return Some(0);
         }
         Some(fileops.submit(window, request, clear_clipboard, None))
     }
@@ -5241,6 +5397,29 @@ impl Process {
                             return;
                         }
                     };
+                    if authorization.is_none() {
+                        let settle = process.clone();
+                        let gate_request = request.clone();
+                        let gate_reserved = reserved.clone();
+                        let run = Rc::new(move || {
+                            if settle
+                                .submit_paste_job(
+                                    window,
+                                    gate_request.clone(),
+                                    clipboard::ClipboardMode::Copy,
+                                    dry_run,
+                                    None,
+                                    gate_reserved.clone(),
+                                )
+                                .is_none()
+                            {
+                                crate::log!("fileops", "the file-operation worker is unavailable");
+                            }
+                        });
+                        if process.gate_archive_password(window, &request, run) {
+                            return;
+                        }
+                    }
                     if process
                         .submit_paste_job(
                             window,
@@ -6659,6 +6838,7 @@ mod tests {
             agent_poll: RefCell::new(None),
             update: RefCell::new(Some(update::UpdateRuntime::idle())),
             archive_cache: Rc::new(crate::folder::archive::Cache::new()),
+            archive_passwords: Arc::new(fm_core::archive::PasswordStore::new()),
             command_job: Cell::new(None),
             reserved_job: RefCell::new(None),
             pending_authorization: RefCell::new(None),

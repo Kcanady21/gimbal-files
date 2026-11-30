@@ -24,14 +24,25 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gio::prelude::*;
 
 use crate::admin::{Scope, gfile};
-use crate::archive::{ArchiveKind, CompressionLevel, CreateOptions};
+use crate::archive::{ArchiveKind, CompressionLevel, CreateOptions, Password, PasswordProblem};
 use crate::command::{CheckedCommand, Outcome, Value};
+
+/// Whether one job may use a password the window unlocked.
+///
+/// The UI's own jobs get [`PasswordAccess::Window`]. An agent or CLI request
+/// gets [`PasswordAccess::Automation`]: it never reads a stored password, so
+/// it is refused even while the window has the archive unlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordAccess {
+    Window,
+    Automation,
+}
 
 pub use trash::{
     GioTrash, ObjectComparison, TrashBackend, TrashError, TrashFileKind, TrashFingerprint,
@@ -925,6 +936,9 @@ pub struct Plan {
     steps: Vec<Step>,
     undo: Option<UndoRecord>,
     problem: Option<String>,
+    /// Set when the plan stopped for a password; the worker asks the window
+    /// instead of reporting a plain refusal.
+    password_need: Option<PasswordProblem>,
     scope: Scope,
     target_scope: Scope,
 }
@@ -955,6 +969,11 @@ impl Plan {
     /// backend is unavailable. A handler refuses the whole request.
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()
+    }
+
+    /// Why the plan needs the password dialog, when it does.
+    pub fn password_need(&self) -> Option<PasswordProblem> {
+        self.password_need
     }
 
     /// The immutable snapshot a `trash.empty` confirmation covers.
@@ -1241,6 +1260,9 @@ impl ItemResult {
 pub struct Report {
     pub cancelled: bool,
     pub items: Vec<ItemResult>,
+    /// Set when an item stopped for a password, so the window can ask and run
+    /// the job again. It never contains the password itself.
+    pub password_need: Option<PasswordProblem>,
 }
 
 impl Report {
@@ -1258,6 +1280,10 @@ impl Report {
                     ItemOutcome::Done | ItemOutcome::Skipped | ItemOutcome::SkippedWith(_)
                 )
             })
+    }
+
+    pub fn password_need(&self) -> Option<PasswordProblem> {
+        self.password_need
     }
 }
 
@@ -1457,6 +1483,9 @@ pub struct FileOperations {
     /// to plan, again to list inside `extract`, and only then unpacked, with
     /// no progress for the first two passes).
     archive_index: std::sync::Mutex<Option<CachedIndex>>,
+    /// The UI process's unlocked passwords. A job reads one by archive key;
+    /// nothing about it goes into a `Request`, a `Plan` or a `Report`.
+    passwords: Arc<crate::archive::PasswordStore>,
 }
 
 /// An archive index with the file facts it was read from.
@@ -1489,10 +1518,19 @@ impl Default for FileOperations {
 
 impl FileOperations {
     pub fn new() -> Self {
+        Self::with_password_store(Arc::new(crate::archive::PasswordStore::new()))
+    }
+
+    /// Build an operations object that reads the UI process's unlocked
+    /// passwords from `passwords`. The worker thread and the window share the
+    /// same store, so an unlock is visible to the next job without travelling
+    /// through a request.
+    pub fn with_password_store(passwords: Arc<crate::archive::PasswordStore>) -> Self {
         Self {
             undo: VecDeque::new(),
             trash: Box::new(GioTrash::new()),
             archive_index: std::sync::Mutex::new(None),
+            passwords,
         }
     }
 
@@ -1504,6 +1542,20 @@ impl FileOperations {
             undo: VecDeque::new(),
             trash,
             archive_index: std::sync::Mutex::new(None),
+            passwords: Arc::new(crate::archive::PasswordStore::new()),
+        }
+    }
+
+    /// The UI process's unlocked passwords.
+    pub fn passwords(&self) -> &Arc<crate::archive::PasswordStore> {
+        &self.passwords
+    }
+
+    /// The password this job may use for `archive`. Automation never sees one.
+    fn password_for(&self, archive: &Path, access: PasswordAccess) -> Option<Password> {
+        match access {
+            PasswordAccess::Window => self.passwords.get(archive),
+            PasswordAccess::Automation => None,
         }
     }
 
@@ -1527,7 +1579,7 @@ impl FileOperations {
     fn index_for(
         &self,
         path: &Path,
-        limits: &crate::archive::ArchiveLimits,
+        options: &crate::archive::ReadOptions<'_>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<crate::archive::ArchiveIndex, crate::archive::ArchiveError> {
         let facts = archive_facts(path);
@@ -1538,7 +1590,7 @@ impl FileOperations {
         {
             return Ok(cached.index.clone());
         }
-        crate::archive::list(path, limits, cancel)
+        crate::archive::list(path, options, cancel)
     }
 
     /// List the trash through the operations' backend.
@@ -1552,8 +1604,15 @@ impl FileOperations {
     }
 
     /// Plan one request. Read-only: it never creates, trashes or moves
-    /// anything. Undo plans look at the newest record.
+    /// anything. Undo plans look at the newest record. This is the window's
+    /// view; use [`FileOperations::plan_with`] for agent or CLI work.
     pub fn plan(&self, request: &Request) -> Plan {
+        self.plan_with(request, PasswordAccess::Window)
+    }
+
+    /// Plan one request, saying whether it may use a password the window
+    /// unlocked. Automation never does.
+    pub fn plan_with(&self, request: &Request, access: PasswordAccess) -> Plan {
         match request {
             Request::Trash { paths, scope } => plan_trash(paths, *scope),
             Request::Copy {
@@ -1591,25 +1650,53 @@ impl FileOperations {
                 to,
                 wrap,
                 scope,
-            } => plan_extract(archive, entries, to, wrap.clone(), *scope, &|index| {
-                self.remember_index(archive, index)
-            }),
+            } => {
+                let password = self.password_for(archive, access);
+                plan_extract(
+                    archive,
+                    entries,
+                    to,
+                    wrap.clone(),
+                    *scope,
+                    password.as_ref(),
+                    access,
+                    &|index| self.remember_index(archive, index),
+                )
+            }
             Request::OpenArchiveEntry {
                 archive,
                 entry,
                 app,
                 chooser,
                 scope,
-            } => plan_open_archive_entry(archive, entry, app.clone(), *chooser, *scope, &|index| {
-                self.remember_index(archive, index)
-            }),
+            } => {
+                let password = self.password_for(archive, access);
+                plan_open_archive_entry(
+                    archive,
+                    entry,
+                    app.clone(),
+                    *chooser,
+                    *scope,
+                    password.as_ref(),
+                    access,
+                    &|index| self.remember_index(archive, index),
+                )
+            }
             Request::ExportArchiveEntries {
                 archive,
                 entries,
                 scope,
-            } => plan_export_archive_entries(archive, entries, *scope, &|index| {
-                self.remember_index(archive, index)
-            }),
+            } => {
+                let password = self.password_for(archive, access);
+                plan_export_archive_entries(
+                    archive,
+                    entries,
+                    *scope,
+                    password.as_ref(),
+                    access,
+                    &|index| self.remember_index(archive, index),
+                )
+            }
             Request::DeletePermanent { paths, scope } => plan_delete_permanent(paths, *scope),
             Request::Restore { items } => plan_restore(self.trash.as_ref(), items),
             Request::EmptyTrash => plan_empty(self.trash.as_ref()),
@@ -1633,12 +1720,33 @@ impl FileOperations {
         plan: &Plan,
         decisions: &Decisions,
         cancellable: &gio::Cancellable,
+        progress: P,
+    ) -> Result<Report, ExecuteError> {
+        self.execute_with(
+            plan,
+            decisions,
+            cancellable,
+            progress,
+            PasswordAccess::Window,
+        )
+    }
+
+    /// Run a plan with the password policy the caller was admitted under. The
+    /// worker uses `Automation` for an agent or CLI job, so it never reads a
+    /// stored password even while the window has the archive unlocked.
+    pub fn execute_with<P: FnMut(Progress)>(
+        &mut self,
+        plan: &Plan,
+        decisions: &Decisions,
+        cancellable: &gio::Cancellable,
         mut progress: P,
+        access: PasswordAccess,
     ) -> Result<Report, ExecuteError> {
         if decisions.is_cancelled() {
             return Ok(Report {
                 cancelled: true,
                 items: plan.steps.iter().map(cancelled_result).collect(),
+                ..Report::default()
             });
         }
 
@@ -1666,11 +1774,11 @@ impl FileOperations {
         }
 
         if matches!(plan.request, Request::OpenArchiveEntry { .. }) {
-            return Ok(self.execute_open_archive_entry(plan, cancellable, progress));
+            return Ok(self.execute_open_archive_entry(plan, cancellable, progress, access));
         }
 
         if matches!(plan.request, Request::ExportArchiveEntries { .. }) {
-            return Ok(self.execute_export_archive_entries(plan, cancellable, progress));
+            return Ok(self.execute_export_archive_entries(plan, cancellable, progress, access));
         }
 
         log_event(&format!("starting {}", plan.request.summary()));
@@ -2095,8 +2203,13 @@ impl FileOperations {
                 };
                 let step_inner = inner_of_step(step, &archive);
                 let limits = crate::archive::ArchiveLimits::default();
+                let password = self.password_for(&archive, access);
+                let options = password.as_ref().map_or_else(
+                    || crate::archive::ReadOptions::new(limits),
+                    |password| crate::archive::ReadOptions::with_password(limits, password),
+                );
                 let extraction = self
-                    .index_for(&archive, &limits, &cancel)
+                    .index_for(&archive, &options, &cancel)
                     .and_then(|index| {
                         if wrap.is_some() && entries.is_empty() {
                             crate::archive::extract_from_index(
@@ -2105,7 +2218,7 @@ impl FileOperations {
                                 &[],
                                 &final_target,
                                 crate::archive::ConflictPolicy::Skip,
-                                &limits,
+                                &options,
                                 &cancel,
                                 &mut archive_progress,
                             )
@@ -2116,7 +2229,7 @@ impl FileOperations {
                                 &step_inner,
                                 &final_target,
                                 crate::archive::ConflictPolicy::Skip,
-                                &limits,
+                                &options,
                                 &cancel,
                                 &mut archive_progress,
                             )
@@ -2143,6 +2256,9 @@ impl FileOperations {
                                     }
                                 }
                                 crate::archive::Outcome::Refused(error) => {
+                                    if let Some(need) = error.password_problem() {
+                                        report.password_need = Some(need);
+                                    }
                                     if Path::new(&item.entry) != step_inner.as_path() {
                                         report.items.push(ItemResult {
                                             action: Action::Extract,
@@ -2159,15 +2275,16 @@ impl FileOperations {
                             builder.copies.push(final_target.clone());
                             report.items.push(done_result(step, Some(final_target)));
                         } else if extracted.refused() > 0 {
-                            let reason = extracted
-                                .items
-                                .iter()
-                                .find_map(|item| match &item.outcome {
-                                    crate::archive::Outcome::Refused(error) => {
-                                        Some(error.to_string())
-                                    }
+                            let refusal =
+                                extracted.items.iter().find_map(|item| match &item.outcome {
+                                    crate::archive::Outcome::Refused(error) => Some(error),
                                     _ => None,
-                                })
+                                });
+                            if let Some(need) = refusal.and_then(|error| error.password_problem()) {
+                                report.password_need = Some(need);
+                            }
+                            let reason = refusal
+                                .map(|error| error.to_string())
                                 .unwrap_or_else(|| "the entry was refused".to_string());
                             report.items.push(result(
                                 step,
@@ -2195,6 +2312,9 @@ impl FileOperations {
                             .push(result(step, Some(final_target), ItemOutcome::Cancelled));
                     }
                     Err(error) => {
+                        if let Some(need) = error.password_problem() {
+                            report.password_need = Some(need);
+                        }
                         if path_exists(&final_target, plan.target_scope) {
                             builder.copies.push(final_target.clone());
                         }
@@ -2781,6 +2901,7 @@ fn plan_trash(paths: &[PathBuf], scope: Scope) -> Plan {
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -2798,6 +2919,7 @@ fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope)
         steps: Vec::new(),
         undo: None,
         problem: Some(problem),
+        password_need: None,
         scope,
         target_scope: scope,
     };
@@ -2848,6 +2970,7 @@ fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope)
         }],
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -2872,12 +2995,15 @@ fn archive_stem(path: &Path) -> String {
         .unwrap_or_else(|| "Archive".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_extract(
     archive: &Path,
     entries: &[OsString],
     to: &Path,
     wrap: Option<OsString>,
     scope: Scope,
+    password: Option<&Password>,
+    access: PasswordAccess,
     remember: &dyn Fn(&crate::archive::ArchiveIndex),
 ) -> Plan {
     let request = Request::Extract {
@@ -2887,35 +3013,55 @@ fn plan_extract(
         wrap: wrap.clone(),
         scope,
     };
-    let empty = |problem: String| Plan {
+    let empty = |problem: String, password_need: Option<PasswordProblem>| Plan {
         request: request.clone(),
         steps: Vec::new(),
         undo: None,
         problem: Some(problem),
+        password_need,
         scope,
         target_scope: scope,
     };
+    let empty_error = |error: crate::archive::ArchiveError| {
+        empty(password_message(&error, access), error.password_problem())
+    };
 
     if scope == Scope::Admin {
-        return empty("Extracting into an administrator tab isn't available.".to_string());
+        return empty(
+            "Extracting into an administrator tab isn't available.".to_string(),
+            None,
+        );
     }
     if !fs::metadata(archive).is_ok_and(|metadata| metadata.is_file()) {
-        return empty("The archive is missing.".to_string());
+        return empty("The archive is missing.".to_string(), None);
     }
     if crate::archive::split_path(to).is_some() || to.starts_with(archive) {
-        return empty("Extracting into a folder inside an archive isn't available.".to_string());
+        return empty(
+            "Extracting into a folder inside an archive isn't available.".to_string(),
+            None,
+        );
     }
     if !path_facts(to, scope).is_dir {
-        return empty("The destination folder is missing.".to_string());
+        return empty("The destination folder is missing.".to_string(), None);
     }
 
     let limits = crate::archive::ArchiveLimits::default();
+    let options = password.map_or_else(
+        || crate::archive::ReadOptions::new(limits),
+        |password| crate::archive::ReadOptions::with_password(limits, password),
+    );
     let cancel = || false;
-    let index = match crate::archive::list(archive, &limits, &cancel) {
+    let index = match crate::archive::list(archive, &options, &cancel) {
         Ok(index) => index,
-        Err(error) => return empty(error.to_string()),
+        Err(error) => return empty_error(error),
     };
     remember(&index);
+    // The question belongs before the job, never halfway through it.
+    if password.is_none() && index.touches_encrypted(entries) {
+        return empty_error(crate::archive::ArchiveError::PasswordNeeded {
+            archive: archive.to_path_buf(),
+        });
+    }
 
     let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut steps = Vec::new();
@@ -2967,12 +3113,9 @@ fn plan_extract(
         }
         for entry in unique {
             let Some(found) = index.entry(Path::new(&entry)) else {
-                return empty(
-                    crate::archive::ArchiveError::NotFound {
-                        entry: entry.clone(),
-                    }
-                    .to_string(),
-                );
+                return empty_error(crate::archive::ArchiveError::NotFound {
+                    entry: entry.clone(),
+                });
             };
             let target = to.join(found.name());
             let conflict = (!found.unsafe_path
@@ -3004,17 +3147,21 @@ fn plan_extract(
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_open_archive_entry(
     archive: &Path,
     entry: &OsStr,
     app: Option<String>,
     chooser: bool,
     scope: Scope,
+    password: Option<&Password>,
+    access: PasswordAccess,
     remember: &dyn Fn(&crate::archive::ArchiveIndex),
 ) -> Plan {
     let request = Request::OpenArchiveEntry {
@@ -3024,54 +3171,52 @@ fn plan_open_archive_entry(
         chooser,
         scope,
     };
-    let empty = |problem: String| Plan {
+    let empty = |problem: String, password_need: Option<PasswordProblem>| Plan {
         request: request.clone(),
         steps: Vec::new(),
         undo: None,
         problem: Some(problem),
+        password_need,
         scope,
         target_scope: scope,
+    };
+    let empty_error = |error: crate::archive::ArchiveError| {
+        empty(password_message(&error, access), error.password_problem())
     };
     if scope == Scope::Admin {
         return empty(
             "Opening archive entries isn't available in an administrator tab.".to_string(),
+            None,
         );
     }
     if !fs::metadata(archive).is_ok_and(|metadata| metadata.is_file()) {
-        return empty("The archive is missing.".to_string());
+        return empty("The archive is missing.".to_string(), None);
     }
     let limits = crate::archive::ArchiveLimits::default();
+    let options = password.map_or_else(
+        || crate::archive::ReadOptions::new(limits),
+        |password| crate::archive::ReadOptions::with_password(limits, password),
+    );
     let cancel = || false;
-    let index = match crate::archive::list(archive, &limits, &cancel) {
+    let index = match crate::archive::list(archive, &options, &cancel) {
         Ok(index) => index,
-        Err(error) => return empty(error.to_string()),
+        Err(error) => return empty_error(error),
     };
     remember(&index);
     let Some(found) = index.entry(Path::new(entry)) else {
-        return empty(
-            crate::archive::ArchiveError::NotFound {
-                entry: entry.to_os_string(),
-            }
-            .to_string(),
-        );
+        return empty_error(crate::archive::ArchiveError::NotFound {
+            entry: entry.to_os_string(),
+        });
     };
-    if !found.is_readable_file() {
+    if !found.is_file_data() {
         if found.is_folder() {
-            return empty(
-                crate::archive::ArchiveError::NotAFile {
-                    entry: entry.to_os_string(),
-                }
-                .to_string(),
-            );
-        }
-        // `read_entry` has the precise sentence for encrypted, unsafe and
-        // unsupported entries.
-        let message = if found.encrypted {
-            crate::archive::ArchiveError::Encrypted {
+            return empty_error(crate::archive::ArchiveError::NotAFile {
                 entry: entry.to_os_string(),
-            }
-            .to_string()
-        } else if found.unsafe_path {
+            });
+        }
+        // `read_entry` has the precise sentence for unsafe and unsupported
+        // entries.
+        let message = if found.unsafe_path {
             crate::archive::ArchiveError::UnsafeEntry {
                 entry: entry.to_os_string(),
             }
@@ -3085,7 +3230,12 @@ fn plan_open_archive_entry(
         } else {
             format!("{} is not a file.", entry.to_string_lossy())
         };
-        return empty(message);
+        return empty(message, None);
+    }
+    if found.encrypted && password.is_none() {
+        return empty_error(crate::archive::ArchiveError::PasswordNeeded {
+            archive: archive.to_path_buf(),
+        });
     }
 
     Plan {
@@ -3100,6 +3250,7 @@ fn plan_open_archive_entry(
         }],
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -3108,11 +3259,15 @@ fn plan_open_archive_entry(
 /// A1's sentence for an entry an export leaves out, or `None` when the entry
 /// can be copied out. Folders are allowed; A1 skips links and special files
 /// inside them when it writes the tree.
-fn export_refusal(entry: &crate::archive::Entry) -> Option<String> {
-    if entry.encrypted {
+fn export_refusal(
+    entry: &crate::archive::Entry,
+    archive: &Path,
+    has_password: bool,
+) -> Option<String> {
+    if entry.encrypted && !has_password {
         Some(
-            crate::archive::ArchiveError::Encrypted {
-                entry: entry.path.clone(),
+            crate::archive::ArchiveError::PasswordNeeded {
+                archive: archive.to_path_buf(),
             }
             .to_string(),
         )
@@ -3140,10 +3295,13 @@ fn export_refusal(entry: &crate::archive::Entry) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_export_archive_entries(
     archive: &Path,
     entries: &[OsString],
     scope: Scope,
+    password: Option<&Password>,
+    access: PasswordAccess,
     remember: &dyn Fn(&crate::archive::ArchiveIndex),
 ) -> Plan {
     let request = Request::ExportArchiveEntries {
@@ -3151,32 +3309,49 @@ fn plan_export_archive_entries(
         entries: entries.to_vec(),
         scope,
     };
-    let empty = |problem: String| Plan {
+    let empty = |problem: String, password_need: Option<PasswordProblem>| Plan {
         request: request.clone(),
         steps: Vec::new(),
         undo: None,
         problem: Some(problem),
+        password_need,
         scope,
         target_scope: scope,
+    };
+    let empty_error = |error: crate::archive::ArchiveError| {
+        empty(password_message(&error, access), error.password_problem())
     };
     if scope == Scope::Admin {
         return empty(
             "Copying out of an archive isn't available in an administrator tab.".to_string(),
+            None,
         );
     }
     if entries.is_empty() {
-        return empty("Choose at least one item to hand to another app.".to_string());
+        return empty(
+            "Choose at least one item to hand to another app.".to_string(),
+            None,
+        );
     }
     if !fs::metadata(archive).is_ok_and(|metadata| metadata.is_file()) {
-        return empty("The archive is missing.".to_string());
+        return empty("The archive is missing.".to_string(), None);
     }
     let limits = crate::archive::ArchiveLimits::default();
+    let options = password.map_or_else(
+        || crate::archive::ReadOptions::new(limits),
+        |password| crate::archive::ReadOptions::with_password(limits, password),
+    );
     let cancel = || false;
-    let index = match crate::archive::list(archive, &limits, &cancel) {
+    let index = match crate::archive::list(archive, &options, &cancel) {
         Ok(index) => index,
-        Err(error) => return empty(error.to_string()),
+        Err(error) => return empty_error(error),
     };
     remember(&index);
+    if password.is_none() && index.touches_encrypted(entries) {
+        return empty_error(crate::archive::ArchiveError::PasswordNeeded {
+            archive: archive.to_path_buf(),
+        });
+    }
 
     let mut steps = Vec::with_capacity(entries.len());
     let mut exportable = 0usize;
@@ -3190,7 +3365,7 @@ fn plan_export_archive_entries(
                 .find(|candidate| candidate.unsafe_path && Path::new(&candidate.path) == inner)
         });
         let refusal = match found {
-            Some(found) => export_refusal(found),
+            Some(found) => export_refusal(found, archive, password.is_some()),
             None => Some(
                 crate::archive::ArchiveError::NotFound {
                     entry: entry.clone(),
@@ -3215,6 +3390,7 @@ fn plan_export_archive_entries(
     if exportable == 0 {
         return empty(
             first_refusal.unwrap_or_else(|| "Nothing could be handed to another app.".to_string()),
+            None,
         );
     }
 
@@ -3223,8 +3399,20 @@ fn plan_export_archive_entries(
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
+    }
+}
+
+/// The refusal text for automation: the same sentence, with the one thing an
+/// agent or the CLI can do about it.
+fn password_message(error: &crate::archive::ArchiveError, access: PasswordAccess) -> String {
+    match (access, error.password_problem()) {
+        (PasswordAccess::Automation, Some(_)) => {
+            format!("{error} Unlock it in the Gimbal window first.")
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -3248,6 +3436,7 @@ fn plan_delete_permanent(paths: &[PathBuf], scope: Scope) -> Plan {
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -3331,6 +3520,7 @@ fn plan_copy_or_move(
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope,
     }
@@ -3366,6 +3556,7 @@ fn plan_rename(path: &Path, name: &str, scope: Scope) -> Plan {
         }],
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -3400,6 +3591,7 @@ fn plan_new_folder(name: &str, in_folder: &Path, scope: Scope) -> Plan {
         }],
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -3437,6 +3629,7 @@ fn plan_new_file(name: &str, in_folder: &Path, scope: Scope) -> Plan {
         }],
         undo: None,
         problem: None,
+        password_need: None,
         scope,
         target_scope: scope,
     }
@@ -3461,6 +3654,7 @@ fn plan_restore(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
                 steps: Vec::new(),
                 undo: None,
                 problem: Some(error.to_string()),
+                password_need: None,
                 scope: Scope::User,
                 target_scope: Scope::User,
             };
@@ -3540,6 +3734,7 @@ fn plan_restore(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope: Scope::User,
         target_scope: Scope::User,
     }
@@ -3563,6 +3758,7 @@ fn plan_empty(backend: &dyn TrashBackend) -> Plan {
                 .collect(),
             undo: None,
             problem: None,
+            password_need: None,
             scope: Scope::User,
             target_scope: Scope::User,
         },
@@ -3571,6 +3767,7 @@ fn plan_empty(backend: &dyn TrashBackend) -> Plan {
             steps: Vec::new(),
             undo: None,
             problem: Some(error.to_string()),
+            password_need: None,
             scope: Scope::User,
             target_scope: Scope::User,
         },
@@ -3591,6 +3788,7 @@ fn plan_selected(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
             steps: Vec::new(),
             undo: None,
             problem: Some("no Trash items were selected".to_string()),
+            password_need: None,
             scope: Scope::User,
             target_scope: Scope::User,
         };
@@ -3610,6 +3808,7 @@ fn plan_selected(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
                     steps: Vec::new(),
                     undo: None,
                     problem: Some("the selected Trash items are inconsistent".to_string()),
+                    password_need: None,
                     scope: Scope::User,
                     target_scope: Scope::User,
                 };
@@ -3645,6 +3844,7 @@ fn plan_selected(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
         steps,
         undo: None,
         problem: None,
+        password_need: None,
         scope: Scope::User,
         target_scope: Scope::User,
     }
@@ -3818,6 +4018,7 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
         steps,
         undo: record.cloned(),
         problem: None,
+        password_need: None,
         scope: record.map(|record| record.scope).unwrap_or(Scope::User),
         target_scope: record
             .map(|record| record.target_scope)
@@ -4068,6 +4269,7 @@ impl FileOperations {
         plan: &Plan,
         cancellable: &gio::Cancellable,
         mut progress: P,
+        access: PasswordAccess,
     ) -> Report {
         let Request::ExportArchiveEntries { archive, .. } = &plan.request else {
             return Report::default();
@@ -4092,14 +4294,21 @@ impl FileOperations {
             return Report {
                 cancelled: false,
                 items,
+                ..Report::default()
             };
         }
 
         let limits = crate::archive::ArchiveLimits::default();
+        let password = self.password_for(archive, access);
+        let options = password.as_ref().map_or_else(
+            || crate::archive::ReadOptions::new(limits),
+            |password| crate::archive::ReadOptions::with_password(limits, password),
+        );
         let cancel = || cancellable.is_cancelled();
-        let index = self.index_for(archive, &limits, &cancel);
+        let index = self.index_for(archive, &options, &cancel);
         let mut items = Vec::with_capacity(plan.steps.len());
         let mut wrote_one = false;
+        let mut password_need = None;
 
         for step in &plan.steps {
             if cancellable.is_cancelled() {
@@ -4108,14 +4317,21 @@ impl FileOperations {
             }
             let inner = inner_of_step(step, archive);
             let outcome = match &index {
-                Err(error) => error.to_string(),
+                Err(error) => {
+                    if let Some(need) = error.password_problem() {
+                        password_need = Some(need);
+                    }
+                    error.to_string()
+                }
                 Ok(index) => {
                     let found = index.entry(&inner).or_else(|| {
                         index.children("").iter().find(|candidate| {
                             candidate.unsafe_path && Path::new(&candidate.path) == inner
                         })
                     });
-                    if let Some(reason) = found.and_then(export_refusal) {
+                    if let Some(reason) =
+                        found.and_then(|found| export_refusal(found, archive, password.is_some()))
+                    {
                         items.push(result(step, None, ItemOutcome::Refused(reason)));
                         reporter.item_finished();
                         reporter.report();
@@ -4144,7 +4360,7 @@ impl FileOperations {
                             &inner,
                             &target,
                             crate::archive::ConflictPolicy::Skip,
-                            &limits,
+                            &options,
                             &cancel,
                             &mut on_bytes,
                         )
@@ -4165,7 +4381,12 @@ impl FileOperations {
                             reporter.report();
                             continue;
                         }
-                        Err(error) => error.to_string(),
+                        Err(error) => {
+                            if let Some(need) = error.password_problem() {
+                                password_need = Some(need);
+                            }
+                            error.to_string()
+                        }
                     }
                 }
             };
@@ -4180,6 +4401,7 @@ impl FileOperations {
         let report = Report {
             cancelled: cancellable.is_cancelled(),
             items,
+            password_need,
         };
         // The cache never grows without bound; the sweep is on the worker.
         clean_archive_caches(SystemTime::now());
@@ -4192,6 +4414,7 @@ impl FileOperations {
         plan: &Plan,
         cancellable: &gio::Cancellable,
         mut progress: P,
+        access: PasswordAccess,
     ) -> Report {
         let mut reporter = Reporter {
             progress: &mut progress,
@@ -4215,6 +4438,7 @@ impl FileOperations {
             .map(OsStr::to_os_string)
             .unwrap_or_else(|| OsString::from("entry"));
         let target = directory.join(&name);
+        let mut password_need = None;
 
         let written = (|| -> Result<PathBuf, String> {
             fs::create_dir_all(&directory)
@@ -4225,21 +4449,31 @@ impl FileOperations {
                 .open(&target)
                 .map_err(|error| format!("Could not create the read-only copy: {error}"))?;
             let limits = crate::archive::ArchiveLimits::default();
+            let password = self.password_for(archive, access);
+            let options = password.as_ref().map_or_else(
+                || crate::archive::ReadOptions::new(limits),
+                |password| crate::archive::ReadOptions::with_password(limits, password),
+            );
             let cancel = || cancellable.is_cancelled();
-            let read = self.index_for(archive, &limits, &cancel).and_then(|index| {
-                crate::archive::read_entry_from_index(
-                    archive,
-                    &index,
-                    Path::new(entry),
-                    &mut file,
-                    &limits,
-                    &cancel,
-                )
-            });
+            let read = self
+                .index_for(archive, &options, &cancel)
+                .and_then(|index| {
+                    crate::archive::read_entry_from_index(
+                        archive,
+                        &index,
+                        Path::new(entry),
+                        &mut file,
+                        &options,
+                        &cancel,
+                    )
+                });
             drop(file);
             match read {
                 Ok(_) => {}
                 Err(error) => {
+                    if let Some(need) = error.password_problem() {
+                        password_need = Some(need);
+                    }
                     let _ = fs::remove_dir_all(&directory);
                     return Err(error.to_string());
                 }
@@ -4260,15 +4494,18 @@ impl FileOperations {
                 Report {
                     cancelled: false,
                     items: vec![done_result(step, Some(target))],
+                    ..Report::default()
                 }
             }
             Err(_) if cancellable.is_cancelled() => Report {
                 cancelled: true,
                 items: vec![result(step, None, ItemOutcome::Cancelled)],
+                ..Report::default()
             },
             Err(reason) => Report {
                 cancelled: false,
                 items: vec![result(step, None, ItemOutcome::Refused(reason))],
+                password_need,
             },
         };
 
@@ -4771,6 +5008,13 @@ fn cancelled_result(step: &Step) -> ItemResult {
 // ---------------------------------------------------------------------------
 
 fn log_event(message: &str) {
+    #[cfg(test)]
+    {
+        if let Ok(mut lines) = log_capture().lock() {
+            lines.push(message.to_string());
+        }
+    }
+
     if !std::env::var("GIMBAL_LOG").is_ok_and(|value| value == "1") {
         return;
     }
@@ -4783,4 +5027,26 @@ fn log_event(message: &str) {
         elapsed.as_secs(),
         elapsed.subsec_millis()
     );
+}
+
+#[cfg(test)]
+fn log_capture() -> &'static std::sync::Mutex<Vec<String>> {
+    static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    &LINES
+}
+
+/// The log lines this test process produced, for the P2bi leak test.
+#[cfg(test)]
+pub(crate) fn captured_log() -> Vec<String> {
+    log_capture()
+        .lock()
+        .map(|lines| lines.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_captured_log() {
+    if let Ok(mut lines) = log_capture().lock() {
+        lines.clear();
+    }
 }
