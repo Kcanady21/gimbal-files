@@ -1,24 +1,4 @@
 Package: gimbal-files
-Version: 0.1.7
-Architecture: amd64
-Maintainer: Kyle Canady <wayofthewayald1@gmail.com>
-Installed-Size: 8881
-Depends: libadwaita-1-0 (>= 1.8~alpha), libc6 (>= 2.39), libcairo2 (>= 1.2.4), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.62.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.21.5), libpango-1.0-0 (>= 1.14.0), libwayland-client0 (>= 1.11.0)
-Recommends: baobab
-Filename: pool/main/g/gimbal-files/gimbal-files_0.1.7_amd64.deb
-Size: 2868436
-MD5sum: e1b27857d9fb22e190943cb82067d2a7
-SHA1: f012d21a99026671c3a5216951766047154963b4
-SHA256: 1d7b9ecf3f7b4b3bda8815d79ea1ff9bc31fe433df36f07fc13efa45cbb59c24
-Section: utils
-Priority: optional
-Homepage: https://github.com/Kcanady21/gimbal-files
-Description: file manager for Wayland with tabs and a split view
- Gimbal Files is a GTK 4 and libadwaita file manager for Wayland. It has
- tabs and a split view, a keyboard-driven command registry, file operations
- with undo, previews, drag and drop, and drive mounting.
-
-Package: gimbal-files
 Version: 0.1.8
 Architecture: amd64
 Maintainer: Kyle Canady <wayofthewayald1@gmail.com>
@@ -58,23 +38,25 @@ Description: file manager for Wayland with tabs and a split view
  tabs and a split view, a keyboard-driven command registry, file operations
  with undo, previews, drag and drop, and drive mounting.
 
-Package: gimbal-files-dbgsym
-Version: 0.1.7
-Auto-Built-Package: debug-symbols
+Package: gimbal-files
+Version: 0.2.0
 Architecture: amd64
 Maintainer: Kyle Canady <wayofthewayald1@gmail.com>
-Installed-Size: 73308
-Depends: gimbal-files (= 0.1.7)
-Filename: pool/main/g/gimbal-files/gimbal-files-dbgsym_0.1.7_amd64.deb
-Size: 11088690
-MD5sum: f86668474e7bdb117f39705ecf1332cf
-SHA1: 54fcfaab68a0ad9da0ea897903369c240ea93c93
-SHA256: 809e5f9eae9ba088cd44ed7c17255b0d31ac1b53b73960f03c598bee6d4fc8ae
-Section: debug
+Installed-Size: 10722
+Depends: libadwaita-1-0 (>= 1.8~alpha), libc6 (>= 2.39), libcairo2 (>= 1.2.4), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.31.1), libglib2.0-0t64 (>= 2.62.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.21.5), libpango-1.0-0 (>= 1.14.0), libwayland-client0 (>= 1.11.0)
+Recommends: baobab
+Filename: pool/main/g/gimbal-files/gimbal-files_0.2.0_amd64.deb
+Size: 3602582
+MD5sum: cbdf8dc0ced851b33d2c88cd6bc28e1b
+SHA1: 74085ba396199568dfb60ed57036cbff0a5ec9f1
+SHA256: fe7e35792b0552d00574c6dba19b9ef7043d3a41dfd677e7ee585dc1cfcc9e2f
+Section: utils
 Priority: optional
-Description: debug symbols for gimbal-files
- Debug symbols for Gimbal Files. Install this package to let gdb and apport
- show function names and line numbers in crash reports.
+Homepage: https://github.com/Kcanady21/gimbal-files
+Description: file manager for Wayland with tabs and a split view
+ Gimbal Files is a GTK 4 and libadwaita file manager for Wayland. It has
+ tabs and a split view, a keyboard-driven command registry, file operations
+ with undo, previews, drag and drop, and drive mounting.
 
 Package: gimbal-files-dbgsym
 Version: 0.1.8
@@ -106,6 +88,24 @@ Size: 13521906
 MD5sum: 9c9a69d60befcca250e8eed415ed8680
 SHA1: f60b1befee0d4826094432310922b3f70307c11c
 SHA256: 7b6cb5c3516ad1b22b1306f77a850c7472d77ce2cb05cb5d12831ccb3fac02a2
+Section: debug
+Priority: optional
+Description: debug symbols for gimbal-files
+ Debug symbols for Gimbal Files. Install this package to let gdb and apport
+ show function names and line numbers in crash reports.
+
+Package: gimbal-files-dbgsym
+Version: 0.2.0
+Auto-Built-Package: debug-symbols
+Architecture: amd64
+Maintainer: Kyle Canady <wayofthewayald1@gmail.com>
+Installed-Size: 88680
+Depends: gimbal-files (= 0.2.0)
+Filename: pool/main/g/gimbal-files/gimbal-files-dbgsym_0.2.0_amd64.deb
+Size: 13547596
+MD5sum: a2ec2ea66e1373c19edc5389b6de397a
+SHA1: d19548e2464b664057ba023302b1b433ed8a6123
+SHA256: 4c75d04125e884f584c29de1599a628f9501b4c631848a6abc35d91b9426fdbe
 Section: debug
 Priority: optional
 Description: debug symbols for gimbal-files
