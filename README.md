@@ -89,6 +89,27 @@ curl -fsSL https://kcanady21.github.io/gimbal-files/apt/setup.sh | bash -s -- --
 
 Your configuration and session are left alone.
 
+## NixOS
+
+Gimbal Files is built from source on x86_64 NixOS. The first release with a
+flake is `v0.1.10`. Add it as an input in your NixOS flake.
+
+```nix
+inputs.gimbal-files = {
+  url = "github:Kcanady21/gimbal-files/v0.1.10";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+Add `inputs.gimbal-files.packages.x86_64-linux.gimbal-files` to
+`environment.systemPackages`. Enable `services.gvfs` for Trash and
+`admin://`. To use the Open and Save dialogs, also add the package to
+`xdg.portal.extraPortals` and select `gimbal` as the FileChooser backend
+in your desktop's portal configuration.
+
+For a newer release, change the tag in the input URL, run
+`nix flake update gimbal-files`, and rebuild your system.
+
 ## Other distributions
 
 Releases also include a signed prebuilt tarball for x86_64 Linux, for Fedora,
@@ -313,10 +334,11 @@ The apt package does not write an install marker.
 
 ## Updates
 
-Gimbal Files checks GitHub once a day for a newer release. It only tells you;
-it never downloads or installs anything. The apt package updates with
-`sudo apt upgrade` (or `gimbal` on GimbalOS), and tarball users download the new
-tarball. Turn the daily check off in Settings with **Check for updates**.
+The apt and tarball builds check GitHub once a day and show when a newer
+release is available. Update the apt package with `sudo apt upgrade` or
+download the new tarball. Turn the daily check off in Settings with **Check
+for updates**. Nix manages updates for the NixOS package. On Gimbal OS, run
+`gimbal update`.
 
 Only a release notice signed with Gimbal's minisign key is believed, so a
 spoofed or replayed notice cannot make Gimbal report a false update. A

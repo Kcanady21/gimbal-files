@@ -57,6 +57,7 @@ pub mod text {
     pub const CHECKING: &str = "Checking…";
     pub const UP_TO_DATE: &str = "Up to date";
     pub const DEVELOPMENT: &str = "Development build: update checks are off";
+    pub const NIX: &str = "Updates are managed by Nix. On Gimbal OS, run gimbal update.";
     pub const NO_KEY: &str = "This build has no release key";
     pub const OFFLINE: &str = "Could not reach GitHub. Check your connection.";
     pub const TOO_LARGE: &str = "The update notice was too large.";
@@ -82,7 +83,16 @@ pub mod text {
         match kind {
             InstallKind::System => "Update with your system updater (sudo apt upgrade).",
             InstallKind::Tarball => "Download it from the releases page.",
+            InstallKind::Nix => NIX,
             InstallKind::Development => DEVELOPMENT,
+        }
+    }
+
+    pub fn checks_unavailable(kind: InstallKind) -> Option<&'static str> {
+        match kind {
+            InstallKind::Nix => Some(NIX),
+            InstallKind::Development => Some(DEVELOPMENT),
+            InstallKind::System | InstallKind::Tarball => None,
         }
     }
 
@@ -487,6 +497,8 @@ pub enum InstallKind {
     System,
     /// The P2u tarball installed under `~/.local` or another prefix.
     Tarball,
+    /// A binary in the Nix store. Updates are managed by Nix.
+    Nix,
     /// A source or `target/` build. These never check.
     Development,
 }
@@ -496,6 +508,7 @@ impl InstallKind {
         match self {
             Self::System => "system",
             Self::Tarball => "tarball",
+            Self::Nix => "nix",
             Self::Development => "development",
         }
     }
@@ -505,6 +518,9 @@ impl InstallKind {
 pub fn install_kind(canonical_exe: &Path, marker: Option<&InstallMarker>) -> InstallKind {
     if canonical_exe == Path::new("/usr/bin/gimbal-files") {
         return InstallKind::System;
+    }
+    if canonical_exe.starts_with("/nix/store") && canonical_exe != Path::new("/nix/store") {
+        return InstallKind::Nix;
     }
     if let Some(marker) = marker
         && canonical_exe == marker.bin_dir.join("gimbal-files")
@@ -960,6 +976,23 @@ mod tests {
             InstallKind::Tarball
         );
         fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn nix_store_executables_use_system_managed_updates() {
+        let bin_dir = "/nix/store/00000000000000000000000000000000-gimbal-files-0.1.9/bin";
+        let marker = InstallMarker {
+            bin_dir: PathBuf::from(bin_dir),
+        };
+        let executable = marker.bin_dir.join("gimbal-files");
+        assert_eq!(install_kind(&executable, None), InstallKind::Nix);
+        assert_eq!(install_kind(&executable, Some(&marker)), InstallKind::Nix);
+        assert_eq!(
+            install_kind(Path::new("/nix/store-other/bin/gimbal-files"), None),
+            InstallKind::Development
+        );
+        assert_eq!(InstallKind::Nix.as_str(), "nix");
+        assert_eq!(text::checks_unavailable(InstallKind::Nix), Some(text::NIX));
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub fn start_check(process: &Rc<Process>) -> bool {
             None => (false, InstallKind::Development, false),
         }
     };
-    if !enabled || kind == InstallKind::Development || checking {
+    if !enabled || text::checks_unavailable(kind).is_some() || checking {
         return false;
     }
 
@@ -199,7 +199,7 @@ pub fn start_check(process: &Rc<Process>) -> bool {
 }
 
 /// Check at startup and on the daily timer only when the user left checks on,
-/// this is not a development build, and `update.toml` says the day is up.
+/// the install supports checks, and `update.toml` says the day is up.
 fn maybe_check(process: &Rc<Process>) {
     let (enabled, kind, last_check) = {
         let runtime = process.update.borrow();
@@ -212,7 +212,7 @@ fn maybe_check(process: &Rc<Process>) {
             runtime.state.last_check,
         )
     };
-    if !enabled || kind == InstallKind::Development {
+    if !enabled || text::checks_unavailable(kind).is_some() {
         return;
     }
     if update::should_check(update::now_seconds(), last_check) {
@@ -369,8 +369,8 @@ pub fn command(process: &Rc<Process>, _window: WindowId, command: &CheckedComman
         }
         "updates.check" => {
             let status = status(process);
-            if status.kind == InstallKind::Development {
-                return Outcome::Failed(text::DEVELOPMENT.to_string());
+            if let Some(message) = text::checks_unavailable(status.kind) {
+                return Outcome::Failed(message.to_string());
             }
             if !status.check_enabled {
                 return Outcome::Failed(text::CHECKS_OFF.to_string());
@@ -390,8 +390,8 @@ pub fn command(process: &Rc<Process>, _window: WindowId, command: &CheckedComman
 
 impl UpdateStatus {
     pub fn status_text(&self) -> String {
-        if self.kind == InstallKind::Development {
-            return text::DEVELOPMENT.to_string();
+        if let Some(message) = text::checks_unavailable(self.kind) {
+            return message.to_string();
         }
         if !self.check_enabled {
             return text::CHECKS_OFF.to_string();
@@ -467,6 +467,10 @@ mod tests {
         assert_eq!(
             status(InstallKind::Development, None).status_text(),
             "Development build: update checks are off"
+        );
+        assert_eq!(
+            status(InstallKind::Nix, None).status_text(),
+            "Updates are managed by Nix. On Gimbal OS, run gimbal update."
         );
     }
 

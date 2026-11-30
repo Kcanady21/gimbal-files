@@ -545,9 +545,9 @@ impl Header {
         syncing.set(true);
         switch.set_active(status.check_enabled);
         syncing.set(false);
-        let development = status.kind == fm_core::update::InstallKind::Development;
-        switch.set_sensitive(!development);
-        check.set_sensitive(!development && status.check_enabled && !status.checking);
+        let can_check = fm_core::update::text::checks_unavailable(status.kind).is_none();
+        switch.set_sensitive(can_check);
+        check.set_sensitive(can_check && status.check_enabled && !status.checking);
         releases.set_visible(status.releases_visible());
         label.set_text(&status.status_text());
     }
