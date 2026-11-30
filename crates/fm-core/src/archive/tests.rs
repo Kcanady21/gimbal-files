@@ -964,3 +964,64 @@ fn a_dot_slash_root_entry_is_the_root_not_a_refused_entry() {
     assert_eq!(report.refused(), 0, "{:?}", report.items);
     assert_eq!(read(&out.join("a.txt")), b"ok");
 }
+
+#[test]
+fn a_zip_time_is_the_local_wall_clock() {
+    // P2bg review: Info-ZIP, Windows and 7-Zip write a zip entry's time as the
+    // local clock. A1 read it as UTC, five hours off on Kyle's desktop.
+    let scratch = Scratch::new("zip-local-time");
+    let dest = scratch.join("made-elsewhere.zip");
+    {
+        let file = File::create(&dest).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let time = zip::DateTime::from_date_and_time(2026, 11, 29, 13, 44, 0).unwrap();
+        zip.start_file_with_options(
+            SimpleFileOptions::default()
+                .name(&b"a.txt"[..])
+                .last_modified_time(time),
+        )
+        .unwrap();
+        zip.write_all(b"a").unwrap();
+        zip.finish().unwrap();
+    }
+    let index = index_of(&dest);
+    let modified = index.entry(Path::new("a.txt")).unwrap().modified.unwrap();
+    let seconds = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let local = glib::DateTime::from_unix_local(seconds).unwrap();
+    assert_eq!(
+        (local.year(), local.month(), local.day_of_month()),
+        (2026, 11, 29)
+    );
+    assert_eq!((local.hour(), local.minute(), local.second()), (13, 44, 0));
+}
+
+#[test]
+fn every_created_format_keeps_a_files_time() {
+    let scratch = Scratch::new("time-round-trip");
+    let base = scratch.join("src");
+    let file = base.join("dated.txt");
+    write(&file, b"dated");
+    // An even second, because DOS time has two-second resolution.
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_795_995_840);
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    for kind in [
+        ArchiveKind::Zip,
+        ArchiveKind::SevenZ,
+        ArchiveKind::TarGz,
+        ArchiveKind::TarXz,
+    ] {
+        let dest = scratch.join(format!("dated.{}", kind.extension()));
+        archive(kind, std::slice::from_ref(&file), &base, &dest);
+        let index = index_of(&dest);
+        let modified = index.entry(Path::new("dated.txt")).unwrap().modified;
+        assert_eq!(modified, Some(when), "{kind:?}");
+    }
+}

@@ -32,6 +32,7 @@ mod limit;
 mod path;
 mod sevenzfmt;
 mod source;
+mod stats;
 mod tarfmt;
 mod zipfmt;
 
@@ -54,6 +55,7 @@ pub use extract::{
     extract_from_index, extract_one, extract_one_from_index,
 };
 use source::{Pump, Want};
+pub use stats::{Totals, archive_totals, folder_totals};
 
 /// How often extraction and creation report progress at most.
 pub const PROGRESS_INTERVAL_MS: u64 = 250;

@@ -4013,6 +4013,18 @@ impl Process {
                 let Some(ui) = self.window(window) else {
                     return Outcome::Failed("file.properties has no window".to_string());
                 };
+                // A tab inside an archive has only the index to describe its
+                // rows (P2bg). The archive's own path in the `paths` argument
+                // is the empty-space menu's request for the archive summary.
+                if let Some(archive) = self.focused_archive(window) {
+                    let index = self.archive_cache().latest(&archive);
+                    if paths.len() == 1 && paths[0] == archive {
+                        properties::show_archive_summary(&ui, &archive, index);
+                    } else {
+                        properties::show_archive_entries(&ui, &archive, index, &paths);
+                    }
+                    return Outcome::Done;
+                }
                 let scope = if self.focused_admin(window) {
                     fm_core::admin::Scope::Admin
                 } else {

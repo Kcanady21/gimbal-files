@@ -64,7 +64,7 @@ impl Format for ZipFormat {
                     0
                 },
                 packed_size: (kind == EntryKind::File).then(|| entry.compressed_size()),
-                modified: entry.last_modified().map(system_time),
+                modified: entry.last_modified().and_then(system_time),
                 unix_mode: entry.unix_mode().map(|mode| mode & 0o777),
                 encrypted: entry.encrypted(),
                 #[allow(deprecated)]
@@ -165,65 +165,44 @@ fn write_error(error: ZipError) -> ArchiveError {
     }
 }
 
-fn system_time(date: zip::DateTime) -> SystemTime {
-    let year = i64::from(date.year());
-    let days = days_from_civil(year, u32::from(date.month()), u32::from(date.day()));
-    let seconds = days * 86_400
-        + i64::from(date.hour()) * 3600
-        + i64::from(date.minute()) * 60
-        + i64::from(date.second());
-    if seconds >= 0 {
+/// ZIP stores DOS time: the local wall clock, with no zone and two-second
+/// resolution. Info-ZIP, Windows, 7-Zip and file-roller all write it that way,
+/// so Gimbal reads and writes it as local time too. (P2bg review: A1 used UTC,
+/// which put every zip made elsewhere off by the zone's offset, five hours on
+/// Kyle's desktop, in the list, Properties and extracted files' times.)
+fn system_time(date: zip::DateTime) -> Option<SystemTime> {
+    let local = glib::DateTime::from_local(
+        i32::from(date.year()),
+        i32::from(date.month()),
+        i32::from(date.day()),
+        i32::from(date.hour()),
+        i32::from(date.minute()),
+        f64::from(date.second()),
+    )
+    .ok()?;
+    let seconds = local.to_unix();
+    Some(if seconds >= 0 {
         UNIX_EPOCH + Duration::from_secs(seconds as u64)
     } else {
         UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
-    }
+    })
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let year_of_era = year - era * 400;
-    let month_prime = i64::from((month + 9) % 12);
-    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let days = days + 719_468;
-    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
-    let day_of_era = days - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    };
-    (year + i64::from(month <= 2), month as u32, day as u32)
-}
-
-/// ZIP stores DOS time: no zone, two-second resolution. Gimbal reads and
-/// writes it as UTC.
+/// The DOS time for `time` on the local wall clock; see [`system_time`].
 fn zip_time(time: SystemTime) -> Option<zip::DateTime> {
     let seconds = time.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    let days = seconds.div_euclid(86_400);
-    let rest = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let local = glib::DateTime::from_unix_local(seconds).ok()?;
+    let year = local.year();
     if !(1980..=2107).contains(&year) {
         return None;
     }
     zip::DateTime::from_date_and_time(
         year as u16,
-        month as u8,
-        day as u8,
-        (rest / 3600) as u8,
-        ((rest % 3600) / 60) as u8,
-        (rest % 60) as u8,
+        local.month() as u8,
+        local.day_of_month() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
     )
     .ok()
 }

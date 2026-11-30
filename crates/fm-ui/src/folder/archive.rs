@@ -16,6 +16,7 @@ use gtk::gio;
 use gtk::glib;
 
 use fm_core::archive::{ArchiveIndex, Entry, EntryKind};
+use fm_core::properties::{self, Permissions, SummaryItem};
 
 /// The most archive indexes one process keeps. Four covers the archive a user
 /// is browsing, its neighbour, and the two most recent detours; moving within
@@ -26,8 +27,6 @@ pub const CACHE_LIMIT: usize = 4;
 pub const READ_ONLY: &str = "Archives are read-only in Gimbal.";
 /// A command that only makes sense for a real file or folder.
 pub const NOT_AVAILABLE: &str = "Not available inside an archive.";
-/// The full Properties window reads real paths; A2 refuses it.
-pub const PROPERTIES_LATER: &str = "Properties of archive entries comes in a later update.";
 /// Search over an index is not wired yet.
 pub const SEARCH_LATER: &str = "Search inside archives comes in a later update.";
 
@@ -124,7 +123,7 @@ pub fn warning(entry: &Entry) -> Option<String> {
 /// The `standard::content-type` a row reports. Folders and links use GIO's
 /// own names so the Type column, dimming and default-app icon agree with a
 /// real folder listing.
-fn content_type_for(entry: &Entry) -> String {
+pub(crate) fn content_type_for(entry: &Entry) -> String {
     match entry.kind {
         EntryKind::Folder => "inode/directory".to_string(),
         EntryKind::Symlink => "inode/symlink".to_string(),
@@ -142,6 +141,234 @@ fn file_type_for(entry: &Entry) -> gio::FileType {
         EntryKind::Symlink => gio::FileType::SymbolicLink,
         EntryKind::File | EntryKind::Other => gio::FileType::Regular,
     }
+}
+
+/// The entry an inner path names. [`ArchiveIndex::entry`] deliberately finds
+/// only safe names, so an unsafe entry kept at the root is looked up there by
+/// its exact stored path.
+pub fn entry_at<'a>(index: &'a ArchiveIndex, inner: &Path) -> Option<&'a Entry> {
+    index.entry(inner).or_else(|| {
+        index
+            .children("")
+            .iter()
+            .find(|entry| entry.unsafe_path && Path::new(&entry.path) == inner)
+    })
+}
+
+/// The words for one row's Properties window inside an archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveEntryFacts {
+    pub name: String,
+    pub is_dir: bool,
+    pub content_type: String,
+    pub type_text: String,
+    pub size_text: String,
+    pub packed_text: Option<String>,
+    pub modified_text: String,
+    pub permissions: Option<Permissions>,
+    pub link_target: Option<String>,
+    pub inside_text: String,
+    pub inside_path: PathBuf,
+    pub notes: Vec<String>,
+}
+
+/// The words for a several-row Properties window inside an archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveMultiFacts {
+    pub item_count: String,
+    pub type_tally: String,
+    pub size_text: String,
+    pub packed_text: Option<String>,
+    pub inside_text: String,
+    pub inside_path: PathBuf,
+}
+
+/// The words for the archive as a whole, shown from inside it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveSummaryFacts {
+    pub name: String,
+    pub format: &'static str,
+    pub path: PathBuf,
+    pub size_on_disk: u64,
+    pub contents_text: String,
+    pub compression_text: String,
+    pub encrypted_entries: u64,
+    pub modified_text: String,
+}
+
+/// The facts for one archive entry, all from the index the tab already listed.
+pub fn entry_facts(index: &ArchiveIndex, archive: &Path, entry: &Entry) -> ArchiveEntryFacts {
+    let content_type = content_type_for(entry);
+    let type_text = match entry.kind {
+        EntryKind::Folder => "Folder".to_string(),
+        EntryKind::Symlink => match &entry.link_target {
+            Some(target) => format!("Symbolic link to {}", target.to_string_lossy()),
+            None => "Symbolic link".to_string(),
+        },
+        EntryKind::File | EntryKind::Other => super::list::type_text(false, Some(&content_type)),
+    };
+
+    let (size_text, packed_text) = if entry.is_folder() {
+        let totals = fm_core::archive::folder_totals(index, Path::new(&entry.path));
+        (
+            properties::folder_size_text(
+                totals.bytes,
+                &properties::contents_text(totals.files, totals.folders),
+                false,
+            ),
+            totals
+                .packed
+                .map(|packed| properties::packed_size_text(packed, totals.bytes)),
+        )
+    } else {
+        (
+            properties::file_size_text(entry.size),
+            entry
+                .packed_size
+                .map(|packed| properties::packed_size_text(packed, entry.size)),
+        )
+    };
+
+    let inner = inner_parent(entry);
+    let archive_name = properties::display_name(archive);
+    let mut notes = Vec::new();
+    if entry.encrypted {
+        notes.push("Encrypted: extracting needs a password.".to_string());
+    }
+    if let Some(warning) = warning(entry) {
+        // `warning` puts encryption first; the note above already says it.
+        if !entry.encrypted || !warning.contains("password") {
+            notes.push(warning);
+        }
+    }
+    if entry.synthesised {
+        notes.push("Added by Gimbal: the archive doesn't list this folder itself.".to_string());
+    }
+
+    ArchiveEntryFacts {
+        name: entry.name().to_string_lossy().into_owned(),
+        is_dir: entry.is_folder(),
+        content_type,
+        type_text,
+        size_text,
+        packed_text,
+        modified_text: archive_date(entry.modified),
+        permissions: entry
+            .unix_mode
+            .map(|mode| properties::permissions(mode, entry.is_folder())),
+        link_target: entry
+            .link_target
+            .as_ref()
+            .map(|target| target.to_string_lossy().into_owned()),
+        inside_text: properties::inside_text(&archive_name, &inner),
+        inside_path: inside_location(archive, &inner),
+        notes,
+    }
+}
+
+/// The facts for several selected entries, summed from the index.
+pub fn multi_facts(index: &ArchiveIndex, archive: &Path, entries: &[Entry]) -> ArchiveMultiFacts {
+    let summaries: Vec<SummaryItem> = entries
+        .iter()
+        .map(|entry| SummaryItem {
+            is_dir: entry.is_folder(),
+            type_description: summary_type(entry),
+        })
+        .collect();
+
+    let mut size = 0u64;
+    let mut packed = Some(0u64);
+    for entry in entries {
+        let (bytes, entry_packed) = if entry.is_folder() {
+            let totals = fm_core::archive::folder_totals(index, Path::new(&entry.path));
+            (totals.bytes, totals.packed)
+        } else {
+            (entry.size, entry.packed_size)
+        };
+        size = size.saturating_add(bytes);
+        packed = match (packed, entry_packed) {
+            (Some(sum), Some(part)) => Some(sum.saturating_add(part)),
+            _ => None,
+        };
+    }
+    let packed = packed.filter(|_| !entries.is_empty());
+
+    let inner = entries.first().map(inner_parent).unwrap_or_default();
+    let archive_name = properties::display_name(archive);
+    ArchiveMultiFacts {
+        item_count: properties::item_count(&summaries),
+        type_tally: properties::type_tally(&summaries),
+        size_text: fm_core::preview::format_size(size),
+        packed_text: packed.map(|packed| properties::packed_size_text(packed, size)),
+        inside_text: properties::inside_text(&archive_name, &inner),
+        inside_path: inside_location(archive, &inner),
+    }
+}
+
+/// The facts for the archive as a whole. `size_on_disk` and `modified` are the
+/// archive file's own metadata, read by the caller on the GTK thread.
+pub fn summary_facts(
+    index: &ArchiveIndex,
+    archive: &Path,
+    size_on_disk: u64,
+    modified: Option<SystemTime>,
+) -> ArchiveSummaryFacts {
+    let totals = fm_core::archive::archive_totals(index);
+    ArchiveSummaryFacts {
+        name: properties::display_name(archive),
+        format: index.kind().label(),
+        path: archive.to_path_buf(),
+        size_on_disk,
+        contents_text: properties::folder_size_text(
+            totals.bytes,
+            &properties::contents_text(totals.files, totals.folders),
+            false,
+        ),
+        compression_text: properties::compression_text(totals.bytes, size_on_disk),
+        encrypted_entries: totals.encrypted,
+        modified_text: archive_date(modified),
+    }
+}
+
+fn summary_type(entry: &Entry) -> String {
+    if entry.is_folder() {
+        return "Folder".to_string();
+    }
+    if entry.kind == EntryKind::Symlink {
+        return "Symbolic link".to_string();
+    }
+    let content_type = content_type_for(entry);
+    let description = gio::content_type_get_description(&content_type);
+    if description.is_empty() {
+        content_type
+    } else {
+        description.to_string()
+    }
+}
+
+fn inner_parent(entry: &Entry) -> PathBuf {
+    if entry.unsafe_path {
+        return PathBuf::new();
+    }
+    Path::new(&entry.path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+fn inside_location(archive: &Path, inner: &Path) -> PathBuf {
+    if inner.as_os_str().is_empty() {
+        archive.to_path_buf()
+    } else {
+        archive.join(inner)
+    }
+}
+
+fn archive_date(time: Option<SystemTime>) -> String {
+    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .map(|seconds| properties::date_text(Some(seconds)))
+        .unwrap_or_else(|| "—".to_string())
 }
 
 /// Builds the synthetic `gio::FileInfo` one archive entry row needs.
@@ -223,7 +450,6 @@ pub fn route(command: &str) -> Route {
         // These read or write real paths and have no archive meaning even
         // after A3. Copy, Copy To… and Open With now work on rows.
         "file.set-default-app" | "file.open-as-admin" => Route::Refuse(NOT_AVAILABLE),
-        "file.properties" => Route::Refuse(PROPERTIES_LATER),
         _ => Route::Allow,
     }
 }
@@ -286,6 +512,222 @@ mod tests {
         )
         .unwrap();
         Arc::new(fm_core::archive::list(&dest, &ArchiveLimits::default(), &|| false).unwrap())
+    }
+
+    fn properties_zip(name: &str) -> (PathBuf, PathBuf, ArchiveIndex) {
+        let root = scratch(name);
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("docs/deep")).unwrap();
+        std::fs::write(source.join("docs/a.txt"), b"hello").unwrap();
+        std::fs::write(source.join("docs/b.txt"), b"world!").unwrap();
+        std::fs::write(source.join("docs/deep/c.txt"), b"deep").unwrap();
+        std::fs::write(source.join("root.txt"), b"root").unwrap();
+        std::os::unix::fs::symlink("root.txt", source.join("link")).unwrap();
+        let zip = root.join("photos.zip");
+        create(
+            ArchiveKind::Zip,
+            &[
+                source.join("docs"),
+                source.join("root.txt"),
+                source.join("link"),
+            ],
+            &source,
+            &zip,
+            CreateOptions::default(),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false).unwrap();
+        (root, zip, index)
+    }
+
+    #[test]
+    fn a_file_entry_has_its_size_type_packed_modified_permissions_and_inside() {
+        let (root, zip, index) = properties_zip("facts-file");
+        let entry = index.entry(Path::new("root.txt")).unwrap();
+        let facts = entry_facts(&index, &zip, entry);
+        assert_eq!(facts.name, "root.txt");
+        assert!(!facts.is_dir);
+        assert_eq!(facts.size_text, properties::file_size_text(4));
+        assert!(
+            facts
+                .packed_text
+                .as_deref()
+                .is_some_and(|text| text.contains("packed ("))
+        );
+        assert_ne!(facts.modified_text, "—");
+        assert!(facts.permissions.is_some());
+        assert_eq!(facts.permissions.as_ref().unwrap().octal.len(), 4);
+        assert_eq!(facts.inside_text, "photos.zip");
+        assert_eq!(facts.inside_path, zip);
+        assert!(facts.notes.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_entry_totals_its_contents_from_the_index() {
+        let (root, zip, index) = properties_zip("facts-folder");
+        let entry = index.entry(Path::new("docs")).unwrap();
+        let facts = entry_facts(&index, &zip, entry);
+        assert!(facts.is_dir);
+        assert_eq!(facts.type_text, "Folder");
+        assert_eq!(
+            facts.size_text,
+            properties::folder_size_text(15, "3 files, 1 folder", false)
+        );
+        assert!(facts.packed_text.is_some());
+        assert_eq!(facts.inside_text, "photos.zip");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_link_names_its_target_and_never_follows_it() {
+        let (root, zip, index) = properties_zip("facts-link");
+        let entry = index.entry(Path::new("link")).unwrap();
+        let facts = entry_facts(&index, &zip, entry);
+        assert_eq!(facts.type_text, "Symbolic link to root.txt");
+        assert_eq!(facts.link_target.as_deref(), Some("root.txt"));
+        assert!(!facts.is_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_encrypted_entry_says_extracting_needs_a_password_once() {
+        let root = scratch("facts-encrypted");
+        let path = root.join("enc.zip");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../fm-core/src/archive/fixtures/enc.zip"),
+        )
+        .unwrap();
+        let index = fm_core::archive::list(&path, &ArchiveLimits::default(), &|| false).unwrap();
+        let entry = index
+            .children("")
+            .iter()
+            .find(|entry| entry.encrypted)
+            .expect("the fixture holds an encrypted entry");
+        let facts = entry_facts(&index, &path, entry);
+        assert!(
+            facts
+                .notes
+                .contains(&"Encrypted: extracting needs a password.".to_string())
+        );
+        assert!(
+            !facts
+                .notes
+                .iter()
+                .any(|note| note.contains("password-protected"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_synthesised_folder_says_the_archive_never_listed_it() {
+        let root = scratch("facts-synthesised");
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("one/two")).unwrap();
+        std::fs::write(source.join("one/two/three.txt"), b"deep").unwrap();
+        let zip = root.join("a.zip");
+        create(
+            ArchiveKind::Zip,
+            &[source.join("one/two/three.txt")],
+            &source,
+            &zip,
+            CreateOptions::default(),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false).unwrap();
+        let entry = index
+            .entry(Path::new("one"))
+            .expect("the synthesised parent");
+        assert!(entry.synthesised);
+        let facts = entry_facts(&index, &zip, entry);
+        assert!(facts.notes.contains(
+            &"Added by Gimbal: the archive doesn't list this folder itself.".to_string()
+        ));
+        assert_eq!(
+            facts.size_text,
+            properties::folder_size_text(4, "1 file, 1 folder", false)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_entry_without_a_mode_or_time_reads_not_stored_and_a_dash() {
+        let (root, zip, index) = properties_zip("facts-bare");
+        let mut entry = index.entry(Path::new("root.txt")).unwrap().clone();
+        entry.unix_mode = None;
+        entry.modified = None;
+        let facts = entry_facts(&index, &zip, &entry);
+        assert!(facts.permissions.is_none());
+        assert_eq!(facts.modified_text, "—");
+        assert!(facts.packed_text.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tar_entry_has_no_packed_row() {
+        let root = scratch("facts-tar");
+        let source = root.join("source");
+        std::fs::create_dir_all(source.join("docs")).unwrap();
+        std::fs::write(source.join("docs/a.txt"), b"hello").unwrap();
+        let tar = root.join("a.tar.gz");
+        create(
+            ArchiveKind::TarGz,
+            &[source.join("docs")],
+            &source,
+            &tar,
+            CreateOptions::default(),
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        let index = fm_core::archive::list(&tar, &ArchiveLimits::default(), &|| false).unwrap();
+        let entry = index.entry(Path::new("docs")).unwrap();
+        let facts = entry_facts(&index, &tar, entry);
+        assert!(facts.packed_text.is_none());
+        let file = index.entry(Path::new("docs/a.txt")).unwrap();
+        assert!(entry_facts(&index, &tar, file).packed_text.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_archive_summary_counts_everything_and_reports_compression() {
+        let (root, zip, index) = properties_zip("facts-summary");
+        let metadata = std::fs::metadata(&zip).unwrap();
+        let facts = summary_facts(&index, &zip, metadata.len(), metadata.modified().ok());
+        assert_eq!(facts.name, "photos.zip");
+        assert_eq!(facts.format, "ZIP");
+        assert_eq!(facts.path, zip);
+        assert!(facts.size_on_disk > 0);
+        assert_eq!(
+            facts.contents_text,
+            properties::folder_size_text(19, "5 files, 2 folders", false)
+        );
+        assert!(facts.compression_text.starts_with("Compressed to "));
+        assert_eq!(facts.encrypted_entries, 0);
+        assert_ne!(facts.modified_text, "—");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn several_entries_sum_their_sizes_and_packed_sizes() {
+        let (root, zip, index) = properties_zip("facts-multi");
+        let entries: Vec<Entry> = ["docs/a.txt", "docs/b.txt"]
+            .iter()
+            .map(|path| index.entry(Path::new(path)).unwrap().clone())
+            .collect();
+        let facts = multi_facts(&index, &zip, &entries);
+        assert_eq!(facts.item_count, "2 items: 2 files");
+        assert!(facts.type_tally.contains('2'));
+        assert_eq!(facts.size_text, fm_core::preview::format_size(11));
+        assert!(facts.packed_text.is_some());
+        assert_eq!(facts.inside_text, "photos.zip › docs");
+        assert_eq!(facts.inside_path, zip.join("docs"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -439,13 +881,13 @@ mod tests {
         for command in ["file.set-default-app", "file.open-as-admin"] {
             assert_eq!(route(command), Route::Refuse(NOT_AVAILABLE), "{command}");
         }
-        assert_eq!(route("file.properties"), Route::Refuse(PROPERTIES_LATER));
         assert_eq!(route("search.open"), Route::Refuse(SEARCH_LATER));
         for command in [
             "file.copy",
             "file.copy-to-clipboard",
             "file.open",
             "file.open-with",
+            "file.properties",
             "nav.go",
             "nav.back",
             "nav.up",

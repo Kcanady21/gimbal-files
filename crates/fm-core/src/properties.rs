@@ -16,6 +16,10 @@ pub const UNKNOWN: &str = "Unknown";
 pub const CALCULATING: &str = "Calculating…";
 /// The one note for a folder walk that hit entries it could not read.
 pub const UNREADABLE_NOTE: &str = "Some items couldn't be read";
+/// An archive entry whose format records no permissions.
+pub const NOT_STORED: &str = "Not stored";
+/// The separator between an archive's name and the folder inside it.
+pub const INSIDE_SEPARATOR: &str = " › ";
 
 /// The words for one permission triple and the mode's other facts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +187,59 @@ pub fn folder_size_text(bytes: u64, items: &str, unreadable: bool) -> String {
     text
 }
 
+/// `N files, M folders`, always naming both kinds. Used for an archive's
+/// contents, where a count of zero is still meaningful.
+pub fn contents_text(files: u64, folders: u64) -> String {
+    format!(
+        "{} {}, {} {}",
+        files,
+        if files == 1 { "file" } else { "files" },
+        folders,
+        if folders == 1 { "folder" } else { "folders" }
+    )
+}
+
+/// A packed size and its share of the unpacked size, as `1.2 MB packed (38%)`.
+/// The share is left out when the unpacked size is zero.
+pub fn packed_size_text(packed: u64, unpacked: u64) -> String {
+    let size = crate::preview::format_size(packed);
+    match percent(packed, unpacked) {
+        Some(share) => format!("{size} packed ({share}%)"),
+        None => format!("{size} packed"),
+    }
+}
+
+/// `Compressed to 31% of its contents`, from the unpacked total and the
+/// archive file's size. An empty archive has no share to report.
+pub fn compression_text(unpacked: u64, archive_bytes: u64) -> String {
+    // The archive's size as a share of what it unpacks to: a 1,271-byte zip
+    // of 3,027 bytes is "Compressed to 42%". (P2bg review: this was inverted
+    // and printed 238%.)
+    match percent(archive_bytes, unpacked) {
+        Some(share) => format!("Compressed to {share}% of its contents"),
+        None => UNKNOWN.to_string(),
+    }
+}
+
+/// The archive's name and the folder inside it, as `photos.zip › docs/2024`.
+/// An entry at the archive's root names only the archive.
+pub fn inside_text(archive_name: &str, inner_folder: &Path) -> String {
+    let inner = inner_folder.display().to_string();
+    if inner.is_empty() {
+        archive_name.to_string()
+    } else {
+        format!("{archive_name}{INSIDE_SEPARATOR}{inner}")
+    }
+}
+
+fn percent(part: u64, whole: u64) -> Option<u64> {
+    if whole == 0 {
+        return None;
+    }
+    let rounded = (u128::from(part) * 100 + u128::from(whole) / 2) / u128::from(whole);
+    Some(u64::try_from(rounded).unwrap_or(u64::MAX))
+}
+
 /// A path's last component, for a missing or non-UTF-8 name.
 pub fn display_name(path: &Path) -> String {
     path.file_name()
@@ -345,5 +402,48 @@ mod tests {
     fn a_file_size_shows_the_human_and_exact_forms() {
         assert_eq!(file_size_text(4_904), "4.8 KiB (4904 bytes)");
         assert_eq!(file_size_text(12), "12 B (12 bytes)");
+    }
+
+    #[test]
+    fn archive_contents_always_name_both_kinds() {
+        assert_eq!(contents_text(0, 0), "0 files, 0 folders");
+        assert_eq!(contents_text(1, 1), "1 file, 1 folder");
+        assert_eq!(contents_text(3, 2), "3 files, 2 folders");
+    }
+
+    #[test]
+    fn packed_sizes_carry_their_share_and_omit_it_for_an_empty_file() {
+        assert_eq!(packed_size_text(1024, 4096), "1.0 KiB packed (25%)");
+        assert_eq!(packed_size_text(0, 0), "0 B packed");
+        assert_eq!(packed_size_text(5, 0), "5 B packed");
+    }
+
+    #[test]
+    fn compression_text_reports_the_archives_share() {
+        // (unpacked, archive_bytes), the order the summary passes them.
+        assert_eq!(
+            compression_text(10_000, 3_100),
+            "Compressed to 31% of its contents"
+        );
+        assert_eq!(compression_text(0, 0), UNKNOWN);
+        assert_eq!(compression_text(0, 10), UNKNOWN);
+        assert_eq!(
+            compression_text(10_000, 3_200),
+            "Compressed to 32% of its contents"
+        );
+        // The live seed: sample.zip is 1,271 bytes holding 3,027.
+        assert_eq!(
+            compression_text(3_027, 1_271),
+            "Compressed to 42% of its contents"
+        );
+    }
+
+    #[test]
+    fn inside_text_names_the_archive_and_the_folder_inside_it() {
+        assert_eq!(
+            inside_text("photos.zip", Path::new("docs/2024")),
+            "photos.zip › docs/2024"
+        );
+        assert_eq!(inside_text("photos.zip", Path::new("")), "photos.zip");
     }
 }

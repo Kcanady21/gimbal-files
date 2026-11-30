@@ -458,11 +458,12 @@ pub fn background_menu_in_scope(
     menu
 }
 
-/// The item menu for one row inside an archive (P2bd, extended by P2bf).
+/// The item menu for one row inside an archive (P2bd, extended by P2bf and
+/// P2bg).
 ///
 /// A folder opens and copies out; a file also opens with a chosen app. Both
-/// offer Extract To…, which copies that one row into a folder. Properties
-/// still stays out.
+/// offer Extract To…, which copies that one row into a folder, and Properties,
+/// which reads the same index the row came from.
 pub fn archive_item_menu(is_folder: bool, paths: &[PathBuf]) -> Vec<MenuItem> {
     let mut menu = vec![item(
         "Open",
@@ -489,12 +490,18 @@ pub fn archive_item_menu(is_folder: bool, paths: &[PathBuf]) -> Vec<MenuItem> {
             paths: paths.to_vec(),
         },
     ));
+    menu.push(item(
+        "Properties",
+        "file.properties",
+        MenuAction::Command(path_args(paths)),
+    ));
     menu
 }
 
-/// The empty-space menu inside an archive (P2bd): Extract All To…, then
-/// navigation and the view settings. No New Folder, New File, Paste, Pin,
-/// Disk Usage or Properties: all of those act on a real folder.
+/// The empty-space menu inside an archive (P2bd, extended by P2bg): Extract
+/// All To…, navigation, the view settings, then Properties of the archive as
+/// a whole. No New Folder, New File, Paste, Pin or Disk Usage: all of those
+/// act on a real folder.
 pub fn archive_background_menu(
     show_hidden: bool,
     list_mode: bool,
@@ -533,6 +540,16 @@ pub fn archive_background_menu(
         ),
         separator(),
         item("Settings…", "app.settings", MenuAction::Command(Vec::new())),
+        // The archive's own summary, as the folder background menu's
+        // Properties row is the folder's.
+        item(
+            "Properties",
+            "file.properties",
+            MenuAction::Command(vec![(
+                "paths".to_string(),
+                archive.to_string_lossy().into_owned(),
+            )]),
+        ),
     ]
 }
 
@@ -1180,20 +1197,20 @@ mod tests {
     }
 
     #[test]
-    fn an_archive_row_opens_copies_and_extracts() {
+    fn an_archive_row_opens_copies_extracts_and_shows_properties() {
         let paths = vec![PathBuf::from("/tmp/a.zip/docs")];
         assert_eq!(
             labels(&archive_item_menu(true, &paths)),
-            ["Open", "Copy", "Extract To…"]
+            ["Open", "Copy", "Extract To…", "Properties"]
         );
         assert_eq!(
             labels(&archive_item_menu(false, &paths)),
-            ["Open", "Open With", "Copy", "Extract To…"]
+            ["Open", "Open With", "Copy", "Extract To…", "Properties"]
         );
     }
 
     #[test]
-    fn the_archive_background_menu_has_refresh_and_the_view_items_without_writes() {
+    fn the_archive_background_menu_has_refresh_the_view_items_and_properties() {
         assert_eq!(
             shape(&archive_background_menu(
                 false,
@@ -1209,20 +1226,21 @@ mod tests {
                 "Switch to List View",
                 "Show Hidden Files",
                 "|",
-                "Settings…"
+                "Settings…",
+                "Properties"
             ]
         );
         let menu = archive_background_menu(true, true, Path::new("/tmp/a.zip"));
         let labels = labels(&menu);
         assert!(labels.contains(&"Hide Hidden Files"));
         assert!(labels.contains(&"Switch to Grid View"));
+        assert!(labels.contains(&"Properties"));
         for forbidden in [
             "New Folder…",
             "New File…",
             "Paste",
             "Pin This Folder",
             "Disk Usage",
-            "Properties",
             "Undo",
         ] {
             assert!(
@@ -1230,6 +1248,15 @@ mod tests {
                 "{forbidden} must not be in an archive's empty-space menu"
             );
         }
+        // The archive's own path, not the folder inside it, names the summary.
+        let properties = menu
+            .iter()
+            .find(|item| item.command == "file.properties")
+            .expect("Properties");
+        assert_eq!(
+            properties.action,
+            MenuAction::Command(vec![("paths".to_string(), "/tmp/a.zip".to_string())])
+        );
     }
 
     #[test]
