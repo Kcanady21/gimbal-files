@@ -5075,10 +5075,25 @@ impl Process {
         let Some(ui) = self.window(window) else {
             return Outcome::Failed("the target window is gone".to_string());
         };
-        // Inside an archive a copy is a private Gimbal type: other apps must
-        // see nothing they can paste, and a Gimbal paste becomes an Extract.
-        if self.focused_archive(window).is_some() {
-            return match clipboard::write_archive_entries(&ui.display(), &paths) {
+        // Inside an archive the clipboard carries Gimbal's own provider: a
+        // Gimbal paste reads the private value and becomes an Extract, while
+        // another app asks for `text/uri-list` and gets cache copies.
+        if let Some(archive) = self.focused_archive(window) {
+            let index = self.archive_cache().latest(&archive);
+            let Some(export) = crate::archive_export::ArchiveExport::new(
+                archive,
+                index.as_deref(),
+                &paths,
+                true,
+                Rc::downgrade(self),
+                window,
+            ) else {
+                return Outcome::Failed("the archive selection could not be copied".to_string());
+            };
+            if export.shows_too_large() {
+                ui.show_summary(crate::archive_export::TOO_LARGE, None);
+            }
+            return match clipboard::write_archive_entries(&ui.display(), export.upcast_ref()) {
                 Ok(()) => {
                     crate::log!(
                         "fileops",
@@ -5624,7 +5639,10 @@ impl Process {
         if let Some(ui) = self.window(window) {
             if matches!(request, Request::Undo) && message.contains("nothing to undo") {
                 ui.show_nothing_to_undo();
-            } else if matches!(request, Request::OpenArchiveEntry { .. }) {
+            } else if matches!(
+                request,
+                Request::OpenArchiveEntry { .. } | Request::ExportArchiveEntries { .. }
+            ) {
                 // A1's sentence is the whole answer for a refused entry.
                 ui.show_summary(message, None);
             } else {

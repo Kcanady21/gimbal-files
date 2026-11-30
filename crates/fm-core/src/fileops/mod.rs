@@ -117,6 +117,16 @@ pub enum Request {
         chooser: bool,
         scope: Scope,
     },
+    /// Gimbal's own private job for handing archive entries to another
+    /// application: it extracts the named entries into one fresh folder under
+    /// the archive-out cache. It has no undo record and never appears in a
+    /// menu; the content provider submits it when another app asks for a file
+    /// format.
+    ExportArchiveEntries {
+        archive: PathBuf,
+        entries: Vec<OsString>,
+        scope: Scope,
+    },
     /// Permanently delete native paths. The UI only builds this after its
     /// irreversible-operation confirmation.
     DeletePermanent {
@@ -189,6 +199,13 @@ impl Request {
                 entry.to_string_lossy(),
                 archive.display()
             ),
+            Request::ExportArchiveEntries {
+                archive, entries, ..
+            } => format!(
+                "prepare {} item(s) from {} for another app",
+                entries.len(),
+                archive.display()
+            ),
             Request::DeletePermanent { paths, .. } => {
                 format!("permanently delete {} item(s)", paths.len())
             }
@@ -218,6 +235,7 @@ impl Request {
             | Request::Compress { scope, .. }
             | Request::Extract { scope, .. }
             | Request::OpenArchiveEntry { scope, .. }
+            | Request::ExportArchiveEntries { scope, .. }
             | Request::DeletePermanent { scope, .. } => *scope,
             Request::Copy { scope, .. } | Request::Move { scope, .. } => *scope,
             Request::Restore { .. }
@@ -248,6 +266,7 @@ impl Request {
             | Request::Compress { scope: source, .. }
             | Request::Extract { scope: source, .. }
             | Request::OpenArchiveEntry { scope: source, .. }
+            | Request::ExportArchiveEntries { scope: source, .. }
             | Request::DeletePermanent { scope: source, .. } => {
                 *source = scope;
             }
@@ -659,6 +678,9 @@ pub enum Action {
     /// Write the read-only cache copy for opening one archive entry. It is a
     /// private job, never a catalogue command.
     Open,
+    /// Write a copy of one archive entry into the archive-out cache for
+    /// another application. Also private, never a catalogue command.
+    Export,
     Restore,
     Empty,
     /// Permanent deletion of one selected Trash item. It is a different
@@ -681,6 +703,7 @@ impl Action {
             Action::Compress => "compress",
             Action::Extract => "extract",
             Action::Open => "open",
+            Action::Export => "export",
             Action::Restore => "restore",
             Action::Empty => "delete",
             Action::DeleteSelected => "delete selected",
@@ -699,6 +722,7 @@ impl Action {
             Action::Compress => "compressed",
             Action::Extract => "extracted",
             Action::Open => "opened",
+            Action::Export => "prepared",
             Action::Restore => "restored",
             Action::Empty => "deleted",
             Action::DeleteSelected => "deleted",
@@ -1579,6 +1603,13 @@ impl FileOperations {
             } => plan_open_archive_entry(archive, entry, app.clone(), *chooser, *scope, &|index| {
                 self.remember_index(archive, index)
             }),
+            Request::ExportArchiveEntries {
+                archive,
+                entries,
+                scope,
+            } => plan_export_archive_entries(archive, entries, *scope, &|index| {
+                self.remember_index(archive, index)
+            }),
             Request::DeletePermanent { paths, scope } => plan_delete_permanent(paths, *scope),
             Request::Restore { items } => plan_restore(self.trash.as_ref(), items),
             Request::EmptyTrash => plan_empty(self.trash.as_ref()),
@@ -1636,6 +1667,10 @@ impl FileOperations {
 
         if matches!(plan.request, Request::OpenArchiveEntry { .. }) {
             return Ok(self.execute_open_archive_entry(plan, cancellable, progress));
+        }
+
+        if matches!(plan.request, Request::ExportArchiveEntries { .. }) {
+            return Ok(self.execute_export_archive_entries(plan, cancellable, progress));
         }
 
         log_event(&format!("starting {}", plan.request.summary()));
@@ -2367,6 +2402,7 @@ impl FileOperations {
                 | Action::Compress
                 | Action::Extract
                 | Action::Open
+                | Action::Export
                 | Action::Restore
                 | Action::Empty
                 | Action::DeleteSelected
@@ -3062,6 +3098,129 @@ fn plan_open_archive_entry(
             keep_both: false,
             trash: None,
         }],
+        undo: None,
+        problem: None,
+        scope,
+        target_scope: scope,
+    }
+}
+
+/// A1's sentence for an entry an export leaves out, or `None` when the entry
+/// can be copied out. Folders are allowed; A1 skips links and special files
+/// inside them when it writes the tree.
+fn export_refusal(entry: &crate::archive::Entry) -> Option<String> {
+    if entry.encrypted {
+        Some(
+            crate::archive::ArchiveError::Encrypted {
+                entry: entry.path.clone(),
+            }
+            .to_string(),
+        )
+    } else if entry.unsafe_path {
+        Some(
+            crate::archive::ArchiveError::UnsafeEntry {
+                entry: entry.path.clone(),
+            }
+            .to_string(),
+        )
+    } else if let Some(method) = &entry.unsupported {
+        Some(
+            crate::archive::ArchiveError::UnsupportedEntry {
+                entry: entry.path.clone(),
+                method: method.clone(),
+            }
+            .to_string(),
+        )
+    } else if entry.kind == crate::archive::EntryKind::Symlink {
+        Some("symbolic links are not extracted".to_string())
+    } else if entry.kind == crate::archive::EntryKind::Other {
+        Some("special files are not extracted".to_string())
+    } else {
+        None
+    }
+}
+
+fn plan_export_archive_entries(
+    archive: &Path,
+    entries: &[OsString],
+    scope: Scope,
+    remember: &dyn Fn(&crate::archive::ArchiveIndex),
+) -> Plan {
+    let request = Request::ExportArchiveEntries {
+        archive: archive.to_path_buf(),
+        entries: entries.to_vec(),
+        scope,
+    };
+    let empty = |problem: String| Plan {
+        request: request.clone(),
+        steps: Vec::new(),
+        undo: None,
+        problem: Some(problem),
+        scope,
+        target_scope: scope,
+    };
+    if scope == Scope::Admin {
+        return empty(
+            "Copying out of an archive isn't available in an administrator tab.".to_string(),
+        );
+    }
+    if entries.is_empty() {
+        return empty("Choose at least one item to hand to another app.".to_string());
+    }
+    if !fs::metadata(archive).is_ok_and(|metadata| metadata.is_file()) {
+        return empty("The archive is missing.".to_string());
+    }
+    let limits = crate::archive::ArchiveLimits::default();
+    let cancel = || false;
+    let index = match crate::archive::list(archive, &limits, &cancel) {
+        Ok(index) => index,
+        Err(error) => return empty(error.to_string()),
+    };
+    remember(&index);
+
+    let mut steps = Vec::with_capacity(entries.len());
+    let mut exportable = 0usize;
+    let mut first_refusal: Option<String> = None;
+    for entry in entries {
+        let inner = Path::new(entry);
+        let found = index.entry(inner).or_else(|| {
+            index
+                .children("")
+                .iter()
+                .find(|candidate| candidate.unsafe_path && Path::new(&candidate.path) == inner)
+        });
+        let refusal = match found {
+            Some(found) => export_refusal(found),
+            None => Some(
+                crate::archive::ArchiveError::NotFound {
+                    entry: entry.clone(),
+                }
+                .to_string(),
+            ),
+        };
+        if refusal.is_none() {
+            exportable += 1;
+        } else if first_refusal.is_none() {
+            first_refusal = refusal;
+        }
+        steps.push(Step {
+            action: Action::Export,
+            source: Some(archive.join(inner)),
+            target: None,
+            conflict: None,
+            keep_both: false,
+            trash: None,
+        });
+    }
+    if exportable == 0 {
+        return empty(
+            first_refusal.unwrap_or_else(|| "Nothing could be handed to another app.".to_string()),
+        );
+    }
+
+    Plan {
+        request,
+        steps,
         undo: None,
         problem: None,
         scope,
@@ -3809,8 +3968,16 @@ pub fn archive_open_cache_root() -> PathBuf {
         .join("archive-open")
 }
 
-/// Whether a folder name is one [`next_open_id`] made: `<pid>-<nanos>-<n>`.
-fn is_open_id(name: &OsStr) -> bool {
+/// Gimbal's own archive-out cache: copies handed to another application, one
+/// folder per content provider.
+pub fn archive_export_cache_root() -> PathBuf {
+    glib::user_cache_dir()
+        .join("gimbal-files")
+        .join("archive-out")
+}
+
+/// Whether a folder name is one [`next_cache_id`] made: `<pid>-<nanos>-<n>`.
+fn is_cache_id(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
@@ -3821,15 +3988,16 @@ fn is_open_id(name: &OsStr) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// Remove `archive-open/<id>` folders older than 24 hours. Only direct
-/// children of `root` are touched, and each candidate is canonicalised and
-/// checked against the canonical root, so a symlink to a user folder is never
-/// followed or removed. Returns how many folders were removed.
+/// Remove `<root>/<id>` folders older than 24 hours, for either archive cache
+/// root (`archive-open` or `archive-out`). Only direct children of `root` are
+/// touched, and each candidate is canonicalised and checked against the
+/// canonical root, so a symlink to a user folder is never followed or removed.
+/// Returns how many folders were removed.
 ///
 /// The sweep also refuses outright when `root` or its parent is itself a
 /// symlink (it could point at a user folder whose subfolders are old), and it
-/// only removes names [`next_open_id`] could have made.
-pub fn clean_archive_open_cache(root: &Path, now: SystemTime) -> usize {
+/// only removes names [`next_cache_id`] could have made.
+pub fn clean_archive_cache(root: &Path, now: SystemTime) -> usize {
     const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
     let is_real_dir = |path: &Path| {
         fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
@@ -3847,7 +4015,7 @@ pub fn clean_archive_open_cache(root: &Path, now: SystemTime) -> usize {
     for entry in entries.flatten() {
         let path = entry.path();
         if !entry.file_type().is_ok_and(|file_type| file_type.is_dir())
-            || !is_open_id(&entry.file_name())
+            || !is_cache_id(&entry.file_name())
         {
             continue;
         }
@@ -3869,7 +4037,15 @@ pub fn clean_archive_open_cache(root: &Path, now: SystemTime) -> usize {
     removed
 }
 
-fn next_open_id() -> String {
+/// Sweep both archive caches and return `(archive-open, archive-out)`.
+pub fn clean_archive_caches(now: SystemTime) -> (usize, usize) {
+    (
+        clean_archive_cache(&archive_open_cache_root(), now),
+        clean_archive_cache(&archive_export_cache_root(), now),
+    )
+}
+
+fn next_cache_id() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3883,6 +4059,134 @@ fn next_open_id() -> String {
 }
 
 impl FileOperations {
+    /// Copy the selected entries into one fresh folder under `archive-out`.
+    /// The provider that asked for them turns the folder's files into URIs.
+    /// A cancelled export, and one where nothing was written, removes the
+    /// folder again.
+    fn execute_export_archive_entries<P: FnMut(Progress)>(
+        &self,
+        plan: &Plan,
+        cancellable: &gio::Cancellable,
+        mut progress: P,
+    ) -> Report {
+        let Request::ExportArchiveEntries { archive, .. } = &plan.request else {
+            return Report::default();
+        };
+        let mut reporter = Reporter {
+            progress: &mut progress,
+            items_total: plan.steps.len(),
+            items_done: 0,
+            bytes_done: 0,
+            bytes_total: None,
+        };
+        reporter.report();
+
+        let directory = archive_export_cache_root().join(next_cache_id());
+        if let Err(error) = fs::create_dir_all(&directory) {
+            let reason = format!("Could not create the export cache folder: {error}");
+            let items = plan
+                .steps
+                .iter()
+                .map(|step| result(step, None, ItemOutcome::Failed(reason.clone())))
+                .collect();
+            return Report {
+                cancelled: false,
+                items,
+            };
+        }
+
+        let limits = crate::archive::ArchiveLimits::default();
+        let cancel = || cancellable.is_cancelled();
+        let index = self.index_for(archive, &limits, &cancel);
+        let mut items = Vec::with_capacity(plan.steps.len());
+        let mut wrote_one = false;
+
+        for step in &plan.steps {
+            if cancellable.is_cancelled() {
+                items.push(result(step, None, ItemOutcome::Cancelled));
+                continue;
+            }
+            let inner = inner_of_step(step, archive);
+            let outcome = match &index {
+                Err(error) => error.to_string(),
+                Ok(index) => {
+                    let found = index.entry(&inner).or_else(|| {
+                        index.children("").iter().find(|candidate| {
+                            candidate.unsafe_path && Path::new(&candidate.path) == inner
+                        })
+                    });
+                    if let Some(reason) = found.and_then(export_refusal) {
+                        items.push(result(step, None, ItemOutcome::Refused(reason)));
+                        reporter.item_finished();
+                        reporter.report();
+                        continue;
+                    }
+                    let Some(name) = inner.file_name() else {
+                        items.push(result(
+                            step,
+                            None,
+                            ItemOutcome::Refused("the entry has no name".to_string()),
+                        ));
+                        reporter.item_finished();
+                        reporter.report();
+                        continue;
+                    };
+                    let target = directory.join(name);
+                    let extracted = {
+                        let mut on_bytes = |entry_progress: crate::archive::Progress| {
+                            reporter.bytes_done = entry_progress.bytes_done;
+                            reporter.bytes_total = entry_progress.bytes_total;
+                            reporter.report();
+                        };
+                        crate::archive::extract_one_from_index(
+                            archive,
+                            index,
+                            &inner,
+                            &target,
+                            crate::archive::ConflictPolicy::Skip,
+                            &limits,
+                            &cancel,
+                            &mut on_bytes,
+                        )
+                    };
+                    reporter.bytes_done = 0;
+                    reporter.bytes_total = None;
+                    match extracted {
+                        Ok(_) => {
+                            wrote_one = true;
+                            items.push(done_result(step, Some(target)));
+                            reporter.item_finished();
+                            reporter.report();
+                            continue;
+                        }
+                        Err(_error) if cancellable.is_cancelled() => {
+                            items.push(result(step, None, ItemOutcome::Cancelled));
+                            reporter.item_finished();
+                            reporter.report();
+                            continue;
+                        }
+                        Err(error) => error.to_string(),
+                    }
+                }
+            };
+            items.push(result(step, None, ItemOutcome::Refused(outcome)));
+            reporter.item_finished();
+            reporter.report();
+        }
+
+        if cancellable.is_cancelled() || !wrote_one {
+            let _ = fs::remove_dir_all(&directory);
+        }
+        let report = Report {
+            cancelled: cancellable.is_cancelled(),
+            items,
+        };
+        // The cache never grows without bound; the sweep is on the worker.
+        clean_archive_caches(SystemTime::now());
+        log_event(&report.lines().join(" | "));
+        report
+    }
+
     fn execute_open_archive_entry<P: FnMut(Progress)>(
         &self,
         plan: &Plan,
@@ -3905,7 +4209,7 @@ impl FileOperations {
             return Report::default();
         };
 
-        let directory = archive_open_cache_root().join(next_open_id());
+        let directory = archive_open_cache_root().join(next_cache_id());
         let name = Path::new(entry)
             .file_name()
             .map(OsStr::to_os_string)
@@ -3969,7 +4273,7 @@ impl FileOperations {
         };
 
         // The cache never grows without bound; the sweep is on the worker.
-        clean_archive_open_cache(&archive_open_cache_root(), SystemTime::now());
+        clean_archive_caches(SystemTime::now());
         log_event(
             &report
                 .items

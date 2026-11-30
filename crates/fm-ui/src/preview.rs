@@ -3029,7 +3029,11 @@ impl PreviewPanel {
     /// already owns one. Repeated window closes stay blocked by the one dialog;
     /// a Quit caller turns `Busy` into its own cancellation without disturbing
     /// that dialog or its continuation.
-    pub fn guard_close(self: &Rc<Self>, proceed: Rc<dyn Fn()>, cancel: Rc<dyn Fn()>) -> CloseGuard {
+    pub(crate) fn guard_close(
+        self: &Rc<Self>,
+        proceed: Rc<dyn Fn()>,
+        cancel: Rc<dyn Fn()>,
+    ) -> CloseGuard {
         let decision = close_guard_decision(&self.session, self.close_wait.borrow().is_some());
         if decision != CloseGuard::Waiting {
             return decision;

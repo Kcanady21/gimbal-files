@@ -17,8 +17,8 @@ pub mod progress;
 mod worker;
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use crate::agent::{GenerationTicket, JobAuthorization};
 
-use fm_core::fileops::{Decisions, Plan, Progress, Request};
+use fm_core::fileops::{Decisions, Plan, Progress, Report, Request};
 use fm_core::workspace::WindowId;
 use gtk::gio;
 use gtk::glib;
@@ -45,6 +45,17 @@ pub use worker::PauseHook as WorkerPause;
 const POLL_MS: u64 = 30;
 /// The file-op client queue is bounded even for ordinary UI work.
 pub const MAX_QUEUED_JOBS: usize = 64;
+
+/// The copies one export job wrote, and the one folder that holds them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFiles {
+    pub folder: PathBuf,
+    pub files: Vec<PathBuf>,
+}
+
+/// What the provider's write is waiting for. It runs on the main thread, after
+/// the worker has finished or refused the private export request.
+pub type ExportDone = Box<dyn FnOnce(Result<ExportFiles, String>)>;
 
 struct Queued {
     id: u64,
@@ -87,6 +98,8 @@ pub struct FileOps {
     undo_summary: RefCell<Option<String>>,
     undo_lines: RefCell<Option<Vec<String>>>,
     undo_steps: RefCell<Vec<(std::path::PathBuf, Option<std::path::PathBuf>)>>,
+    /// The content provider's waiters, one per private export job.
+    export_done: RefCell<HashMap<u64, ExportDone>>,
     baobab: Cell<bool>,
     /// Headless tests drive `poll_once` themselves; adding a GLib source on a
     /// test thread would let another test's main-context iteration touch its
@@ -125,13 +138,11 @@ impl FileOps {
                 let _ = std::thread::Builder::new()
                     .name("gimbal-archive-cache".to_string())
                     .spawn(|| {
-                        let removed = fm_core::fileops::clean_archive_open_cache(
-                            &fm_core::fileops::archive_open_cache_root(),
-                            std::time::SystemTime::now(),
-                        );
+                        let (open, out) =
+                            fm_core::fileops::clean_archive_caches(std::time::SystemTime::now());
                         crate::log!(
                             "archive",
-                            "removed {removed} old archive-open cache folder(s)"
+                            "removed {open} old archive-open and {out} archive-out cache folder(s)"
                         );
                     });
             });
@@ -151,6 +162,7 @@ impl FileOps {
             undo_summary: RefCell::new(None),
             undo_lines: RefCell::new(None),
             undo_steps: RefCell::new(Vec::new()),
+            export_done: RefCell::new(HashMap::new()),
             baobab: Cell::new(baobab),
             manual_poll,
         })
@@ -187,6 +199,29 @@ impl FileOps {
             self.queue.borrow_mut().push_back(job);
         }
         self.ensure_poll();
+        id
+    }
+
+    /// Queue one private export request and call `done` when its report is in.
+    /// The provider that asks for the files is the only caller.
+    pub fn submit_export(
+        self: &Rc<Self>,
+        window: WindowId,
+        archive: PathBuf,
+        entries: Vec<std::ffi::OsString>,
+        done: ExportDone,
+    ) -> u64 {
+        let id = self.submit(
+            window,
+            Request::ExportArchiveEntries {
+                archive,
+                entries,
+                scope: fm_core::admin::Scope::User,
+            },
+            false,
+            None,
+        );
+        self.export_done.borrow_mut().insert(id, done);
         id
     }
 
@@ -440,6 +475,9 @@ impl FileOps {
                 if let Some(process) = self.process.borrow().upgrade() {
                     process.fileop_revoked(current.window, id, &request, &message);
                 }
+                if matches!(request, Request::ExportArchiveEntries { .. }) {
+                    self.resolve_export(id, Err(message));
+                }
                 self.start_next();
             }
             worker::WorkerEvent::Progress { id, progress } => {
@@ -553,6 +591,9 @@ impl FileOps {
                         process.archive_opened(current.window, &request, &copy);
                     }
                 }
+                if matches!(request, Request::ExportArchiveEntries { .. }) {
+                    self.resolve_export(id, export_outcome(&report));
+                }
                 self.start_next();
             }
             worker::WorkerEvent::Refused {
@@ -577,6 +618,9 @@ impl FileOps {
                 );
                 if let Some(process) = self.process.borrow().upgrade() {
                     process.fileop_refused(current.window, id, &request, &message);
+                }
+                if matches!(request, Request::ExportArchiveEntries { .. }) {
+                    self.resolve_export(id, Err(message.clone()));
                 }
                 self.start_next();
             }
@@ -618,6 +662,25 @@ impl FileOps {
         let next = self.queue.borrow_mut().pop_front();
         if let Some(job) = next {
             self.start(job);
+        }
+    }
+
+    /// Hand one export job's result to the content provider that asked for it.
+    fn resolve_export(&self, id: u64, outcome: Result<ExportFiles, String>) {
+        if let Some(done) = self.export_done.borrow_mut().remove(&id) {
+            crate::log!(
+                "fileops",
+                "export job {id}: {}",
+                match &outcome {
+                    Ok(files) => format!(
+                        "{} file(s) in {}",
+                        files.files.len(),
+                        files.folder.display()
+                    ),
+                    Err(reason) => reason.clone(),
+                }
+            );
+            done(outcome);
         }
     }
 
@@ -810,6 +873,39 @@ impl FileOps {
     }
 }
 
+/// The content provider's view of an export report: the copies it may hand
+/// out, or the first sentence explaining why there are none.
+pub(crate) fn export_outcome(report: &Report) -> Result<ExportFiles, String> {
+    if report.cancelled {
+        return Err("The export was cancelled.".to_string());
+    }
+    let mut files = Vec::new();
+    let mut first_refusal = None;
+    for item in &report.items {
+        match &item.outcome {
+            fm_core::fileops::ItemOutcome::Done => {
+                if let Some(target) = &item.target {
+                    files.push(target.clone());
+                }
+            }
+            fm_core::fileops::ItemOutcome::Refused(reason)
+            | fm_core::fileops::ItemOutcome::Failed(reason)
+                if first_refusal.is_none() =>
+            {
+                first_refusal = Some(reason.clone());
+            }
+            _ => {}
+        }
+    }
+    if files.is_empty() {
+        return Err(
+            first_refusal.unwrap_or_else(|| "Nothing could be handed to another app.".to_string())
+        );
+    }
+    let folder = files[0].parent().map(Path::to_path_buf).unwrap_or_default();
+    Ok(ExportFiles { folder, files })
+}
+
 /// Select and scroll to what a job just wrote, but only when the job's window
 /// still shows the folder it landed in. If the user navigated away, leave the
 /// new selection and scroll position alone.
@@ -882,6 +978,7 @@ fn request_touches_root(request: &Request, root: &Path) -> bool {
         Request::Compress { paths, .. } => paths.iter().any(|path| path.starts_with(root)),
         Request::Extract { archive, to, .. } => archive.starts_with(root) || to.starts_with(root),
         Request::OpenArchiveEntry { archive, .. } => archive.starts_with(root),
+        Request::ExportArchiveEntries { archive, .. } => archive.starts_with(root),
         Request::Restore { items } | Request::DeleteSelected { items } => items
             .iter()
             .filter_map(|item| item.original())

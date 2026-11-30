@@ -1248,7 +1248,7 @@ impl FolderView {
                 *icon_widget.borrow_mut() = Some(widget);
                 let content = if view.archive.borrow().is_some() {
                     actions.set_actions(gdk::DragAction::COPY);
-                    dnd::archive_content_for(&paths)
+                    view.archive_export_content(&paths)
                 } else {
                     actions.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
                     dnd::content_for(&paths)
@@ -2993,7 +2993,7 @@ impl FolderView {
                 );
                 let content = if view.archive.borrow().is_some() {
                     actions.set_actions(gdk::DragAction::COPY);
-                    dnd::archive_content_for(&paths)
+                    view.archive_export_content(&paths)
                 } else {
                     actions.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
                     dnd::content_for(&paths)
@@ -3471,6 +3471,28 @@ impl FolderView {
             return;
         }
         process.open_path(self.window, path);
+    }
+
+    /// The content provider for a drag out of the archive this view lists.
+    /// It offers the private value and, under the cap, ordinary file formats.
+    fn archive_export_content(&self, paths: &[PathBuf]) -> Option<gdk::ContentProvider> {
+        let (archive, index) = {
+            let view = self.archive.borrow();
+            let view = view.as_ref()?;
+            (view.archive.clone(), view.index.clone())
+        };
+        let export = crate::archive_export::ArchiveExport::new(
+            archive,
+            index.as_deref(),
+            paths,
+            false,
+            self.process.clone(),
+            self.window,
+        )?;
+        if export.shows_too_large() {
+            self.status.show_summary(crate::archive_export::TOO_LARGE);
+        }
+        Some(export.upcast::<gdk::ContentProvider>())
     }
 
     /// The A1 entry behind a synthetic row, found through the current archive
@@ -5197,10 +5219,21 @@ mod tests {
             "the error sentence is visible"
         );
 
-        // A drag out of an archive offers Gimbal's private type and no
-        // `text/uri-list`, so another app cannot take through-paths.
-        let content =
-            crate::dnd::archive_content_for(&[zip.join("a.txt")]).expect("archive content");
+        // A drag out of an archive now offers `text/uri-list` under the cap,
+        // so another application can take the copies the provider makes. It
+        // still offers Gimbal's private type and value for a drop back inside.
+        let index = fm_core::archive::list(&zip, &ArchiveLimits::default(), &|| false)
+            .expect("the zip's index");
+        let export = crate::archive_export::ArchiveExport::new(
+            zip.clone(),
+            Some(&index),
+            &[zip.join("a.txt")],
+            false,
+            Rc::downgrade(&process),
+            window_id,
+        )
+        .expect("archive content");
+        let content: &gdk::ContentProvider = export.upcast_ref();
         let mimes: Vec<String> = content
             .formats()
             .mime_types()
@@ -5214,23 +5247,12 @@ mod tests {
             "{mimes:?}"
         );
         assert!(
-            !mimes.iter().any(|mime| mime == "text/uri-list"),
-            "{mimes:?}"
+            mimes.iter().any(|mime| mime == "text/uri-list"),
+            "under the cap another app is offered the file list: {mimes:?}"
         );
-        // What another app is offered is the formats plus every type GTK can
-        // serialize them to. The private boxed type has no serializer, so the
-        // offer is the private MIME type alone (no text/plain either).
-        let offered: Vec<String> = content
-            .formats()
-            .union_serialize_mime_types()
-            .mime_types()
-            .iter()
-            .map(|mime| mime.to_string())
-            .collect();
-        assert_eq!(
-            offered,
-            [crate::fileops::clipboard::ARCHIVE_ENTRIES.to_string()],
-            "the drag offers only Gimbal's own type"
+        assert!(
+            !export.over_cap(),
+            "the small test archive is under the cap"
         );
 
         window.destroy();

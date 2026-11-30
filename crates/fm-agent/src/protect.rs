@@ -132,6 +132,10 @@ pub fn check_request(
         Request::OpenArchiveEntry { archive, .. } => {
             check_source(archive, resolved)?;
         }
+        // An export only reads the archive; its copies live in Gimbal's cache.
+        Request::ExportArchiveEntries { archive, .. } => {
+            check_source(archive, resolved)?;
+        }
         Request::Rename { path, name, .. } => {
             check_source(path, resolved)?;
             let parent = path.parent().unwrap_or_else(|| Path::new("/"));

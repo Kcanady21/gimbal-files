@@ -1907,43 +1907,47 @@ fn a_hostile_archive_is_refused_and_writes_nothing_outside() {
 }
 
 #[test]
-fn the_archive_open_cache_sweep_is_old_direct_children_only() {
-    let scratch = Scratch::new("archive-open-cache");
-    let root = scratch.join("archive-open");
+fn the_archive_cache_sweep_is_old_direct_children_only() {
+    let scratch = Scratch::new("archive-cache");
     let outside = scratch.join("outside");
-    fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&outside).unwrap();
     write(&outside.join("keep.txt"), "keep");
-    let old = root.join("100-1-0");
-    let recent = root.join("100-2-1");
-    // An old folder that Gimbal didn't name is never removed.
-    let foreign = root.join("notes");
-    fs::create_dir_all(&foreign).unwrap();
-    fs::create_dir_all(&old).unwrap();
-    fs::create_dir_all(&recent).unwrap();
-    write(&old.join("copy.txt"), "old");
-    write(&recent.join("copy.txt"), "new");
-    // A symlink inside the cache must never let the sweep leave it.
-    symlink(&outside, &root.join("link"));
-
     let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
-    fs::File::open(&old)
-        .unwrap()
-        .set_modified(old_time)
-        .unwrap();
 
-    fs::File::open(&foreign)
-        .unwrap()
-        .set_modified(old_time)
-        .unwrap();
+    // The same guards hold for both roots: archive-open and archive-out.
+    for name in ["archive-open", "archive-out"] {
+        let root = scratch.join(name);
+        fs::create_dir_all(&root).unwrap();
+        let old = root.join("100-1-0");
+        let recent = root.join("100-2-1");
+        // An old folder that Gimbal didn't name is never removed.
+        let foreign = root.join("notes");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&recent).unwrap();
+        write(&old.join("copy.txt"), "old");
+        write(&recent.join("copy.txt"), "new");
+        // A symlink inside the cache must never let the sweep leave it.
+        symlink(&outside, &root.join("link"));
 
-    let removed = clean_archive_open_cache(&root, std::time::SystemTime::now());
-    assert_eq!(removed, 1);
-    assert!(!old.exists());
-    assert!(recent.exists());
-    assert!(foreign.exists());
-    assert!(outside.join("keep.txt").is_file());
-    assert!(root.join("link").exists());
+        fs::File::open(&old)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        fs::File::open(&foreign)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let removed = clean_archive_cache(&root, std::time::SystemTime::now());
+        assert_eq!(removed, 1, "{name}");
+        assert!(!old.exists(), "{name}");
+        assert!(recent.exists(), "{name}");
+        assert!(foreign.exists(), "{name}");
+        assert!(outside.join("keep.txt").is_file(), "{name}");
+        assert!(root.join("link").exists(), "{name}");
+    }
 
     // A cache root that is itself a symlink is refused, even when the folder
     // it points at holds old, Gimbal-shaped names.
@@ -1957,10 +1961,35 @@ fn the_archive_open_cache_sweep_is_old_direct_children_only() {
     let linked_root = scratch.join("linked-archive-open");
     symlink(&user, &linked_root);
     assert_eq!(
-        clean_archive_open_cache(&linked_root, std::time::SystemTime::now()),
+        clean_archive_cache(&linked_root, std::time::SystemTime::now()),
         0
     );
     assert!(victim.exists());
+}
+
+#[test]
+fn an_all_refused_export_plan_shows_a1s_sentence() {
+    let scratch = Scratch::new("export-refused");
+    let archive = scratch.join("enc.zip");
+    fs::write(&archive, include_bytes!("../archive/fixtures/enc.zip")).unwrap();
+    let entry = crate::archive::list(&archive, &crate::archive::ArchiveLimits::default(), &|| {
+        false
+    })
+    .unwrap()
+    .children("")
+    .first()
+    .expect("the fixture's entry")
+    .path
+    .clone();
+    let request = Request::ExportArchiveEntries {
+        archive,
+        entries: vec![entry],
+        scope: Scope::User,
+    };
+    let plan = FileOperations::new().plan(&request);
+    assert!(plan.steps().is_empty());
+    let problem = plan.problem().expect("a refusal");
+    assert!(problem.contains("password-protected"), "{problem}");
 }
 
 #[test]

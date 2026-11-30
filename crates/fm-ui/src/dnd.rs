@@ -988,52 +988,13 @@ fn internal_drag() -> Option<Vec<DragItem>> {
 // GTK helpers
 // ---------------------------------------------------------------------------
 
-/// Gimbal's private drag payload for rows inside an archive. It is a boxed
-/// type with one registered MIME type
-/// (`crate::fileops::clipboard::ARCHIVE_ENTRIES`), so a drag offers no
-/// `text/uri-list` at all. GTK builds the source formats from registered
-/// serializers (`gdk-4.22.4:gdk/gdkcontentformats.c:gdk_content_formats_new_for_gtype`);
-/// a `gdk::FileList` would hand other apps through-paths that do not exist.
-#[derive(Clone, Debug, PartialEq, Eq, glib::Boxed)]
-#[boxed_type(name = "GimbalArchiveEntries")]
-pub struct ArchiveEntries(Vec<String>);
-
-impl ArchiveEntries {
-    pub fn paths(&self) -> Vec<PathBuf> {
-        self.0
-            .iter()
-            .filter_map(|uri| gio::File::for_uri(uri).path())
-            .collect()
-    }
-}
-
-/// The outgoing content for rows inside an archive.
-///
-/// A union of the boxed value (so another Gimbal window reads it locally) and
-/// the same text as Gimbal's private MIME type (so the drag advertises exactly
-/// that). There is no `text/uri-list`, no GNOME or KDE flag, and no
-/// `gdk::FileList`.
-pub fn archive_content_for(paths: &[PathBuf]) -> Option<gdk::ContentProvider> {
-    if paths.is_empty() {
-        return None;
-    }
-    let uris: Vec<String> = paths
-        .iter()
-        .map(|path| gio::File::for_path(path).uri().to_string())
-        .collect();
-    let text = uris.join("\n");
-    let value = gdk::ContentProvider::for_value(&ArchiveEntries(uris).to_value());
-    let bytes = gdk::ContentProvider::for_bytes(
-        crate::fileops::clipboard::ARCHIVE_ENTRIES,
-        &glib::Bytes::from_owned(text.into_bytes()),
-    );
-    Some(gdk::ContentProvider::new_union(&[value, bytes]))
-}
-
 fn paths_from_value(value: &glib::Value) -> Vec<PathBuf> {
-    if value.type_().is_a(ArchiveEntries::static_type()) {
+    if value
+        .type_()
+        .is_a(crate::archive_export::ArchiveEntries::static_type())
+    {
         return value
-            .get::<ArchiveEntries>()
+            .get::<crate::archive_export::ArchiveEntries>()
             .map(|entries| entries.paths())
             .unwrap_or_default();
     }
@@ -1172,16 +1133,20 @@ fn log_hover(
     );
 }
 
-fn make_target() -> gtk::DropTarget {
+pub(crate) fn make_target() -> gtk::DropTarget {
     let target = gtk::DropTarget::new(
-        gdk::FileList::static_type(),
+        crate::archive_export::ArchiveEntries::static_type(),
         gdk::DragAction::COPY | gdk::DragAction::MOVE,
     );
-    // Accept both a real file list and Gimbal's private archive-entries type.
-    // A private value is local, so it is read synchronously.
-    target.set_types(&[gdk::FileList::static_type(), ArchiveEntries::static_type()]);
-    // The local FileList is available synchronously; a remote provider fills
-    // it later. Preloading lets the highlight follow the value.
+    // Accept the private archive-entries value first, then a real file list.
+    // A local drop matches the target's GTypes in order, and `text/uri-list`
+    // is a MIME type, so an archive drag never resolves to the file list.
+    target.set_types(&[
+        crate::archive_export::ArchiveEntries::static_type(),
+        gdk::FileList::static_type(),
+    ]);
+    // The local value is available synchronously; a remote provider fills it
+    // later. Preloading lets the highlight follow the value.
     target.set_preload(true);
     target
 }

@@ -28,6 +28,7 @@ pub enum OpKind {
     Compress,
     Extract,
     Open,
+    Export,
     Restore,
     EmptyTrash,
     DeleteSelected,
@@ -47,6 +48,7 @@ impl OpKind {
             Request::Compress { .. } => OpKind::Compress,
             Request::Extract { .. } => OpKind::Extract,
             Request::OpenArchiveEntry { .. } => OpKind::Open,
+            Request::ExportArchiveEntries { .. } => OpKind::Export,
             Request::Restore { .. } => OpKind::Restore,
             Request::EmptyTrash => OpKind::EmptyTrash,
             Request::DeleteSelected { .. } => OpKind::DeleteSelected,
@@ -66,6 +68,7 @@ impl OpKind {
             OpKind::Compress => "Compressing",
             OpKind::Extract => "Extracting",
             OpKind::Open => "Opening",
+            OpKind::Export => "Preparing",
             OpKind::Restore => "Restoring",
             OpKind::EmptyTrash => "Deleting",
             OpKind::DeleteSelected => "Deleting permanently",
@@ -95,7 +98,11 @@ impl ProgressView {
 
 /// "Copying 3 of 120", plus "— 1 waiting" when another request is queued.
 pub fn label(kind: OpKind, done: usize, total: usize, waiting: usize) -> String {
-    let mut text = format!("{} {done} of {total}", kind.verb());
+    let mut text = if kind == OpKind::Export {
+        format!("Preparing {done} of {total} items for another app")
+    } else {
+        format!("{} {done} of {total}", kind.verb())
+    };
     if waiting > 0 {
         text.push_str(&format!(" — {waiting} waiting"));
     }
@@ -318,6 +325,19 @@ pub fn summary(request: &Request, report: &Report) -> String {
                 format!("Could not open {name}{}", tail(counts))
             }
         }
+        Request::ExportArchiveEntries { .. } => {
+            if counts.done > 0 {
+                format!(
+                    "Prepared {} for another app{}",
+                    items(counts.done),
+                    tail(counts)
+                )
+            } else if report.cancelled {
+                "Preparing for another app was cancelled".to_string()
+            } else {
+                format!("Prepared 0 items for another app{}", tail(counts))
+            }
+        }
         Request::Restore { .. } => {
             if counts.not_done() == 0 {
                 format!("Restored {}", items(counts.done))
@@ -432,6 +452,7 @@ pub fn undo_summary(plan: &Plan) -> Option<String> {
             | Action::Compress
             | Action::Extract
             | Action::Open
+            | Action::Export
             | Action::Empty
             | Action::DeleteSelected
             | Action::PermanentDelete => {}

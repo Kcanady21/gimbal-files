@@ -7,6 +7,7 @@
 
 mod agent;
 mod app;
+mod archive_export;
 mod cli;
 mod commands;
 mod content;

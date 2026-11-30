@@ -26,8 +26,9 @@ pub const GNOME: &str = "x-special/gnome-copied-files";
 pub const KDE: &str = "application/x-kde-cutselection";
 pub const URI_LIST: &str = "text/uri-list";
 /// Gimbal's private clipboard and drag type for rows inside an archive. It
-/// carries through-paths, which are not real files, so no other application
-/// gets a `text/uri-list` it would try to open.
+/// carries through-paths, which are not real files; a Gimbal drop or paste
+/// turns them into an Extract job. Another application is offered cache copies
+/// through the separate `ArchiveExport` provider instead.
 pub const ARCHIVE_ENTRIES: &str = "application/x-gimbal-archive-entries";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,19 +201,20 @@ pub fn write(display: &gdk::Display, mode: ClipboardMode, paths: &[PathBuf]) -> 
         .map_err(|error| error.to_string())
 }
 
-/// Put archive rows on a live clipboard in the private type only.
+/// Put an archive selection on a live clipboard through its own provider.
 ///
-/// No `text/uri-list`, GNOME or KDE format is offered: other applications
-/// must see nothing they can paste, rather than paths that do not exist.
-pub fn write_archive_entries(display: &gdk::Display, paths: &[PathBuf]) -> Result<(), String> {
-    let text = archive_entries_text(paths);
-    let provider = gdk::ContentProvider::for_bytes(
-        ARCHIVE_ENTRIES,
-        &glib::Bytes::from_owned(text.into_bytes()),
-    );
+/// Inside Gimbal the private type is read first, so a paste is A3's Extract
+/// job. Another application asks for `text/uri-list`; only then does the
+/// provider extract the copies under `archive-out/`. Clearing or replacing the
+/// clipboard drops the provider; copies already handed over stay until the
+/// sweep.
+pub fn write_archive_entries(
+    display: &gdk::Display,
+    provider: &gdk::ContentProvider,
+) -> Result<(), String> {
     display
         .clipboard()
-        .set_content(Some(&provider))
+        .set_content(Some(provider))
         .map_err(|error| error.to_string())
 }
 
