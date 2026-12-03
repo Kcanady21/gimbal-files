@@ -185,3 +185,35 @@ so it is now 2.00.
   it. **[inferred]**
 - The same `query_info` runs in the app whenever an administrator operation is planned, so the app
   could hit it too, rarely. **[inferred]**
+
+**Follow-up (Nov 30): the crash is a GVfs race, and newer GVfs doesn't fix it.**
+- **Cause.** Every `admin://` (and `trash://`, `smb://` …) `GFile` shares one interned `GMountSpec`
+  per mount (`g_mount_spec_get_unique_for`, called from `client/gdaemonfile.c:119`). Its
+  `g_mount_spec_unref` (`common/gmountspec.c:239`) drops the count to 0 *before* it takes the lock
+  that removes the spec from the shared table. A second thread can find the spec in that table and
+  take a ref in the gap. The first thread then frees it. The second thread's next use reads freed
+  items, so `g_variant_new_bytestring` → `strlen` gets garbage. **[read]**
+- **Upstream.** That code dates from 2007 and is the same on GVfs master today (fetched Nov 30)
+  and in the newest release, 1.62.0. Ubuntu's 1.60.0-1ubuntu0.2 patches only backends. No upstream
+  issue reports it directly; gvfs#446 (totem, `g_mount_spec_get` SIGSEGV on a worker thread) looks
+  like the same race. Upgrading GVfs, on Ubuntu or on Gimbal OS, won't help. **[read]**
+- **Reproduced.** A 25-line C program has 8 threads each do `g_file_new_for_uri("admin:///tmp/x")`,
+  `g_file_get_uri`, unref, 200,000 times:
+  - 5 of 5 runs crashed (SIGSEGV, or `malloc(): unaligned tcache chunk`);
+  - with one `admin:///` `GFile` held for the whole run, 5 of 5 runs finished;
+  - single-threaded, it finished. **[observed]**
+- **Why it's rare in fm-core's tests.** Cargo runs tests on parallel threads. Several build and
+  drop short-lived admin `GFile`s, and the crash needs two of them to cross in that gap. **[inferred]**
+- **In the app.** It needs two threads making or dropping admin files at the same moment while
+  nothing else holds one. **[inferred]**
+- **Possible workaround (not applied).** All fm-core admin files come from `admin::gfile`. Keeping
+  one `admin:///` `GFile` alive for the process stops the count from ever reaching 0, which closes
+  the race. `trash://` has the same exposure (`fileops/trash.rs`, `fm-ui/src/trash.rs`). **[inferred]**
+- **A GVfs fix, tested (Nov 30).** `gimbal-files-prompts/phase2/tools/gvfs-mountspec-unref-race.patch`
+  drops the count inside the `unique_hash` lock, so a lookup can never ref a spec that is on its way
+  out. It's 12 lines in `common/gmountspec.c`, and `git apply --check` passes on 1.60.0, 1.60.3,
+  1.62.0 and master. **[observed]**
+  - Built GVfs 1.60.0's client libraries in scratch, with no install, and loaded them through
+    `LD_LIBRARY_PATH` (confirmed with `LD_DEBUG=libs`). The reproducer at 8 threads × 200,000:
+    patched 10 of 10 clean; the same build with the patch removed, 5 of 5 SIGSEGV. **[observed]**
+  - Not run: fm-core's own test loop against the patched library. **[observed]**
