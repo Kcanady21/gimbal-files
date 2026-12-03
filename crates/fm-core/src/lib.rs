@@ -16,6 +16,7 @@ pub mod filemanager1;
 pub mod fileops;
 pub mod folder_size;
 pub(crate) mod fsutil;
+pub mod gvfs_hold;
 pub mod logfile;
 pub mod openwith;
 pub mod picker_state;

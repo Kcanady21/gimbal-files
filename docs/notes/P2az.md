@@ -217,3 +217,38 @@ so it is now 2.00.
     `LD_LIBRARY_PATH` (confirmed with `LD_DEBUG=libs`). The reproducer at 8 threads × 200,000:
     patched 10 of 10 clean; the same build with the patch removed, 5 of 5 SIGSEGV. **[observed]**
   - Not run: fm-core's own test loop against the patched library. **[observed]**
+
+**Workaround applied (Claude, Dec 2).** Kyle: "apply the workaround."
+- **New `fm-core/src/gvfs_hold.rs`.** It holds one `admin:///` and one `trash:///` `GFile` in
+  process-wide `OnceLock`s for the life of the process. `hold_admin()`, `hold_trash()` and
+  `hold_all()` return the held file. `gio::File` is `Send + Sync`
+  (`gio-0.22.10/src/auto/file.rs:101-102`), so it can live in a `static`. **[read]**
+- **Callers:**
+  - `admin::gfile` (Admin scope), `TrashUri::file` and `GioTrash::root` call the matching hold
+    before `gio::File::for_uri`, so fm-core, the CLI and the tests are covered without any
+    startup call;
+  - fm-ui's trash monitor holds the trash spec before building its own root;
+  - the app's `main` and the picker's `portal::run` call `hold_all()` at startup, before any
+    worker thread.
+  - `GioTrash::root` is now `pub(crate)` so the test can use it. **[read]**
+- **Why this closes the race.** `get_or_init` returns only after the held file exists, so every
+  later file of that mount is made while the count is at least 1. The count can't reach 0, so
+  `g_mount_spec_unref` never frees the spec. **[inferred]** The C reproducer showed the same with
+  one held `admin:///` (5 of 5 clean, above). **[observed]**
+- **Regression test:** `gvfs_hold::tests::many_threads_making_and_dropping_gvfs_files_do_not_crash`
+  runs 8 threads × 50,000 rounds of `admin::gfile` + `uri()` and `GioTrash::root()` + `uri()`,
+  in about 0.4 s. A second test checks that the held files are the two mount roots and are the
+  same object on every call. **[observed]**
+  - **The test catches the race.** The test process runs on `GDaemonVfs`. With the hold switched
+    off for a moment (a scratch edit, since reverted), the stress test crashed 5 of 5 runs: 3
+    SIGSEGV and 2 `malloc(): unaligned tcache chunk detected`. **[observed]**
+  - With the hold on, it passed 10 of 10 runs. **[observed]**
+- **Gates (1.95.0):** fmt, clippy `-D warnings`, the release build and `cargo deny` all pass.
+  `cargo test --workspace`, run headless through `../gimbal-text/scripts/headless.sh`: 1,380
+  passed, 0 failed, 42 ignored. **[observed]**
+- **The old crash:** the whole fm-core test binary ran 40 times in a row with 0 failures. Before,
+  it segfaulted about once in 30–40 runs. **[observed]**
+- **Not covered:**
+  - other GVfs schemes (`smb://`, `sftp://`, `mtp://`), which have a spec per mount. Only
+    fm-ui's main thread makes those today (`app.rs` `mount_enclosing_volume`). **[inferred]**
+  - The GVfs patch above is still the real fix; it hasn't been sent upstream.

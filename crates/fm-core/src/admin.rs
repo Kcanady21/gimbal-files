@@ -35,7 +35,12 @@ pub fn gfile(path: &Path, scope: Scope) -> gio::File {
     match scope {
         Scope::User => gio::File::for_path(path),
         Scope::Admin => admin_uri(AppFamily::Gio, path)
-            .map(|uri| gio::File::for_uri(&uri))
+            .map(|uri| {
+                // Never let the shared admin mount spec reach a count of 0
+                // (crate::gvfs_hold).
+                crate::gvfs_hold::hold_admin();
+                gio::File::for_uri(&uri)
+            })
             .unwrap_or_else(|| gio::File::for_path(path)),
     }
 }

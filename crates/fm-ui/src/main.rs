@@ -63,6 +63,8 @@ fn main() -> gtk::glib::ExitCode {
     log::start();
     log::install_panic_hook();
     log::install_glib_writer();
+    // Before any worker thread: see fm_core::gvfs_hold.
+    fm_core::gvfs_hold::hold_all();
     let service = filemanager1::is_service_launch(&std::env::args_os().collect::<Vec<_>>());
     let app = adw::Application::builder()
         .application_id(fm_core::APP_ID)

@@ -151,6 +151,7 @@ impl TrashUri {
 
     /// The GIO file for this validated item.
     pub fn file(&self) -> gio::File {
+        crate::gvfs_hold::hold_trash();
         gio::File::for_uri(&self.0)
     }
 }
@@ -798,7 +799,8 @@ impl GioTrash {
         Self
     }
 
-    fn root() -> gio::File {
+    pub(crate) fn root() -> gio::File {
+        crate::gvfs_hold::hold_trash();
         gio::File::for_uri(TRASH_ROOT_URI)
     }
 

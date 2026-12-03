@@ -88,6 +88,8 @@ pub fn run() -> glib::ExitCode {
     crate::log::install_panic_hook();
     crate::log::install_glib_writer();
     crate::log::init_portal();
+    // Before any worker thread: see fm_core::gvfs_hold.
+    fm_core::gvfs_hold::hold_all();
 
     let application = adw::Application::builder()
         .application_id(APP_ID)

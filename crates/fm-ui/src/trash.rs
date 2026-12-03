@@ -1194,6 +1194,7 @@ impl TrashBrowser {
     }
 
     fn start_monitor(self: &Rc<Self>) {
+        fm_core::gvfs_hold::hold_trash();
         let root = gio::File::for_uri(fm_core::fileops::trash::TRASH_ROOT_URI);
         match root.monitor_directory(
             gio::FileMonitorFlags::WATCH_MOUNTS,
