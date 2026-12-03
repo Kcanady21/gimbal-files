@@ -878,6 +878,30 @@ mod tests {
         assert!(report.contains("No crash record was saved."), "{report}");
     }
 
+    /// P2bk: fm-ui's log sink writes a title's line break as `\u{a}`, so a
+    /// forged line arrives here as one line. The home folder in it is still
+    /// redacted, right after the escape too.
+    #[test]
+    fn an_escaped_forged_line_is_one_line_and_still_redacted() {
+        let mut data = fixture_report(0);
+        data.log = Some(
+            "2026-12-02T10:00:00.000 [gimbal 1.000] portal: request done: title A\\u{a}[gimbal 1.000] portal: selected /home/kyle/secret.txt\\u{a}/home/kyle/Documents\n"
+                .to_string(),
+        );
+        let report = build_report(&data, Some(Path::new("/home/kyle")), false);
+        let log = &report[report.find("## Log").unwrap()..report.find("## Config").unwrap()];
+        assert_eq!(
+            log.lines().filter(|line| line.contains("[gimbal")).count(),
+            1,
+            "{log}"
+        );
+        assert!(!report.contains("/home/kyle"), "{report}");
+        assert!(
+            log.contains("selected ~/secret.txt\\u{a}~/Documents"),
+            "{log}"
+        );
+    }
+
     #[test]
     fn no_paths_replaces_the_other_absolute_paths() {
         let data = fixture_report(10);

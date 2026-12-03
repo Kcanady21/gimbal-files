@@ -295,6 +295,81 @@ impl Mode {
     }
 }
 
+/// P2bk M1: the first answered path in a place whose files run code, under
+/// the rules in the brief's decision 5. SaveFile and SaveFiles (each path, or
+/// the folder when there are no `files`) and a folders-only OpenFile are
+/// checked. An ordinary file OpenFile isn't: picking `~/.bashrc` to edit it is
+/// normal, and a warning there would be noise.
+pub(crate) fn needs_run_warning(
+    method: Method,
+    mode: Mode,
+    paths: &[PathBuf],
+    places: &fm_core::run_locations::Places,
+) -> Option<(PathBuf, fm_core::run_locations::RunLocation)> {
+    let checked = match method {
+        Method::SaveFile | Method::SaveFiles => true,
+        Method::OpenFile => mode.folders_only,
+    };
+    if !checked {
+        return None;
+    }
+    paths.iter().find_map(|path| {
+        fm_core::run_locations::run_location(path, places).map(|hit| (path.clone(), hit))
+    })
+}
+
+/// The places the run-location table is relative to, for this user.
+fn run_places() -> fm_core::run_locations::Places {
+    fm_core::run_locations::Places {
+        home: glib::home_dir(),
+        config_home: glib::user_config_dir(),
+        data_home: glib::user_data_dir(),
+    }
+}
+
+/// `path` with the home folder written as `~`, for the warning's text.
+fn with_tilde(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// The warning's heading and body (P2bk step 2.2). `folder_answer` is a
+/// folders-only OpenFile, or SaveFiles answering its folder.
+pub(crate) fn run_warning_text(
+    path: &Path,
+    reason: &str,
+    folder_answer: bool,
+    home: &Path,
+) -> (&'static str, String) {
+    if folder_answer {
+        (
+            "Use a folder where programs start?",
+            format!(
+                "“{}” is a folder where programs start. {reason} Only continue if you meant to use it.",
+                with_tilde(path, home)
+            ),
+        )
+    } else {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let folder = path
+            .parent()
+            .map(|folder| with_tilde(folder, home))
+            .unwrap_or_default();
+        (
+            "Save where programs start?",
+            format!(
+                "“{name}” would go in “{folder}”. {reason} Only continue if you meant to put it here."
+            ),
+        )
+    }
+}
+
 /// Nothing chosen where one is needed, or too many chosen where one is allowed.
 pub const ONE_FILE: &str = "Select one file";
 /// The same in folders-only mode.
@@ -1640,7 +1715,29 @@ impl Picker {
         }
     }
 
+    /// Every successful answer passes through here: Enter, the Save button,
+    /// double-click, a typed path, Replace and Keep Both. A path in a place
+    /// whose files run code asks first (P2bk M1); everything else goes
+    /// straight to [`Self::deliver`].
     fn answer(&self, pick: Pick) {
+        let places = run_places();
+        if let Some((path, hit)) =
+            needs_run_warning(self.call.method, self.mode(), &pick.paths, &places)
+        {
+            let folder_answer = match self.call.method {
+                Method::OpenFile => true,
+                Method::SaveFiles => self.file_names.is_empty(),
+                Method::SaveFile => false,
+            };
+            self.confirm_run_location(pick, &path, hit.reason, folder_answer, &places.home);
+            return;
+        }
+        self.deliver(pick);
+    }
+
+    /// Answer the request. Reached only from [`Self::answer`] or the run
+    /// warning's Continue, so a confirmed path can't loop back into the check.
+    fn deliver(&self, pick: Pick) {
         // Only a successful answer is remembered: Cancel, Close and refusals
         // never reach this method, and a request already answered by Close
         // makes `accept` return false.
@@ -1896,6 +1993,9 @@ impl Picker {
             let Some(picker) = weak.upgrade() else {
                 return;
             };
+            if !picker.is_current_alert(dialog) {
+                return;
+            }
             picker.alert.borrow_mut().take();
             if response == "replace" {
                 picker.answer(picker.pick(vec![path.clone()]));
@@ -1909,6 +2009,76 @@ impl Picker {
         *self.alert.borrow_mut() = Some(dialog.clone());
         dialog.present(Some(&self.window));
         crate::log!("portal", "asking before replacing {}", logged.display());
+    }
+
+    /// Whether `dialog` is the question on screen. A response from a dialog
+    /// that's no longer current is ignored: Replace in the overwrite question
+    /// can open the run warning, and a late close response from the first
+    /// dialog must not take the second one down (AdwAlertDialog emits its
+    /// close response from `closed` unless a button already responded,
+    /// libadwaita 1.9.1 `adw-alert-dialog.c:271-356`).
+    fn is_current_alert(&self, dialog: &adw::AlertDialog) -> bool {
+        self.alert
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| current == dialog)
+    }
+
+    /// The run-location warning: Cancel (the default and close response) or
+    /// Continue. Cancel goes back to the dialog with the request still open;
+    /// nothing is remembered.
+    fn confirm_run_location(
+        &self,
+        pick: Pick,
+        path: &Path,
+        reason: &str,
+        folder_answer: bool,
+        home: &Path,
+    ) {
+        let (heading, body) = run_warning_text(path, reason, folder_answer, home);
+        let dialog = adw::AlertDialog::new(Some(heading), Some(&body));
+        dialog.add_css_class("gimbal-look");
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("continue", "Continue");
+        dialog.set_response_appearance("continue", adw::ResponseAppearance::Destructive);
+        // A second stray Enter lands on Cancel.
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        let weak = self.self_weak.borrow().clone();
+        dialog.connect_response(None, move |dialog, response| {
+            let Some(picker) = weak.upgrade() else {
+                return;
+            };
+            if !picker.is_current_alert(dialog) {
+                return;
+            }
+            picker.alert.borrow_mut().take();
+            crate::log!(
+                "portal",
+                "run-location warning: {}",
+                if response == "continue" {
+                    "continue"
+                } else {
+                    "cancel"
+                }
+            );
+            if response == "continue" {
+                picker.deliver(pick.clone());
+            } else if let Some(entry) = &picker.name_entry {
+                entry.grab_focus();
+                entry.select_region(0, save::stem_selection(&entry.text()));
+            } else {
+                picker.folder.grab_grid_focus();
+            }
+        });
+        *self.alert.borrow_mut() = Some(dialog.clone());
+        dialog.present(Some(&self.window));
+        crate::log!(
+            "portal",
+            "run-location warning for {}: {reason}",
+            path.display()
+        );
     }
 
     /// The SaveFiles collision question: Keep Both, Replace or Cancel.
@@ -1925,10 +2095,13 @@ impl Picker {
         let folder = folder.to_path_buf();
         let logged_folder = folder.clone();
         let weak = self.self_weak.borrow().clone();
-        dialog.connect_response(None, move |_, response| {
+        dialog.connect_response(None, move |dialog, response| {
             let Some(picker) = weak.upgrade() else {
                 return;
             };
+            if !picker.is_current_alert(dialog) {
+                return;
+            }
             picker.alert.borrow_mut().take();
             let choice = match response {
                 "keep-both" => CollisionChoice::KeepBoth,
@@ -2615,6 +2788,21 @@ pub(crate) mod testing {
                 }
             }
             texts
+        }
+
+        pub(crate) fn alert_heading(&self) -> Option<String> {
+            self.alert
+                .borrow()
+                .as_ref()
+                .and_then(|alert| alert.heading().map(|heading| heading.to_string()))
+        }
+
+        pub(crate) fn alert_default_response(&self) -> Option<String> {
+            self.alert.borrow().as_ref().and_then(|alert| {
+                alert
+                    .default_response()
+                    .map(|response| response.to_string())
+            })
         }
 
         pub(crate) fn alert_body(&self) -> Option<String> {

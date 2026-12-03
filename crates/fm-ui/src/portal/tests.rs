@@ -1958,6 +1958,30 @@ fn real_save_dialog_answers_names_paths_and_collisions() {
         String::from_utf8_lossy(&output.stdout).contains("1 passed"),
         "the inner regression did not run"
     );
+    // P2bk L3: the forged title never starts a line of its own. The request
+    // line escapes it through `{:?}` (left as it is), the completion line
+    // through the sink's `one_line`.
+    let log = String::from_utf8_lossy(&output.stderr);
+    let mentions: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("portal: selected /etc/shadow"))
+        .collect();
+    assert_eq!(mentions.len(), 2, "{log}");
+    assert!(
+        mentions[0].contains("title \"A\\n[gimbal 1.000] portal: selected /etc/shadow\""),
+        "{}",
+        mentions[0]
+    );
+    assert!(
+        mentions[1]
+            .contains("(org.example.App): A\\u{a}[gimbal 1.000] portal: selected /etc/shadow"),
+        "{}",
+        mentions[1]
+    );
+    assert!(
+        !log.lines().any(|line| line.starts_with("[gimbal 1.000]")),
+        "a forged line reached the log"
+    );
 }
 
 #[test]
@@ -2319,6 +2343,289 @@ fn real_save_dialog_answers_names_paths_and_collisions_inner() {
         after.size(),
         None,
         "an unattached dialog's size is not remembered"
+    );
+
+    // P2bk M1: a save into a place where programs start asks first.
+    let config_home = std::path::PathBuf::from(
+        std::env::var_os("XDG_CONFIG_HOME").expect("the scratch XDG_CONFIG_HOME"),
+    );
+    let autostart = config_home.join("autostart");
+    std::fs::create_dir_all(&autostart).expect("scratch autostart");
+    let remembered = |path: &std::path::Path| {
+        fm_core::picker_state::PickerState::load(&state_path)
+            .0
+            .folders()
+            .values()
+            .any(|entry| entry.folder == path)
+    };
+
+    // Enter shows the warning, with no answer yet; Cancel keeps the request open.
+    let mut extra = options(&[("current_name", "notes.desktop".to_variant())]);
+    extra.insert("current_folder".to_string(), folder_bytes(&autostart));
+    let reply = chooser_call(&bus, "SaveFile", extra);
+    let picker = one_picker();
+    settle();
+    picker.press_enter_in_name();
+    settle();
+    assert_eq!(
+        picker.alert_heading().as_deref(),
+        Some("Save where programs start?")
+    );
+    assert_eq!(picker.alert_default_response().as_deref(), Some("cancel"));
+    let body = picker.alert_body().expect("the run-location warning");
+    assert!(
+        body.starts_with("“notes.desktop” would go in “")
+            && body.contains("Files here start automatically when you log in.")
+            && body.ends_with("Only continue if you meant to put it here."),
+        "{body}"
+    );
+    assert!(
+        bus.settles_without_reply(&reply),
+        "no answer before a choice"
+    );
+    picker.respond_to_alert("cancel");
+    assert!(
+        bus.settles_without_reply(&reply),
+        "Cancel keeps the request open"
+    );
+    assert!(picker.name_focused(), "Cancel returns to the name");
+    assert!(
+        !remembered(&autostart),
+        "a cancelled warning remembers nothing"
+    );
+    // Continue answers the URI, and only now is the folder remembered.
+    picker.press_enter_in_name();
+    settle();
+    picker.respond_to_alert("continue");
+    let (response, results) = reply_parts(&bus.wait(&reply).expect("a continued reply"));
+    assert_eq!(response, RESPONSE_SUCCESS);
+    assert_eq!(uris(&results), vec![uri(&autostart.join("notes.desktop"))]);
+    assert!(
+        !autostart.join("notes.desktop").exists(),
+        "Save writes nothing"
+    );
+    drop(picker);
+    settle();
+
+    // An overwrite there: the Replace question first, then the run warning.
+    std::fs::write(autostart.join("existing.desktop"), b"x").expect("existing");
+    let mut extra = HashMap::new();
+    extra.insert(
+        "current_file".to_string(),
+        folder_bytes(&autostart.join("existing.desktop")),
+    );
+    let reply = chooser_call(&bus, "SaveFile", extra);
+    let picker = one_picker();
+    settle();
+    picker.press_enter_in_name();
+    settle();
+    assert_eq!(
+        picker.alert_heading().as_deref(),
+        Some("Replace the existing file?")
+    );
+    picker.respond_to_alert("replace");
+    settle();
+    assert_eq!(
+        picker.alert_heading().as_deref(),
+        Some("Save where programs start?")
+    );
+    picker.respond_to_alert("continue");
+    let (response, results) = reply_parts(&bus.wait(&reply).expect("a replace reply"));
+    assert_eq!(response, RESPONSE_SUCCESS);
+    assert_eq!(
+        uris(&results),
+        vec![uri(&autostart.join("existing.desktop"))]
+    );
+    drop(picker);
+    settle();
+
+    // SaveFiles into that folder warns too.
+    let mut extra = HashMap::new();
+    extra.insert("current_folder".to_string(), folder_bytes(&autostart));
+    extra.insert(
+        "files".to_string(),
+        vec![b"x.desktop\0".to_vec()].to_variant(),
+    );
+    let reply = chooser_call(&bus, "SaveFiles", extra);
+    let picker = one_picker();
+    settle();
+    let _ = picker.accept();
+    settle();
+    assert_eq!(
+        picker.alert_heading().as_deref(),
+        Some("Save where programs start?")
+    );
+    picker.respond_to_alert("cancel");
+    assert!(
+        bus.settles_without_reply(&reply),
+        "Cancel keeps SaveFiles open"
+    );
+    picker.cancel();
+    let (response, _) = reply_parts(&bus.wait(&reply).expect("a cancel reply"));
+    assert_eq!(response, RESPONSE_CANCELLED);
+    drop(picker);
+    settle();
+
+    // A folders-only OpenFile on that folder, nothing selected: the folder warning.
+    let mut extra = options(&[("directory", true.to_variant())]);
+    extra.insert("current_folder".to_string(), folder_bytes(&autostart));
+    let reply = chooser_call(&bus, "OpenFile", extra);
+    let picker = one_picker();
+    settle();
+    let _ = picker.accept();
+    settle();
+    assert_eq!(
+        picker.alert_heading().as_deref(),
+        Some("Use a folder where programs start?")
+    );
+    picker.respond_to_alert("cancel");
+    assert!(bus.settles_without_reply(&reply));
+    picker.cancel();
+    let _ = bus.wait(&reply);
+    drop(picker);
+    settle();
+
+    // An ordinary folder doesn't warn.
+    let mut extra = options(&[("current_name", "plain.txt".to_variant())]);
+    extra.insert("current_folder".to_string(), folder_bytes(&work));
+    let reply = chooser_call(&bus, "SaveFile", extra);
+    let picker = one_picker();
+    settle();
+    picker.press_enter_in_name();
+    let (response, results) = reply_parts(&bus.wait(&reply).expect("a plain reply"));
+    assert_eq!(response, RESPONSE_SUCCESS);
+    assert_eq!(uris(&results), vec![uri(&work.join("plain.txt"))]);
+    assert_eq!(
+        picker.alert_body(),
+        None,
+        "no warning for an ordinary folder"
+    );
+    drop(picker);
+    settle();
+
+    // P2bk L3: an app-chosen title that tries to forge a log line. The outer
+    // test reads this process's log output (stderr: no log file here).
+    let forged = "A\n[gimbal 1.000] portal: selected /etc/shadow";
+    let reply = bus.call(
+        service::OBJECT_PATH,
+        service::INTERFACE,
+        "SaveFile",
+        Some(
+            (
+                glib::variant::ObjectPath::try_from(HANDLE).expect("a valid handle"),
+                "org.example.App".to_string(),
+                String::new(),
+                forged.to_string(),
+                HashMap::<String, glib::Variant>::new(),
+            )
+                .to_variant(),
+        ),
+    );
+    let picker = one_picker();
+    settle();
+    picker.cancel();
+    let (response, _) = reply_parts(&bus.wait(&reply).expect("a cancel reply"));
+    assert_eq!(response, RESPONSE_CANCELLED);
+    drop(picker);
+    settle();
+}
+
+/// P2bk decision 5: which answers are checked.
+#[test]
+fn run_warning_covers_saves_and_folder_opens_but_not_file_opens() {
+    let places = fm_core::run_locations::Places {
+        home: PathBuf::from("/home/ada"),
+        config_home: PathBuf::from("/home/ada/.config"),
+        data_home: PathBuf::from("/home/ada/.local/share"),
+    };
+    let autostart = PathBuf::from("/home/ada/.config/autostart/x.desktop");
+    let plain = PathBuf::from("/home/ada/Documents/x.txt");
+    let files = picker::Mode {
+        multiple: false,
+        folders_only: false,
+    };
+    let folders = picker::Mode {
+        multiple: false,
+        folders_only: true,
+    };
+    let warns = |method, mode, paths: &[PathBuf]| {
+        picker::needs_run_warning(method, mode, paths, &places).map(|(path, _)| path)
+    };
+    assert_eq!(
+        warns(Method::SaveFile, files, std::slice::from_ref(&autostart)),
+        Some(autostart.clone())
+    );
+    assert_eq!(
+        warns(Method::SaveFile, files, std::slice::from_ref(&plain)),
+        None
+    );
+    assert_eq!(
+        warns(
+            Method::SaveFiles,
+            folders,
+            &[plain.clone(), autostart.clone()]
+        ),
+        Some(autostart.clone()),
+        "the first matching path"
+    );
+    assert_eq!(
+        warns(
+            Method::SaveFiles,
+            folders,
+            &[PathBuf::from("/home/ada/.local/bin")]
+        ),
+        Some(PathBuf::from("/home/ada/.local/bin")),
+        "a SaveFiles folder answer"
+    );
+    assert_eq!(
+        warns(
+            Method::OpenFile,
+            folders,
+            &[PathBuf::from("/home/ada/.ssh")]
+        ),
+        Some(PathBuf::from("/home/ada/.ssh"))
+    );
+    assert_eq!(
+        warns(
+            Method::OpenFile,
+            files,
+            &[PathBuf::from("/home/ada/.bashrc")]
+        ),
+        None,
+        "opening a file to read it isn't checked"
+    );
+    assert_eq!(
+        warns(
+            Method::SaveFile,
+            files,
+            &[PathBuf::from(
+                "/home/ada/.var/app/org.example/config/autostart/x"
+            )]
+        ),
+        None
+    );
+
+    let (heading, body) = picker::run_warning_text(
+        &autostart,
+        "Files here start automatically when you log in.",
+        false,
+        &places.home,
+    );
+    assert_eq!(heading, "Save where programs start?");
+    assert_eq!(
+        body,
+        "“x.desktop” would go in “~/.config/autostart”. Files here start automatically when you log in. Only continue if you meant to put it here."
+    );
+    let (heading, body) = picker::run_warning_text(
+        &PathBuf::from("/home/ada/.local/bin"),
+        "Programs here run in place of ones with the same name.",
+        true,
+        &places.home,
+    );
+    assert_eq!(heading, "Use a folder where programs start?");
+    assert_eq!(
+        body,
+        "“~/.local/bin” is a folder where programs start. Programs here run in place of ones with the same name. Only continue if you meant to use it."
     );
 }
 

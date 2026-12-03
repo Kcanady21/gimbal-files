@@ -11,6 +11,7 @@
 //! app. Panics, GLib messages and native signals are routed here as well.
 #![allow(unsafe_code)]
 
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -100,13 +101,54 @@ fn sink() -> std::sync::MutexGuard<'static, Option<Box<dyn Sink>>> {
     SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// P2bk L3: every log line is one line, whatever wrote it. A portal caller
+/// controls the dialog title, choice ids and values, and file names hold any
+/// character, so a `\n` plus a fake `[gimbal …]` prefix could forge a line
+/// that looks like Gimbal's own (and `bug-report` copies the log). Each
+/// character that breaks or reorders a line becomes `\u{XX}` (Rust's
+/// `char::escape_unicode` form, `\n` included):
+/// - C0 controls U+0000–U+001F (`\n`, `\r`, `\t`, ESC…), DEL and the C1
+///   controls U+007F–U+009F;
+/// - the line and paragraph separators U+2028 and U+2029;
+/// - the bidi controls U+202A–U+202E and U+2066–U+2069, so a name can't
+///   visually reorder a line.
+///
+/// Backslashes are left alone: forging needs a real line break, and the many
+/// `{:?}` fields already logged would only double theirs. Plain text comes
+/// back borrowed.
+pub(crate) fn one_line(text: &str) -> Cow<'_, str> {
+    fn breaks(character: char) -> bool {
+        matches!(character,
+            '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{2028}' | '\u{2029}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}')
+    }
+    if !text.chars().any(breaks) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        if breaks(character) {
+            out.extend(character.escape_unicode());
+        } else {
+            out.push(character);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn make_line(module: &str, message: std::fmt::Arguments<'_>) -> String {
+    // The module, then the rendered message, each made single-line; the one
+    // real line break is the one added here.
+    let message = message.to_string();
     format!(
         "{} [gimbal {:.3}] {}: {}\n",
         fm_core::logfile::wall_clock(SystemTime::now()),
         elapsed_secs(),
-        module,
-        message
+        one_line(module),
+        one_line(&message)
     )
 }
 
@@ -542,6 +584,78 @@ mod tests {
 
         set_verbose_for_test(None);
         clear_test_sink();
+    }
+
+    #[test]
+    fn one_line_escapes_every_line_breaking_and_reordering_character() {
+        assert!(matches!(
+            one_line("plain text, é and \\ stay"),
+            Cow::Borrowed(_)
+        ));
+        for (input, escaped) in [
+            ("a\nb", "a\\u{a}b"),
+            ("a\rb", "a\\u{d}b"),
+            ("a\tb", "a\\u{9}b"),
+            ("a\u{0}b", "a\\u{0}b"),
+            ("a\u{1b}[31mb", "a\\u{1b}[31mb"),
+            ("a\u{7f}b", "a\\u{7f}b"),
+            ("a\u{85}b", "a\\u{85}b"),
+            ("a\u{9f}b", "a\\u{9f}b"),
+            ("a\u{2028}b", "a\\u{2028}b"),
+            ("a\u{2029}b", "a\\u{2029}b"),
+            ("a\u{202e}b", "a\\u{202e}b"),
+            ("a\u{202a}b", "a\\u{202a}b"),
+            ("a\u{2066}b", "a\\u{2066}b"),
+            ("a\u{2069}b", "a\\u{2069}b"),
+        ] {
+            assert_eq!(one_line(input), escaped, "{input:?}");
+        }
+        // Neighbours of the ranges stay as they are.
+        assert!(matches!(
+            one_line(" \u{a0}\u{2027}\u{202f}\u{2065}\u{206a}"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn a_forged_line_in_a_message_stays_one_line() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let buffer = Arc::new(Mutex::new(String::new()));
+        install_test_sink(Box::new(MemorySink(buffer.clone())));
+        set_verbose_for_test(None);
+        let title = "A\n[gimbal 1.000] portal: forged";
+        write_line("portal", format_args!("request done: title {title}"), false);
+        let text = buffer.lock().unwrap().clone();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.ends_with("title A\\u{a}[gimbal 1.000] portal: forged\n"),
+            "{text}"
+        );
+        clear_test_sink();
+    }
+
+    #[test]
+    fn a_glib_message_with_a_newline_stays_one_line() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let buffer = Arc::new(Mutex::new(String::new()));
+        install_test_sink(Box::new(MemorySink(buffer.clone())));
+        install_glib_writer();
+        glib::g_warning!("Gtk", "first\n[gimbal 1.000] portal: forged");
+        let text = buffer.lock().unwrap().clone();
+        clear_test_sink();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("forged"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0].contains("glib: Gtk warning: first\\u{a}[gimbal"),
+            "{text}"
+        );
     }
 
     #[test]

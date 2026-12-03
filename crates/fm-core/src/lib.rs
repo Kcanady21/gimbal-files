@@ -22,6 +22,7 @@ pub mod picker_state;
 pub mod portals_conf;
 pub mod preview;
 pub mod properties;
+pub mod run_locations;
 pub mod search;
 pub mod session;
 pub mod update;
