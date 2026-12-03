@@ -19,6 +19,8 @@ use crate::update::InstallKind;
 pub const STATE_DIR: &str = "gimbal-files";
 pub const LOG_DIR: &str = "logs";
 pub const LOG_FILE: &str = "gimbal.log";
+/// The file chooser's own log, beside `gimbal.log` (fm-ui `log::init_portal`).
+pub const PORTAL_LOG_FILE: &str = "portal.log";
 pub const MARKER_FILE: &str = "running";
 pub const CRASH_DIR: &str = "crashes";
 
@@ -82,6 +84,10 @@ pub fn log_path_in(state: &Path) -> PathBuf {
     log_dir_in(state).join(LOG_FILE)
 }
 
+pub fn portal_log_path_in(state: &Path) -> PathBuf {
+    log_dir_in(state).join(PORTAL_LOG_FILE)
+}
+
 pub fn marker_path_in(state: &Path) -> PathBuf {
     state.join(MARKER_FILE)
 }
@@ -96,6 +102,10 @@ pub fn default_log_dir() -> Option<PathBuf> {
 
 pub fn default_log_path() -> Option<PathBuf> {
     default_state_dir().map(|state| log_path_in(&state))
+}
+
+pub fn default_portal_log_path() -> Option<PathBuf> {
+    default_state_dir().map(|state| portal_log_path_in(&state))
 }
 
 pub fn default_marker_path() -> Option<PathBuf> {
@@ -411,12 +421,17 @@ pub struct ReportData {
     pub crash: Option<CrashRecord>,
     pub log: Option<String>,
     pub log_path: Option<PathBuf>,
+    /// The file chooser's `portal.log`: it runs as its own process and never
+    /// writes `gimbal.log`, so without this a file chooser problem left no
+    /// trace in a report (P2bk).
+    pub portal_log: Option<String>,
+    pub portal_log_path: Option<PathBuf>,
     pub config: Option<String>,
     pub config_path: Option<PathBuf>,
     pub apport: Option<ApportCrash>,
 }
 
-/// Lay out the six sections and redact the result.
+/// Lay out the seven sections and redact the result.
 pub fn build_report(data: &ReportData, home: Option<&Path>, no_paths: bool) -> String {
     let mut report = String::new();
     report.push_str("# Gimbal Files bug report\n\n");
@@ -476,6 +491,21 @@ pub fn build_report(data: &ReportData, home: Option<&Path>, no_paths: bool) -> S
             let _ = writeln!(report, "No log file at {}.", path.display());
         }
         (None, None) => report.push_str("No log file path is available.\n"),
+    }
+    report.push('\n');
+
+    report.push_str("## File chooser log\n");
+    match (&data.portal_log, &data.portal_log_path) {
+        (Some(log), _) => {
+            report.push_str(log);
+            if !log.ends_with('\n') {
+                report.push('\n');
+            }
+        }
+        (None, Some(path)) => {
+            let _ = writeln!(report, "No file chooser log at {}.", path.display());
+        }
+        (None, None) => report.push_str("No file chooser log path is available.\n"),
     }
     report.push('\n');
 
@@ -846,6 +876,11 @@ mod tests {
                 lines,
             )),
             log_path: Some(log_path),
+            portal_log: Some(
+                "2026-12-02T10:00:00.000 [gimbal 0.100] portal: opening the save dialog at /home/kyle/Downloads for \"org.example.App\"\n"
+                    .to_string(),
+            ),
+            portal_log_path: Some(PathBuf::from("/home/kyle/.local/state/gimbal-files/logs/portal.log")),
             config: Some(redact_pins(
                 &fs::read_to_string(&config_path).expect("config fixture"),
             )),
@@ -857,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn the_report_lays_out_six_sections_and_redacts_the_home_folder() {
+    fn the_report_lays_out_seven_sections_and_redacts_the_home_folder() {
         let data = fixture_report(3);
         let report = build_report(&data, Some(Path::new("/home/kyle")), false);
         for heading in [
@@ -865,6 +900,7 @@ mod tests {
             "## System",
             "## Last crash record",
             "## Log",
+            "## File chooser log",
             "## Config",
             "## apport",
         ] {
@@ -878,6 +914,39 @@ mod tests {
         assert!(report.contains("No crash record was saved."), "{report}");
     }
 
+    /// P2bk: the file chooser logs to its own `portal.log`; the report
+    /// carries its last lines in their own section, redacted like the rest.
+    #[test]
+    fn the_report_carries_the_file_chooser_log() {
+        let data = fixture_report(3);
+        let report = build_report(&data, Some(Path::new("/home/kyle")), false);
+        let start = report.find("## File chooser log").expect("the section");
+        let section = &report[start..report.find("## Config").expect("config")];
+        assert!(
+            section.contains("portal: opening the save dialog at ~/Downloads"),
+            "{section}"
+        );
+        assert!(report.find("## Log").unwrap() < start, "after the main log");
+
+        let mut missing = fixture_report(3);
+        missing.portal_log = None;
+        let report = build_report(&missing, Some(Path::new("/home/kyle")), false);
+        assert!(
+            report.contains("No file chooser log at ~/.local/state/gimbal-files/logs/portal.log."),
+            "{report}"
+        );
+        missing.portal_log_path = None;
+        let report = build_report(&missing, None, false);
+        assert!(
+            report.contains("No file chooser log path is available."),
+            "{report}"
+        );
+        assert_eq!(
+            portal_log_path_in(Path::new("/s")),
+            PathBuf::from("/s/logs/portal.log")
+        );
+    }
+
     /// P2bk: fm-ui's log sink writes a title's line break as `\u{a}`, so a
     /// forged line arrives here as one line. The home folder in it is still
     /// redacted, right after the escape too.
@@ -889,7 +958,8 @@ mod tests {
                 .to_string(),
         );
         let report = build_report(&data, Some(Path::new("/home/kyle")), false);
-        let log = &report[report.find("## Log").unwrap()..report.find("## Config").unwrap()];
+        let log =
+            &report[report.find("## Log").unwrap()..report.find("## File chooser log").unwrap()];
         assert_eq!(
             log.lines().filter(|line| line.contains("[gimbal")).count(),
             1,

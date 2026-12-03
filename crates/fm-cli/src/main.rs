@@ -37,9 +37,10 @@ The socket is only there when Gimbal is running and Settings -> Allow local
 automation is On. There is no CLI enable option and the client never starts
 the app. Replies are printed as TOML.
 
-`bug-report` writes one text file (500 log lines by default), prints its path
-and sends nothing. Read it before attaching it. `--lines N` keeps more log
-lines; `--no-paths` replaces every absolute path except your home folder.
+`bug-report` writes one text file (the last 500 lines of Gimbal's log and of
+the file chooser's by default), prints its path and sends nothing. Read it
+before attaching it. `--lines N` keeps more log lines; `--no-paths` replaces
+every absolute path except your home folder.
 
 Exit codes:
   0  success
@@ -378,6 +379,12 @@ fn report_data(lines: usize) -> ReportData {
         .as_deref()
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| logfile::last_lines(&text, lines));
+    // The file chooser is its own process with its own log (P2bk).
+    let portal_log_path = logfile::default_portal_log_path();
+    let portal_log = portal_log_path
+        .as_deref()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| logfile::last_lines(&text, lines));
     let config_path = fm_core::config::default_config_path();
     let config = config_path
         .as_deref()
@@ -396,6 +403,8 @@ fn report_data(lines: usize) -> ReportData {
         crash: crash_record(),
         log,
         log_path,
+        portal_log,
+        portal_log_path,
         config,
         config_path,
         apport: apport_crash(),

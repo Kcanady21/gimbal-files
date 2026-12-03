@@ -189,8 +189,17 @@ service and AlertDialogs, on a private bus and a headless Mango. They're kept as
   `portal.log` itself and for anything the main app logs.
 - **With `portal.log` copied in as `gimbal.log`,** the report showed the same single lines, with
   the scratch home as `~`.
-- **A possible follow-up:** have `bug-report` include `portal.log`'s last lines too, since portal
-  problems are otherwise invisible in reports.
+- **Fixed (Kyle: "fix the bug-report portal log issue before we push"):**
+  - `bug-report` now adds a **File chooser log** section after the main log, with the last
+    `--lines` lines of `portal.log`, redacted like the rest.
+  - The path comes from one place, `logfile::portal_log_path_in`, which fm-ui's `init_portal` now
+    uses too.
+  - A missing file says "No file chooser log at <path>."
+  - The CLI's help and the README say the report holds both logs.
+- **Checked [observed]:**
+  - the new `the_report_carries_the_file_chooser_log` test;
+  - the release `gimbal-files-cli bug-report` on a scratch state with both logs showed both
+    sections, home as `~`, and the forged line still escaped.
 
 ## Files
 - **New:** `crates/fm-core/src/run_locations.rs`.

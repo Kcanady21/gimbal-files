@@ -306,7 +306,7 @@ pub fn init_portal() {
     let Some(state) = fm_core::logfile::default_state_dir() else {
         return;
     };
-    let log = fm_core::logfile::log_dir_in(&state).join("portal.log");
+    let log = fm_core::logfile::portal_log_path_in(&state);
     let _ = LOG_PATH.set(Some(log.clone()));
     let _ = fm_core::logfile::rotate(&log);
     let Ok(file) = open_log(&log) else {

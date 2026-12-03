@@ -365,7 +365,8 @@ gimbal-files-cli bug-report
 ```
 
 It writes one text file, `~/gimbal-files-bug-report-<YYYY-MM-DD-HHMMSS>.txt`, prints
-its path and sends nothing anywhere. Read it before attaching it. It replaces
+its path and sends nothing anywhere. It holds the last lines of Gimbal's log and of
+the file chooser's own log. Read it before attaching it. It replaces
 your home folder with `~`; pass `--no-paths` to replace every path, including
 those inside your home folder, with `<path>`, and `--lines N` to keep more
 than the last 500 log lines.
