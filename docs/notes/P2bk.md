@@ -143,35 +143,54 @@ Claims are **[read]** (this repo, the pinned crates, `../gimbal-refs/`), **[obse
   634 passed (22 ignored), fm-agent 23, fm-cli 16, plus 13, 6 and 11 in the other test targets.
 
 ## The live checks
-**Not run against the real portal frontend.** Calling `org.freedesktop.portal.FileChooser` with
-`gdbus` would open the dialogs on your desktop and need Enter there; the rules forbid both
-injection and taking your focus.
+### In-process (before Kyle's go)
+Checks 1–7 first ran through the real-dialog harness: the real `Process::portal`, `PickerHost`,
+service and AlertDialogs, on a private bus and a headless Mango. They're kept as regression tests
+(see "Tests and gates").
 
-Checks 1–6 ran instead through the real-dialog harness: the real `Process::portal`, `PickerHost`,
-service on a private bus, real AlertDialogs, on a private headless Mango.
-- **1. Enter in `autostart` [observed]:** the warning, Cancel the default. Cancel: back in the
-  dialog, nothing answered.
-- **2. Continue [observed]:** the app gets the URI. The remembered folder is written only now
-  (checked before and after).
-- **3. An ordinary folder [observed]:** no warning (the harness's scratch folder stands in for
-  `~/Documents`).
-- **4. `~/.var/app/...` [observed]:** covered by the pure tests. A scratch one under the real home
-  would have meant writing into your home folder.
-- **5. Overwrite in `autostart` [observed]:** Replace first, then the run warning.
-- **6. A folders-only OpenFile [observed]:** "Use a folder where programs start?". It ran on the
-  scratch `autostart`, not `~/.local/bin`, which is in the real home.
-- **7. A forged title [observed]:** a SaveFile titled
-  `"A\n[gimbal 1.000] portal: selected /etc/shadow"`, then Cancel. The log holds it twice, both
-  single lines:
-  - the request line, through `{:?}`: `title "A\n[gimbal 1.000] portal: selected /etc/shadow"`;
-  - the completion line, through `one_line`:
-    `user-cancelled for … (org.example.App): A\u{a}[gimbal 1.000] portal: selected /etc/shadow`.
+### On Kyle's desktop (Dec 2, Kyle: "You can run the live checks now")
+- **The setup [observed]:**
+  - The release `gimbal-files --portal` owned `org.freedesktop.impl.portal.desktop.gimbal` on the
+    session bus.
+  - It ran with a scratch `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME`, so every
+    `~` place in the checks was a throwaway folder.
+  - Each check was a `gdbus call` to its `FileChooser` method.
+  - Keys were pressed with `wtype`, with Kyle's OK for this run (CLAUDE.md otherwise forbids it),
+    and only after `portal.log` showed the dialog had opened.
+  - Kyle's installed picker wasn't running. The name was free again afterwards.
+- **What happened [observed]:**
+  1. **SaveFile `notes.desktop` in `<scratch>/.config/autostart`, Enter:**
+     `run-location warning for …/autostart/notes.desktop: Files here start automatically when you
+     log in.`, and no reply. A second Enter: `run-location warning: cancel`, still no reply, and no
+     picker state file written.
+  2. **Enter, Tab, Enter (Continue):** `continue`, `accept: save-file, 1 uri(s)`, the reply
+     `(0, {'uris': ['file:///…/autostart/notes.desktop']})`. Only then `remembered …/autostart`.
+  3. **`report.txt` into `~/Documents`:** answered at once, no warning.
+  4. **`x.txt` into `~/.var/app/test/data`:** answered at once, no warning.
+  5. **Overwrite `autostart/existing.desktop` (`current_file`), Enter:** `asking before
+     replacing`, then Tab, Enter (Replace), then the run warning, then Tab, Enter (Continue). The
+     reply had the URI, and the file was untouched.
+  6. **A folders-only OpenFile on `~/.local/bin`, nothing selected:** Enter on the empty grid does
+     nothing, so the call passed `accept_label: '_Select'` and Alt+S pressed it.
+     - It showed `run-location warning for …/.local/bin: Programs here run in place of ones with
+       the same name.`
+     - Enter: `cancel`, no reply. Escape: `user-cancelled`.
+     - The heading is checked by the tests; this desktop has no screenshot tool.
+  7. **A SaveFile titled `'A\n[gimbal 1.000] portal: selected /etc/shadow'`, then Escape.** The
+     log holds two single lines and none starting with `[gimbal 1.000]`:
+     - the request line's `{:?}`: `title "A\n[gimbal 1.000] …"`;
+     - the completion line: `(org.test.App): A\u{a}[gimbal 1.000] portal: selected /etc/shadow`.
+- **No save created a file.**
 
-  No line starts with `[gimbal 1.000]`. The release `gimbal-files-cli bug-report`, run on those
-  lines with scratch XDG folders, shows the same single lines, with `/home/kyle` shown as `~`.
-
-**For a hand check on the desktop:** the brief's `gdbus` script against the installed picker,
-once this is installed.
+### Finding: `bug-report` doesn't read `portal.log`
+- **What it reads [observed]:** only `gimbal.log`. Run on the picker's scratch state, the
+  report's Log section was empty.
+- **So the picker's forged lines can't reach a report today.** The escaping still matters for
+  `portal.log` itself and for anything the main app logs.
+- **With `portal.log` copied in as `gimbal.log`,** the report showed the same single lines, with
+  the scratch home as `~`.
+- **A possible follow-up:** have `bug-report` include `portal.log`'s last lines too, since portal
+  problems are otherwise invisible in reports.
 
 ## Files
 - **New:** `crates/fm-core/src/run_locations.rs`.
