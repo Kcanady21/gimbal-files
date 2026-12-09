@@ -5,6 +5,11 @@ and libadwaita. It has tabs and a split view, a keyboard-driven command
 registry, file operations with undo, previews, drag and drop, drive mounting,
 and a deliberately quiet, transparent look.
 
+**For now, new releases are for Gimbal OS and NixOS only** (the flake, see
+[NixOS](#nixos)). The apt package and the prebuilt tarball stay at 0.2.0, the
+last version published for them; they still work, but don't get newer
+versions until that changes.
+
 ## Install with apt
 
 This is the main install for Debian-family systems on x86_64 (amd64). Updates
@@ -96,7 +101,7 @@ flake is `v0.2.0`. Add it as an input in your NixOS flake.
 
 ```nix
 inputs.gimbal-files = {
-  url = "github:Kcanady21/gimbal-files/v0.2.0";
+  url = "github:Kcanady21/gimbal-files/v0.2.2";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
@@ -119,7 +124,7 @@ public key, then run its installer. The check needs `minisign`
 (`sudo apt install minisign` on Ubuntu):
 
 ```sh
-VERSION=0.2.1
+VERSION=0.2.0
 BASE="https://github.com/Kcanady21/gimbal-files/releases/download/v${VERSION}"
 
 curl -LO "${BASE}/gimbal-files-${VERSION}-x86_64-linux.tar.gz"
