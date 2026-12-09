@@ -652,6 +652,282 @@ pub fn confirm_admin(
     dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
 }
 
+/// The answer to an interrupted job found at launch (P2bn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptedAnswer {
+    LeaveIt,
+    CleanUp,
+    Resume,
+}
+
+/// The words of an interrupted job: title and body.
+pub fn interrupted_text(record: &fm_core::fileops::journal::JobRecord) -> (String, String) {
+    use fm_core::fileops::journal::JobKind;
+    let (finished, total) = record.progress();
+    let title = match (&record.kind, &record.destination) {
+        (JobKind::Trash, _) => "A move to the Trash was interrupted".to_string(),
+        (kind, Some(to)) => format!(
+            "A {} to “{}” was interrupted",
+            kind.noun(),
+            to.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| to.display().to_string())
+        ),
+        (kind, None) => format!("A {} was interrupted", kind.noun()),
+    };
+    let names: Vec<String> = record
+        .items
+        .iter()
+        .filter(|item| item.state.unfinished())
+        .filter_map(|item| item.source.file_name())
+        .map(|name| format!("“{}”", name.to_string_lossy()))
+        .collect();
+    let mut left = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 3 {
+        left.push_str(&format!(" and {} more", names.len() - 3));
+    }
+    let body = format!(
+        "{finished} of {total} items finished; not yet: {left}. Resume finishes it. Clean Up \
+         removes its unfinished copies; it never touches your originals or finished copies."
+    );
+    (title, body)
+}
+
+/// An interrupted job found at launch: Resume (the default), Clean Up, or
+/// Leave It (asked again next launch).
+pub fn ask_interrupted(
+    ui: &Rc<WindowUi>,
+    record: &fm_core::fileops::journal::JobRecord,
+    done: Rc<dyn Fn(InterruptedAnswer)>,
+) {
+    let (title, body) = interrupted_text(record);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("leave", "Leave It");
+    dialog.add_response("clean", "Clean Up");
+    dialog.add_response("resume", "Resume");
+    dialog.set_response_appearance("resume", adw::ResponseAppearance::Suggested);
+    dialog.set_close_response("leave");
+    dialog.set_default_response(Some("resume"));
+    let answer = Rc::new(std::cell::Cell::new(InterruptedAnswer::LeaveIt));
+    let answer_response = answer.clone();
+    dialog.connect_response(None, move |_, response| {
+        answer_response.set(match response {
+            "resume" => InterruptedAnswer::Resume,
+            "clean" => InterruptedAnswer::CleanUp,
+            _ => InterruptedAnswer::LeaveIt,
+        });
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        let (answer, done) = (answer.clone(), done.clone());
+        glib::idle_add_local_once(move || done(answer.get()));
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
+/// The answer to closing while a job runs (P2bl, P2bn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAnswer {
+    Cancel,
+    KeepRunning,
+    StopAndClose,
+}
+
+/// The words of closing while a job runs: title and body.
+pub fn close_job_text(busy: &crate::fileops::BusyJob) -> (String, String) {
+    let title = format!("A {} is still running", busy.noun);
+    let mut body = match busy.total {
+        Some(total) => format!(
+            "{} of {} is done.",
+            glib::format_size(busy.done),
+            glib::format_size(total)
+        ),
+        None => String::new(),
+    };
+    if busy.waiting > 0 {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(&format!("{} more waiting.", busy.waiting));
+    }
+    if !body.is_empty() {
+        body.push(' ');
+    }
+    body.push_str("Keep Running finishes it after the window closes. Stop and Close stops it");
+    match busy
+        .target
+        .as_ref()
+        .and_then(|target| target.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+    {
+        Some(name) => body.push_str(&format!(
+            ", and what's in “{name}” from it will be incomplete; it can be resumed next time."
+        )),
+        None => body.push_str("; it can be resumed next time."),
+    }
+    (title, body)
+}
+
+/// Closing the last window, or quitting, while a job runs: Keep Running
+/// (the default), Stop and Close, or Cancel.
+pub fn ask_close_during_job(
+    ui: &Rc<WindowUi>,
+    busy: &crate::fileops::BusyJob,
+    done: Rc<dyn Fn(CloseAnswer)>,
+) {
+    let (title, body) = close_job_text(busy);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("stop", "Stop and Close");
+    dialog.add_response("keep", "Keep Running");
+    dialog.set_response_appearance("stop", adw::ResponseAppearance::Destructive);
+    dialog.set_response_appearance("keep", adw::ResponseAppearance::Suggested);
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("keep"));
+    let answer = Rc::new(std::cell::Cell::new(CloseAnswer::Cancel));
+    let answer_response = answer.clone();
+    dialog.connect_response(None, move |_, response| {
+        answer_response.set(match response {
+            "keep" => CloseAnswer::KeepRunning,
+            "stop" => CloseAnswer::StopAndClose,
+            _ => CloseAnswer::Cancel,
+        });
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        let (answer, done) = (answer.clone(), done.clone());
+        glib::idle_add_local_once(move || done(answer.get()));
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
+/// The answer to the not-enough-space question (P2bl).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceAnswer {
+    Cancel,
+    OpenTrash,
+    Continue,
+}
+
+/// The words of the not-enough-space question: title, body and the
+/// go-ahead button. `verb` is "copy" or "move".
+pub fn space_text(
+    short: &fm_core::fileops::space::SpaceShort,
+    verb: &str,
+) -> (String, String, String) {
+    let mut body = format!(
+        "This {verb} needs about {}; {} is free.",
+        glib::format_size(short.needed),
+        glib::format_size(short.free)
+    );
+    if short.replaced_stays {
+        body.push_str(
+            " Replacing moves the old items to the Trash on this drive, so they still take up space.",
+        );
+    }
+    let go = match verb {
+        "move" => "Move Anyway",
+        _ => "Copy Anyway",
+    };
+    (
+        format!("Not enough space on “{}”", short.volume),
+        body,
+        go.to_string(),
+    )
+}
+
+/// Not enough space for a copy or move: Cancel (the default), Open Trash, or
+/// go ahead anyway (P2bl). Warn, never refuse: free-space figures are
+/// estimates on btrfs and network drives.
+pub fn ask_space(
+    ui: &Rc<WindowUi>,
+    short: &fm_core::fileops::space::SpaceShort,
+    verb: &str,
+    done: Rc<dyn Fn(SpaceAnswer)>,
+) {
+    let (title, body, go) = space_text(short, verb);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("trash", "Open Trash");
+    dialog.add_response("go", &go);
+    dialog.set_response_appearance("go", adw::ResponseAppearance::Destructive);
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    let answer = Rc::new(std::cell::Cell::new(SpaceAnswer::Cancel));
+    let answer_response = answer.clone();
+    dialog.connect_response(None, move |_, response| {
+        answer_response.set(match response {
+            "go" => SpaceAnswer::Continue,
+            "trash" => SpaceAnswer::OpenTrash,
+            _ => SpaceAnswer::Cancel,
+        });
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        // `closed` comes before `response` under `choose` (P2bm).
+        let (answer, done) = (answer.clone(), done.clone());
+        glib::idle_add_local_once(move || done(answer.get()));
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
+/// The words of Delete on a trash folder (P2bl): title and body.
+pub fn trash_folder_text(volume: &str, inside: bool) -> (String, String) {
+    let title = match inside {
+        false => format!("This is the trash on “{volume}”"),
+        true => format!("This is inside the trash on “{volume}”"),
+    };
+    (
+        title,
+        "Items here are already in the trash. To free their space, open the Trash and delete \
+         them permanently or empty it."
+            .to_string(),
+    )
+}
+
+/// Delete on a trash folder or something inside one: an explanation with
+/// Cancel and Open Trash, instead of GIO's "Invalid argument" (P2bl).
+pub fn explain_trash_folder(
+    ui: &Rc<WindowUi>,
+    volume: &str,
+    inside: bool,
+    open_trash: Rc<dyn Fn()>,
+) {
+    let (title, body) = trash_folder_text(volume, inside);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("trash", "Open Trash");
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    let chosen = Rc::new(std::cell::Cell::new(false));
+    let chosen_response = chosen.clone();
+    dialog.connect_response(None, move |_, response| {
+        chosen_response.set(response == "trash");
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        let (chosen, open_trash) = (chosen.clone(), open_trash.clone());
+        glib::idle_add_local_once(move || {
+            if chosen.get() {
+                open_trash();
+            }
+        });
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
 /// The words of the no-room question (P2bm): deleting copies items from
 /// other drives into the Trash on the main drive, and they don't fit.
 pub fn no_room_text(names: &[String], needed: u64, free: u64) -> (String, String) {
@@ -1129,6 +1405,89 @@ fn vbox(classes: &[&str]) -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_space_question_says_why_and_what_replace_does() {
+        let short = fm_core::fileops::space::SpaceShort {
+            needed: 180_000_000_000,
+            free: 65_000_000_000,
+            volume: "Nvme-Storage-1".to_string(),
+            replaced_stays: false,
+        };
+        let (title, body, go) = space_text(&short, "copy");
+        assert_eq!(title, "Not enough space on “Nvme-Storage-1”");
+        assert_eq!(
+            body,
+            "This copy needs about 180.0\u{a0}GB; 65.0\u{a0}GB is free."
+        );
+        assert_eq!(go, "Copy Anyway");
+        let stays = fm_core::fileops::space::SpaceShort {
+            replaced_stays: true,
+            ..short
+        };
+        let (_, body, go) = space_text(&stays, "move");
+        assert!(body.ends_with("so they still take up space."), "{body}");
+        assert_eq!(go, "Move Anyway");
+    }
+
+    #[test]
+    fn a_trash_folder_explains_itself() {
+        assert_eq!(
+            trash_folder_text("Nvme-Storage-1", false).0,
+            "This is the trash on “Nvme-Storage-1”"
+        );
+        assert_eq!(
+            trash_folder_text("your main drive", true).0,
+            "This is inside the trash on “your main drive”"
+        );
+    }
+
+    #[test]
+    fn the_close_question_names_the_job() {
+        let busy = crate::fileops::BusyJob {
+            id: 4,
+            noun: "copy",
+            done: 2_000_000_000,
+            total: Some(8_000_000_000),
+            target: Some(std::path::PathBuf::from("/mnt/drive/Backups")),
+            waiting: 2,
+        };
+        let (title, body) = close_job_text(&busy);
+        assert_eq!(title, "A copy is still running");
+        assert!(
+            body.starts_with("2.0\u{a0}GB of 8.0\u{a0}GB is done. 2 more waiting."),
+            "{body}"
+        );
+        assert!(body.contains("“Backups”"), "{body}");
+        assert!(body.ends_with("it can be resumed next time."), "{body}");
+    }
+
+    #[test]
+    fn an_interrupted_job_says_how_far_it_got() {
+        use fm_core::fileops::journal::{ItemState, JobItem, JobKind, JobRecord};
+        let mut record = JobRecord::new(
+            JobKind::Copy,
+            Some(std::path::PathBuf::from("/mnt/drive/Backups")),
+            vec![
+                JobItem::new("/home/k/a".into(), None),
+                JobItem::new("/home/k/b".into(), None),
+                JobItem::new("/home/k/c".into(), None),
+            ],
+        );
+        record.items[0].state = ItemState::Done;
+        record.items[1].state = ItemState::Copying;
+        let (title, body) = interrupted_text(&record);
+        assert_eq!(title, "A copy to “Backups” was interrupted");
+        assert!(
+            body.starts_with("1 of 3 items finished; not yet: “b”, “c”."),
+            "{body}"
+        );
+        let trash = JobRecord::new(JobKind::Trash, None, Vec::new());
+        assert_eq!(
+            interrupted_text(&trash).0,
+            "A move to the Trash was interrupted"
+        );
+    }
 
     #[test]
     fn the_no_room_question_names_the_sizes() {

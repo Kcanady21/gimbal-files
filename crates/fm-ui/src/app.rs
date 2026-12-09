@@ -229,6 +229,15 @@ pub struct Process {
     /// are built by `crate::portal::picker` and accept only the picker's
     /// command allowlist.
     portal: bool,
+    /// Holds the application while a job finishes after its last window
+    /// closed (P2bn's Keep Running).
+    keep_running: RefCell<Option<gio::ApplicationHoldGuard>>,
+    /// The close question was answered Keep Running for this close.
+    keep_requested: Cell<bool>,
+    /// The close question was answered; the next close goes ahead.
+    job_close_answered: Cell<bool>,
+    /// The last finished job's summary, for Keep Running's notification.
+    last_job_summary: RefCell<Option<String>>,
     /// Headless bridge tests skip GTK window construction and session saves.
     headless: bool,
     /// Test seam for the Trash page's contextual refusal. Production always
@@ -512,6 +521,10 @@ impl Process {
             known_mount_roots: RefCell::new(known_mount_roots),
             admin_mounted: Cell::new(false),
             portal,
+            keep_running: RefCell::new(None),
+            keep_requested: Cell::new(false),
+            job_close_answered: Cell::new(false),
+            last_job_summary: RefCell::new(None),
             headless: false,
             #[cfg(test)]
             trash_pages: RefCell::new(BTreeSet::new()),
@@ -673,6 +686,10 @@ impl Process {
             known_mount_roots: RefCell::new(known_mount_roots),
             admin_mounted: Cell::new(false),
             portal,
+            keep_running: RefCell::new(None),
+            keep_requested: Cell::new(false),
+            job_close_answered: Cell::new(false),
+            last_job_summary: RefCell::new(None),
             headless: true,
             trash_pages: RefCell::new(BTreeSet::new()),
             native_nav_evidence_uses: Cell::new(0),
@@ -3373,6 +3390,23 @@ impl Process {
     }
 
     pub fn quit_now(self: &Rc<Self>) {
+        // P2bl: a job still running at shutdown is logged; its journal
+        // (P2bn) lets the next launch resume it.
+        if let Some(busy) = self.fileops().and_then(|fileops| fileops.busy()) {
+            crate::log!(
+                "fileops",
+                "job {} interrupted at shutdown: {}/{} bytes; partial target {}",
+                busy.id,
+                busy.done,
+                busy.total
+                    .map(|total| total.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                busy.target
+                    .as_deref()
+                    .map(|target| target.display().to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            );
+        }
         self.save_now(true);
         // Revoke monitors, pending activations and root checks before the app
         // leaves. A blocked native lookup is never joined.
@@ -3393,6 +3427,46 @@ impl Process {
     /// window that becomes dirty during another window's question, or is
     /// created dirty meanwhile, is still asked before `quit_now`.
     pub fn request_quit(self: &Rc<Self>) {
+        // P2bl/P2bn: Quit while a job runs asks first, in the focused window.
+        if !self.portal
+            && !self.job_close_answered.get()
+            && let Some(busy) = self.fileops().and_then(|fileops| fileops.busy())
+            && let Some(ui) = self.focused_window_id().and_then(|id| self.window(id))
+        {
+            let weak = Rc::downgrade(self);
+            dialogs::ask_close_during_job(
+                &ui,
+                &busy,
+                Rc::new(move |answer| {
+                    let Some(process) = weak.upgrade() else {
+                        return;
+                    };
+                    crate::log!("fileops", "quit during a job: {answer:?}");
+                    match answer {
+                        dialogs::CloseAnswer::Cancel => {}
+                        dialogs::CloseAnswer::KeepRunning => {
+                            process.keep_requested.set(true);
+                            let ids: Vec<WindowId> =
+                                process.windows.borrow().keys().copied().collect();
+                            for id in ids {
+                                process.close_answered(id);
+                            }
+                        }
+                        dialogs::CloseAnswer::StopAndClose => {
+                            let again = Rc::downgrade(&process);
+                            process.stop_jobs_then(Box::new(move || {
+                                if let Some(process) = again.upgrade() {
+                                    process.job_close_answered.set(true);
+                                    process.request_quit();
+                                    process.job_close_answered.set(false);
+                                }
+                            }));
+                        }
+                    }
+                }),
+            );
+            return;
+        }
         let request = match self.quit.borrow_mut().begin() {
             Some(request) => request,
             None => {
@@ -3564,7 +3638,166 @@ impl Process {
             crate::log!("portal", "the last picker window closed");
             return;
         }
+        // P2bn: Keep Running holds the application until the job is done.
+        if self.keep_requested.get()
+            && let Some(busy) = self.fileops().and_then(|fileops| fileops.busy())
+            && let Some(application) = &self.application
+        {
+            *self.keep_running.borrow_mut() = Some(application.hold());
+            crate::log!(
+                "fileops",
+                "the last window closed; job {} keeps running in the background",
+                busy.id
+            );
+            return;
+        }
+        self.keep_requested.set(false);
         self.quit_now();
+    }
+
+    /// The close question's answer (P2bl/P2bn).
+    fn close_after_job_answer(self: &Rc<Self>, window: WindowId, answer: dialogs::CloseAnswer) {
+        crate::log!("fileops", "close during a job: {answer:?}");
+        match answer {
+            dialogs::CloseAnswer::Cancel => {}
+            dialogs::CloseAnswer::KeepRunning => {
+                self.keep_requested.set(true);
+                self.close_answered(window);
+            }
+            dialogs::CloseAnswer::StopAndClose => {
+                let weak = Rc::downgrade(self);
+                self.stop_jobs_then(Box::new(move || {
+                    if let Some(process) = weak.upgrade() {
+                        process.close_answered(window);
+                    }
+                }));
+            }
+        }
+    }
+
+    /// Close `window` now that the job question is answered.
+    fn close_answered(self: &Rc<Self>, window: WindowId) {
+        let Some(ui) = self.window(window) else {
+            return;
+        };
+        self.job_close_answered.set(true);
+        ui.dispatch(Caller::Ui, Invocation::new("window.close", Vec::new()));
+        self.job_close_answered.set(false);
+    }
+
+    /// Cancel every job, then run `then` once the worker has reported the
+    /// cancel, or after 5 s (logged).
+    fn stop_jobs_then(self: &Rc<Self>, then: Box<dyn FnOnce()>) {
+        let Some(fileops) = self.fileops() else {
+            then();
+            return;
+        };
+        fileops.cancel_all();
+        let started = std::time::Instant::now();
+        let then = Cell::new(Some(then));
+        glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let idle = fileops.busy().is_none();
+            let late = started.elapsed() >= std::time::Duration::from_secs(5);
+            if !idle && !late {
+                return glib::ControlFlow::Continue;
+            }
+            if late && !idle {
+                crate::log!("fileops", "the job didn't stop within 5 s; closing anyway");
+            }
+            if let Some(then) = then.take() {
+                then();
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// P2bn: jobs a stopped Gimbal Files left half-done (it was killed,
+    /// crashed, or the computer shut off). Each is offered, one at a time,
+    /// a second after the windows are up: Resume, Clean Up or Leave It.
+    pub fn check_interrupted_jobs(self: &Rc<Self>) {
+        if self.portal || self.headless {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_secs(1), move || {
+            let Some(process) = weak.upgrade() else {
+                return;
+            };
+            let Some(dir) = fm_core::fileops::journal::default_dir() else {
+                return;
+            };
+            let jobs = fm_core::fileops::journal::interrupted_jobs(&dir);
+            crate::log!("fileops", "{} interrupted job(s) found", jobs.len());
+            process.offer_interrupted(jobs.into());
+        });
+    }
+
+    fn offer_interrupted(
+        self: &Rc<Self>,
+        mut jobs: std::collections::VecDeque<fm_core::fileops::journal::InterruptedJob>,
+    ) {
+        let Some(job) = jobs.pop_front() else {
+            return;
+        };
+        let Some(window) = self.focused_window_id() else {
+            return;
+        };
+        let Some(ui) = self.window(window) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let journal = job.path.clone();
+        dialogs::ask_interrupted(
+            &ui,
+            &job.record,
+            Rc::new(move |answer| {
+                let Some(process) = weak.upgrade() else {
+                    return;
+                };
+                crate::log!(
+                    "fileops",
+                    "interrupted job {}: {answer:?}",
+                    journal.display()
+                );
+                let request = match answer {
+                    dialogs::InterruptedAnswer::Resume => Some(Request::ResumeJob {
+                        journal: journal.clone(),
+                    }),
+                    dialogs::InterruptedAnswer::CleanUp => Some(Request::CleanUpJob {
+                        journal: journal.clone(),
+                    }),
+                    dialogs::InterruptedAnswer::LeaveIt => None,
+                };
+                if let Some(request) = request {
+                    process.submit_request(window, request, false);
+                }
+                process.offer_interrupted(jobs.clone());
+            }),
+        );
+    }
+
+    /// The file-operation queue is empty (P2bn). After Keep Running, tell
+    /// the person and let the application go.
+    pub fn fileops_idle(self: &Rc<Self>) {
+        let Some(guard) = self.keep_running.borrow_mut().take() else {
+            return;
+        };
+        self.keep_requested.set(false);
+        let summary = self
+            .last_job_summary
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "The file operation finished.".to_string());
+        crate::log!("fileops", "the background job finished: {summary}");
+        if let Some(application) = &self.application {
+            let notification = gio::Notification::new("Gimbal Files");
+            notification.set_body(Some(&summary));
+            application.send_notification(Some("gimbal-files-job"), &notification);
+        }
+        drop(guard);
+        if self.windows.borrow().is_empty() {
+            self.quit_now();
+        }
     }
 
     fn on_tab_added(self: &Rc<Self>, id: WindowId) {
@@ -4672,6 +4905,26 @@ impl Process {
                         CloseGuard::Free => {}
                     }
                 }
+                // P2bl/P2bn: the last window closing while a job runs asks,
+                // after the preview's own question.
+                if !self.portal
+                    && !self.job_close_answered.get()
+                    && self.windows.borrow().len() == 1
+                    && let Some(busy) = self.fileops().and_then(|fileops| fileops.busy())
+                    && let Some(ui) = self.window(window)
+                {
+                    let weak = Rc::downgrade(self);
+                    dialogs::ask_close_during_job(
+                        &ui,
+                        &busy,
+                        Rc::new(move |answer| {
+                            if let Some(process) = weak.upgrade() {
+                                process.close_after_job_answer(window, answer);
+                            }
+                        }),
+                    );
+                    return Outcome::Done;
+                }
                 self.save_now(false);
                 if let Some(window) = self.window_snapshot(window) {
                     for group in window.groups.values() {
@@ -5193,6 +5446,48 @@ impl Process {
                 }
             }
         };
+
+        // P2bl: Delete on a trash folder, or on something inside one,
+        // explains and offers the Trash page instead of failing with GIO's
+        // "Invalid argument". Nothing of the selection is trashed.
+        if let fm_core::fileops::Request::Trash { paths, .. } = &request
+            && !command.dry_run()
+        {
+            let uid = process_uid();
+            let data_home = gtk::glib::user_data_dir();
+            let found = paths.iter().find_map(|path| {
+                fm_core::fileops::space::trash_location(path, &data_home, uid)
+                    .map(|location| (path.clone(), location))
+            });
+            if let Some((path, location)) = found {
+                crate::log!(
+                    "fileops",
+                    "refused trash of a trash location {}",
+                    path.display()
+                );
+                if matches!(caller, Caller::Ui | Caller::Hotkey)
+                    && let Some(ui) = self.window(window)
+                {
+                    let volume = fm_core::fileops::space::volume_name(&location.trash);
+                    let weak = Rc::downgrade(self);
+                    dialogs::explain_trash_folder(
+                        &ui,
+                        &volume,
+                        location.inside || paths.len() > 1,
+                        Rc::new(move || {
+                            if let Some(process) = weak.upgrade() {
+                                process.open_trash(window);
+                            }
+                        }),
+                    );
+                    return Some(Outcome::Done);
+                }
+                return Some(Outcome::Failed(format!(
+                    "{} is in a trash folder; use the Trash page",
+                    path.display()
+                )));
+            }
+        }
 
         // Administrator tabs ask before irreversible work. Delete is a
         // permanent delete there; a move out of the tab's folder tree is the
@@ -5912,6 +6207,7 @@ impl Process {
         } else {
             progress::summary(request, report)
         };
+        *self.last_job_summary.borrow_mut() = Some(summary.clone());
         if plan.is_admin() {
             crate::log!(
                 "admin",
@@ -6017,6 +6313,29 @@ impl Process {
         crate::agent::job_waiting(self, id);
         if let Some(ui) = self.window(window) {
             dialogs::show_conflicts(&ui, flow, Rc::from(done));
+        }
+    }
+
+    /// Not enough space on the target drive for a copy or move (P2bl).
+    pub fn fileop_space_short(
+        &self,
+        window: WindowId,
+        id: u64,
+        short: &fm_core::fileops::space::SpaceShort,
+        verb: &str,
+        done: Rc<dyn Fn(dialogs::SpaceAnswer)>,
+    ) {
+        crate::agent::job_waiting(self, id);
+        match self.window(window) {
+            Some(ui) => dialogs::ask_space(&ui, short, verb, done),
+            None => done(dialogs::SpaceAnswer::Cancel),
+        }
+    }
+
+    /// Open the Trash page in a window.
+    pub fn open_trash(&self, window: WindowId) {
+        if let Some(ui) = self.window(window) {
+            ui.dispatch(Caller::Ui, Invocation::new("trash.open", Vec::new()));
         }
     }
 
@@ -6329,6 +6648,15 @@ fn argument_index(command: &CheckedCommand, name: &str) -> Option<usize> {
         Some(Value::Int(value)) => usize::try_from(*value).ok(),
         _ => None,
     }
+}
+
+/// This process's user id: the owner of `/proc/self` (no libc call, as
+/// fm-core's `current_uid`).
+fn process_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self")
+        .map(|metadata| metadata.uid())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -7047,6 +7375,10 @@ mod tests {
             known_mount_roots: RefCell::new(HashSet::new()),
             admin_mounted: Cell::new(false),
             portal: false,
+            keep_running: RefCell::new(None),
+            keep_requested: Cell::new(false),
+            job_close_answered: Cell::new(false),
+            last_job_summary: RefCell::new(None),
             headless: false,
             trash_pages: RefCell::new(BTreeSet::new()),
             native_nav_evidence_uses: Cell::new(0),

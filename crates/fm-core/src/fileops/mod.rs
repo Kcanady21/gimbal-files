@@ -17,7 +17,10 @@
 //! user about each conflict; [`FileOperations::execute`] then runs with every
 //! decision already made and never calls back to ask.
 
+mod durable;
 mod home_trash;
+pub mod journal;
+pub mod space;
 pub mod trash;
 pub mod trashinfo;
 
@@ -161,6 +164,17 @@ pub enum Request {
         items: Vec<TrashIdentity>,
     },
     Undo,
+    /// Continue a copy, move or delete that a stopped process left in its
+    /// journal (P2bn). Only the window builds it, from its own question.
+    ResumeJob {
+        journal: PathBuf,
+    },
+    /// Remove what a stopped job left half-done (Gimbal's partial files and
+    /// trash reservations), never an original or a finished copy (P2bn).
+    /// Only the window builds it.
+    CleanUpJob {
+        journal: PathBuf,
+    },
 }
 
 impl Request {
@@ -233,6 +247,8 @@ impl Request {
                 format!("permanently delete {} selected item(s)", items.len())
             }
             Request::Undo => "undo the last file operation".to_string(),
+            Request::ResumeJob { .. } => "resume an interrupted job".to_string(),
+            Request::CleanUpJob { .. } => "clean up after an interrupted job".to_string(),
         }
     }
 
@@ -259,7 +275,9 @@ impl Request {
             Request::Restore { .. }
             | Request::EmptyTrash
             | Request::DeleteSelected { .. }
-            | Request::Undo => Scope::User,
+            | Request::Undo
+            | Request::ResumeJob { .. }
+            | Request::CleanUpJob { .. } => Scope::User,
         }
     }
 
@@ -304,7 +322,9 @@ impl Request {
             Request::Restore { .. }
             | Request::EmptyTrash
             | Request::DeleteSelected { .. }
-            | Request::Undo => {}
+            | Request::Undo
+            | Request::ResumeJob { .. }
+            | Request::CleanUpJob { .. } => {}
         }
         self
     }
@@ -1315,6 +1335,10 @@ pub struct Report {
     /// Set when an item stopped for a password, so the window can ask and run
     /// the job again. It never contains the password itself.
     pub password_need: Option<PasswordProblem>,
+    /// Set when a copy or move stopped because its target filesystem filled
+    /// up (`ENOSPC`, by its code): the item it was writing, now incomplete
+    /// (P2bl).
+    pub no_space: Option<PathBuf>,
 }
 
 impl Report {
@@ -1538,6 +1562,67 @@ pub struct FileOperations {
     /// The UI process's unlocked passwords. A job reads one by archive key;
     /// nothing about it goes into a `Request`, a `Plan` or a `Report`.
     passwords: Arc<crate::archive::PasswordStore>,
+    /// Where running copies, moves and deletes keep their journal (P2bn).
+    /// `None` (tests, the CLI) keeps none.
+    journal_dir: Option<PathBuf>,
+}
+
+/// An operations job's journal, or nothing when journals are off. Every
+/// call is a no-op without one (P2bn).
+struct Track(Option<journal::Journal>);
+
+impl Track {
+    fn set(&mut self, index: usize, state: journal::ItemState) {
+        if let Some(journal) = &mut self.0 {
+            journal.set(index, state);
+        }
+    }
+
+    fn start(&mut self, index: usize, target: &Path) {
+        if let Some(journal) = &mut self.0 {
+            if let Some(item) = journal.record.items.get_mut(index) {
+                item.target = Some(target.to_path_buf());
+            }
+            journal.set(index, journal::ItemState::Copying);
+        }
+    }
+
+    fn trash(&mut self, index: usize, step: home_trash::TrashStep<'_>) {
+        let Some(journal) = &mut self.0 else {
+            return;
+        };
+        match step {
+            home_trash::TrashStep::Reserved {
+                entry,
+                info,
+                staging,
+            } => {
+                journal.set_trash(
+                    index,
+                    entry.to_path_buf(),
+                    info.to_path_buf(),
+                    staging.to_path_buf(),
+                );
+                journal.set(index, journal::ItemState::Copying);
+            }
+            home_trash::TrashStep::Copied => journal.set(index, journal::ItemState::Copied),
+            home_trash::TrashStep::Removing => journal.set(index, journal::ItemState::Removing),
+        }
+    }
+
+    fn outcome<T>(&mut self, index: usize, outcome: &Result<T, String>) {
+        let state = match outcome {
+            Ok(_) => journal::ItemState::Done,
+            Err(_) => journal::ItemState::Failed,
+        };
+        self.set(index, state);
+    }
+
+    fn finish(self) {
+        if let Some(journal) = self.0 {
+            journal.finish();
+        }
+    }
 }
 
 /// An archive index with the file facts it was read from.
@@ -1583,6 +1668,66 @@ impl FileOperations {
             trash: Box::new(GioTrash::new()),
             archive_index: std::sync::Mutex::new(None),
             passwords,
+            journal_dir: None,
+        }
+    }
+
+    /// Keep a journal of every copy, move and delete of the user's own files
+    /// in `dir`, so the next launch can resume one the process didn't
+    /// finish (P2bn). The window's worker turns this on.
+    pub fn with_journal_dir(mut self, dir: PathBuf) -> Self {
+        self.journal_dir = Some(dir);
+        self
+    }
+
+    /// A journal for this plan, when journals are on and the plan copies,
+    /// moves or deletes the user's own files. Steps that won't run (refused
+    /// or skipped) are recorded as skipped, so a resume never touches them.
+    fn start_journal(&self, plan: &Plan, decisions: &Decisions) -> Track {
+        let Some(dir) = &self.journal_dir else {
+            return Track(None);
+        };
+        if plan.scope != Scope::User || plan.target_scope != Scope::User {
+            return Track(None);
+        }
+        let (kind, destination) = match &plan.request {
+            Request::Copy { to, .. } => (journal::JobKind::Copy, Some(to.clone())),
+            Request::Move { to, .. } => (journal::JobKind::Move, Some(to.clone())),
+            Request::Trash { .. } => (journal::JobKind::Trash, None),
+            _ => return Track(None),
+        };
+        let items = plan
+            .steps
+            .iter()
+            .map(|step| {
+                let mut item = journal::JobItem::new(
+                    step.source.clone().unwrap_or_default(),
+                    step.target.clone(),
+                );
+                let runs = match step.conflict {
+                    None => true,
+                    Some(conflict) if conflict.needs_decision() => matches!(
+                        step.decision_key()
+                            .and_then(|key| decisions.decision_for(&key)),
+                        Some(Decision::KeepBoth | Decision::Replace)
+                    ),
+                    Some(_) => false,
+                };
+                if !runs {
+                    item.state = journal::ItemState::Skipped;
+                }
+                item
+            })
+            .collect();
+        match journal::Journal::create(dir, journal::JobRecord::new(kind, destination, items)) {
+            Ok(journal) => {
+                log_event(&format!("journal: {}", journal.path().display()));
+                Track(Some(journal))
+            }
+            Err(error) => {
+                log_event(&format!("journal: none for this job: {error}"));
+                Track(None)
+            }
         }
     }
 
@@ -1595,6 +1740,7 @@ impl FileOperations {
             trash,
             archive_index: std::sync::Mutex::new(None),
             passwords: Arc::new(crate::archive::PasswordStore::new()),
+            journal_dir: None,
         }
     }
 
@@ -1750,6 +1896,9 @@ impl FileOperations {
                 )
             }
             Request::DeletePermanent { paths, scope } => plan_delete_permanent(paths, *scope),
+            Request::ResumeJob { journal } | Request::CleanUpJob { journal } => {
+                plan_interrupted(request, journal)
+            }
             Request::Restore { items } => plan_restore(self.trash.as_ref(), items),
             Request::EmptyTrash => plan_empty(self.trash.as_ref()),
             Request::DeleteSelected { items } => plan_selected(self.trash.as_ref(), items),
@@ -1818,6 +1967,13 @@ impl FileOperations {
             return Err(ExecuteError::UnansweredConflicts(unanswered));
         }
 
+        if let Request::ResumeJob { journal } = &plan.request {
+            return Ok(self.execute_resume(journal, plan, cancellable, progress));
+        }
+        if let Request::CleanUpJob { journal } = &plan.request {
+            return Ok(execute_clean_up(journal, plan));
+        }
+
         if plan.request == Request::Undo {
             if plan.undo.is_none() {
                 return Err(ExecuteError::NothingToUndo);
@@ -1841,6 +1997,7 @@ impl FileOperations {
             items_done: 0,
             bytes_done: 0,
             bytes_total: plan_bytes_total(plan),
+            no_space: false,
         };
         let mut report = Report::default();
         let mut builder = RecordBuilder::default();
@@ -1855,8 +2012,9 @@ impl FileOperations {
         // KeepBoth name is used when it is still free; otherwise the base
         // name is reused to find the next free one.
         let mut claimed: HashSet<PathBuf> = HashSet::new();
+        let mut track = self.start_journal(plan, decisions);
 
-        for step in &plan.steps {
+        for (index, step) in plan.steps.iter().enumerate() {
             if cancellable.is_cancelled() {
                 report.cancelled = true;
                 report.items.push(cancelled_result(step));
@@ -1880,7 +2038,15 @@ impl FileOperations {
                     reporter.item_finished();
                     continue;
                 };
-                match trash_and_record(&source, plan.scope, &mut reporter, Some(cancellable)) {
+                let trashed = trash_and_record(
+                    &source,
+                    plan.scope,
+                    &mut reporter,
+                    Some(cancellable),
+                    &mut |step| track.trash(index, step),
+                );
+                track.outcome(index, &trashed);
+                match trashed {
                     Ok(trashed) => {
                         builder.trashed.push(trashed);
                         report.items.push(done_result(step, None));
@@ -2018,6 +2184,7 @@ impl FileOperations {
                         plan.target_scope,
                         &mut reporter,
                         Some(cancellable),
+                        &mut |_| {},
                     ) {
                         Ok(trashed) => builder.replaced.push(trashed),
                         Err(error) => {
@@ -2260,6 +2427,7 @@ impl FileOperations {
                         plan.target_scope,
                         &mut reporter,
                         Some(cancellable),
+                        &mut |_| {},
                     ) {
                         Ok(trashed) => builder.replaced.push(trashed),
                         Err(error) => {
@@ -2564,8 +2732,13 @@ impl FileOperations {
             }
 
             if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
-                match trash_and_record(&target, plan.target_scope, &mut reporter, Some(cancellable))
-                {
+                match trash_and_record(
+                    &target,
+                    plan.target_scope,
+                    &mut reporter,
+                    Some(cancellable),
+                    &mut |_| {},
+                ) {
                     Ok(trashed) => builder.replaced.push(trashed),
                     Err(error) => {
                         report.items.push(failed_result(
@@ -2584,6 +2757,9 @@ impl FileOperations {
                 continue;
             }
 
+            if matches!(step.action, Action::Copy | Action::Move) {
+                track.start(index, &target);
+            }
             let outcome = match step.action {
                 Action::Copy => copy_tree(
                     &source,
@@ -2591,7 +2767,7 @@ impl FileOperations {
                     &mut reporter,
                     plan.scope,
                     plan.target_scope,
-                    None,
+                    Some(cancellable),
                 )
                 .map(|()| {
                     builder.copies.push(target.clone());
@@ -2602,6 +2778,7 @@ impl FileOperations {
                     &mut reporter,
                     plan.scope,
                     plan.target_scope,
+                    &mut |state| track.set(index, state),
                 )
                 .map(|()| {
                     builder.move_pairs.push((source.clone(), target.clone()));
@@ -2628,6 +2805,19 @@ impl FileOperations {
                 }
             };
 
+            if matches!(step.action, Action::Copy | Action::Move) {
+                // P2bn: the copy is on disk before it's recorded as done.
+                if step.action == Action::Copy
+                    && outcome.is_ok()
+                    && plan.target_scope == Scope::User
+                {
+                    durable::flush(&target);
+                }
+                track.outcome(index, &outcome);
+                if reporter.no_space {
+                    report.no_space = Some(target.clone());
+                }
+            }
             match outcome {
                 Ok(()) => report.items.push(done_result(step, Some(target))),
                 Err(error) => {
@@ -2661,6 +2851,9 @@ impl FileOperations {
             self.push_undo(record);
         }
 
+        // The job ended in this process, finished, failed or cancelled:
+        // nothing is left to resume.
+        track.finish();
         log_event(&format!("finished {}", plan.request.summary()));
         Ok(report)
     }
@@ -2724,6 +2917,7 @@ impl FileOperations {
             items_done: 0,
             bytes_done: 0,
             bytes_total: None,
+            no_space: false,
         };
         let mut report = Report::default();
         let mut deleted = Vec::new();
@@ -2805,6 +2999,147 @@ impl FileOperations {
         self.undo.push_back(record);
     }
 
+    /// Continue a stopped job from its journal (P2bn). Finished items are
+    /// left out; a file stopped part way continues when its end matches the
+    /// source; a move or delete whose copy was complete finishes its checked
+    /// removal. The journal is updated as before and removed at the end.
+    fn execute_resume<P: FnMut(Progress)>(
+        &mut self,
+        path: &Path,
+        plan: &Plan,
+        cancellable: &gio::Cancellable,
+        mut progress: P,
+    ) -> Report {
+        let mut report = Report::default();
+        let record = fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| journal::JobRecord::parse(&text));
+        let record = match record {
+            Ok(record) => record,
+            Err(why) => {
+                for step in &plan.steps {
+                    report.items.push(failed_result(step, &why));
+                }
+                return report;
+            }
+        };
+        let kind = record.kind;
+        let items = record.items.clone();
+        let mut journal = journal::Journal::reopen(journal::InterruptedJob {
+            path: path.to_path_buf(),
+            record,
+        });
+        log_event(&format!("resuming {}", path.display()));
+        let total: u64 = items
+            .iter()
+            .filter(|item| item.state.unfinished())
+            .map(|item| tree_size(&item.source))
+            .sum();
+        let mut reporter = Reporter {
+            progress: &mut progress,
+            items_total: plan.steps.len(),
+            items_done: 0,
+            bytes_done: 0,
+            bytes_total: (total > 0).then_some(total),
+            no_space: false,
+        };
+        let mut steps = plan.steps.iter();
+        for (index, item) in items.iter().enumerate() {
+            if !item.state.unfinished() {
+                continue;
+            }
+            let Some(step) = steps.next() else {
+                break;
+            };
+            if cancellable.is_cancelled() {
+                report.cancelled = true;
+                report.items.push(cancelled_result(step));
+                continue;
+            }
+            let outcome: Result<Option<PathBuf>, String> = match kind {
+                journal::JobKind::Copy => match &item.target {
+                    Some(target) => {
+                        journal.set(index, journal::ItemState::Copying);
+                        copy_tree_with(
+                            &item.source,
+                            target,
+                            &mut reporter,
+                            Scope::User,
+                            Scope::User,
+                            Some(cancellable),
+                            true,
+                        )
+                        .map(|()| {
+                            durable::flush(target);
+                            Some(target.clone())
+                        })
+                    }
+                    None => Err("the record has no target".to_string()),
+                },
+                journal::JobKind::Move => match &item.target {
+                    Some(target) => {
+                        resume_move(item, target, &mut reporter, cancellable, &mut |state| {
+                            journal.set(index, state)
+                        })
+                        .map(|()| Some(target.clone()))
+                    }
+                    None => Err("the record has no target".to_string()),
+                },
+                journal::JobKind::Trash => {
+                    home_trash::resume_trash(item, &mut reporter, Some(cancellable), &mut |step| {
+                        match step {
+                            home_trash::TrashStep::Reserved {
+                                entry,
+                                info,
+                                staging,
+                            } => journal.set_trash(
+                                index,
+                                entry.to_path_buf(),
+                                info.to_path_buf(),
+                                staging.to_path_buf(),
+                            ),
+                            home_trash::TrashStep::Copied => {
+                                journal.set(index, journal::ItemState::Copied)
+                            }
+                            home_trash::TrashStep::Removing => {
+                                journal.set(index, journal::ItemState::Removing)
+                            }
+                        }
+                    })
+                    .map(Some)
+                }
+            };
+            if reporter.no_space {
+                report.no_space = item.target.clone();
+            }
+            match outcome {
+                Ok(target) => {
+                    journal.set(index, journal::ItemState::Done);
+                    report.items.push(done_result(step, target));
+                }
+                Err(error) => {
+                    journal.set(index, journal::ItemState::Failed);
+                    report.items.push(result(
+                        step,
+                        item.target.clone(),
+                        ItemOutcome::Failed(error),
+                    ));
+                }
+            }
+            reporter.item_finished();
+            log_event(
+                &report
+                    .items
+                    .last()
+                    .map(ItemResult::line)
+                    .unwrap_or_default(),
+            );
+        }
+        journal.finish();
+        log_event("finished the resumed job");
+        report
+    }
+
     fn execute_undo<P: FnMut(Progress)>(
         &mut self,
         plan: &Plan,
@@ -2818,6 +3153,7 @@ impl FileOperations {
             items_done: 0,
             bytes_done: 0,
             bytes_total: plan_bytes_total(plan),
+            no_space: false,
         };
         let mut report = Report::default();
         let new_folder_undo = matches!(
@@ -2886,6 +3222,7 @@ impl FileOperations {
                         &mut reporter,
                         plan.scope,
                         plan.target_scope,
+                        &mut |_| {},
                     )
                     .map(|()| Some(target)),
                     _ => Err("the undo step is incomplete".to_string()),
@@ -3574,6 +3911,123 @@ fn password_message(error: &crate::archive::ArchiveError, access: PasswordAccess
         }
         _ => error.to_string(),
     }
+}
+
+/// The plan of a resume or a clean-up: one step per item the stopped job
+/// hadn't finished, in the journal's order (P2bn).
+fn plan_interrupted(request: &Request, path: &Path) -> Plan {
+    let mut plan = Plan {
+        request: request.clone(),
+        steps: Vec::new(),
+        undo: None,
+        problem: None,
+        password_need: None,
+        scope: Scope::User,
+        target_scope: Scope::User,
+        trash_room: None,
+    };
+    let record = match fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|text| journal::JobRecord::parse(&text))
+    {
+        Ok(record) => record,
+        Err(why) => {
+            plan.problem = Some(format!("the interrupted job's record can't be read: {why}"));
+            return plan;
+        }
+    };
+    let action = match record.kind {
+        journal::JobKind::Copy => Action::Copy,
+        journal::JobKind::Move => Action::Move,
+        journal::JobKind::Trash => Action::Trash,
+    };
+    plan.steps = record
+        .items
+        .iter()
+        .filter(|item| item.state.unfinished())
+        .map(|item| Step {
+            action,
+            source: Some(item.source.clone()),
+            target: item.target.clone(),
+            conflict: None,
+            keep_both: false,
+            trash: None,
+        })
+        .collect();
+    plan
+}
+
+/// Clean Up after a stopped job (P2bn): Gimbal's own partial files in the
+/// targets it was writing, folders it made that are still empty, and unused
+/// trash reservations. Originals, finished copies and items already in
+/// `Trash/files` stay. The journal goes.
+fn execute_clean_up(path: &Path, plan: &Plan) -> Report {
+    let mut report = Report::default();
+    let record = fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|text| journal::JobRecord::parse(&text));
+    let Ok(record) = record else {
+        return report;
+    };
+    let mut steps = plan.steps.iter();
+    for item in record.items.iter().filter(|item| item.state.unfinished()) {
+        let Some(step) = steps.next() else {
+            break;
+        };
+        if item.state == journal::ItemState::Copying {
+            match record.kind {
+                journal::JobKind::Trash => home_trash::clean_up_trash(item),
+                journal::JobKind::Copy | journal::JobKind::Move => {
+                    if let Some(target) = &item.target {
+                        remove_partials(target);
+                    }
+                }
+            }
+        }
+        report.items.push(done_result(step, item.target.clone()));
+        log_event(&format!(
+            "journal: cleaned up after {} ({})",
+            item.source.display(),
+            match item.state {
+                journal::ItemState::Copying => "its partial copy",
+                _ => "nothing of it was half-done",
+            }
+        ));
+    }
+    let _ = fs::remove_file(path);
+    report
+}
+
+/// Remove Gimbal's partial files under `target` (or beside it, for a file),
+/// then the folders under it that are left empty, deepest first. Only a
+/// target the stopped job was writing reaches here, so its empty folders
+/// are the job's own.
+fn remove_partials(target: &Path) {
+    let part = durable::part_path(target);
+    let _ = fs::remove_file(&part);
+    let Ok(metadata) = fs::symlink_metadata(target) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    fn walk(folder: &Path) {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+            if is_dir {
+                walk(&path);
+            } else if durable::is_part_name(&entry.file_name()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        // Only an empty folder goes; anything else stays.
+        let _ = fs::remove_dir(folder);
+    }
+    walk(target);
 }
 
 fn plan_delete_permanent(paths: &[PathBuf], scope: Scope) -> Plan {
@@ -4453,6 +4907,7 @@ impl FileOperations {
             items_done: 0,
             bytes_done: 0,
             bytes_total: None,
+            no_space: false,
         };
         reporter.report();
 
@@ -4575,6 +5030,7 @@ impl FileOperations {
             cancelled: cancellable.is_cancelled(),
             items,
             password_need,
+            no_space: None,
         };
         // The cache never grows without bound; the sweep is on the worker.
         clean_archive_caches(SystemTime::now());
@@ -4595,6 +5051,7 @@ impl FileOperations {
             items_done: 0,
             bytes_done: 0,
             bytes_total: None,
+            no_space: false,
         };
         reporter.report();
         let step = plan.steps.first();
@@ -4679,6 +5136,7 @@ impl FileOperations {
                 cancelled: false,
                 items: vec![result(step, None, ItemOutcome::Refused(reason))],
                 password_need,
+                no_space: None,
             },
         };
 
@@ -4701,6 +5159,9 @@ struct Reporter<'a> {
     items_done: usize,
     bytes_done: u64,
     bytes_total: Option<u64>,
+    /// Set when a write failed because the target filesystem is full
+    /// (`ENOSPC`, by its code), for the summary (P2bl).
+    no_space: bool,
 }
 
 impl Reporter<'_> {
@@ -4768,6 +5229,7 @@ fn tree_size(path: &Path) -> u64 {
 }
 
 /// Copy a file, symlink or folder tree. A symlink stays a symlink.
+#[allow(clippy::too_many_arguments)]
 fn copy_tree(
     src: &Path,
     dst: &Path,
@@ -4776,12 +5238,67 @@ fn copy_tree(
     target_scope: Scope,
     cancellable: Option<&gio::Cancellable>,
 ) -> Result<(), String> {
+    copy_tree_with(src, dst, reporter, scope, target_scope, cancellable, false)
+}
+
+/// `copy_tree`, or with `resume` the same copy continued after an
+/// interruption (P2bn): folders that exist are reused, a file already under
+/// its final name with the source's size is kept, and a partial file is
+/// continued when its end matches the source.
+#[allow(clippy::too_many_arguments)]
+fn copy_tree_with(
+    src: &Path,
+    dst: &Path,
+    reporter: &mut Reporter<'_>,
+    scope: Scope,
+    target_scope: Scope,
+    cancellable: Option<&gio::Cancellable>,
+    resume: bool,
+) -> Result<(), String> {
     if cancellable.is_some_and(|cancellable| cancellable.is_cancelled()) {
         return Err("cancelled".to_string());
     }
     let facts = path_facts(src, scope);
     if !facts.exists {
         return Err("the source is gone".to_string());
+    }
+
+    let users_own = scope == Scope::User && target_scope == Scope::User;
+    if users_own && !facts.is_symlink && !facts.is_dir {
+        if resume && let Ok(existing) = fs::symlink_metadata(dst) {
+            let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+            if !existing.is_file() {
+                return Err(format!(
+                    "{} changed since the copy stopped, so it was left alone",
+                    dst.display()
+                ));
+            }
+            // A big file was flushed before it got its final name, so it's
+            // whole. A small one may not have reached the disk before the
+            // stop (`durable`): copy it again (it's this job's own file).
+            if existing.len() == size && size >= durable::SYNC_EACH {
+                reporter.bytes_done += size;
+                reporter.report();
+                return Ok(());
+            }
+            if existing.len() != size && size >= durable::SYNC_EACH {
+                return Err(format!(
+                    "{} changed since the copy stopped, so it was left alone",
+                    dst.display()
+                ));
+            }
+            fs::remove_file(dst).map_err(|error| error.to_string())?;
+        }
+        // P2bn: a hidden partial name, flushed, then placed (`durable`).
+        // Only regular files: anything else (a pipe, a device) goes through
+        // GIO below, which refuses what it can't copy, as before.
+        if fs::symlink_metadata(src).is_ok_and(|m| m.is_file()) {
+            return durable::copy_file(src, dst, reporter, cancellable, resume);
+        }
+    }
+
+    if resume && facts.is_symlink && fs::symlink_metadata(dst).is_ok() {
+        return Ok(());
     }
 
     if facts.is_symlink || !facts.is_dir {
@@ -4825,7 +5342,10 @@ fn copy_tree(
         return Ok(());
     }
 
-    make_folder(dst, target_scope)?;
+    let reuse = resume && fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
+    if !reuse {
+        make_folder(dst, target_scope)?;
+    }
     let entries = gfile(src, scope)
         .enumerate_children(
             "standard::name",
@@ -4836,13 +5356,14 @@ fn copy_tree(
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.name();
-        copy_tree(
+        copy_tree_with(
             &src.join(&name),
             &dst.join(&name),
             reporter,
             scope,
             target_scope,
             cancellable,
+            resume,
         )?;
     }
 
@@ -4862,6 +5383,7 @@ fn move_item(
     reporter: &mut Reporter<'_>,
     scope: Scope,
     target_scope: Scope,
+    state: &mut dyn FnMut(journal::ItemState),
 ) -> Result<(), String> {
     let flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS
         | gio::FileCopyFlags::ALL_METADATA
@@ -4876,6 +5398,10 @@ fn move_item(
         Ok(()) => Ok(()),
         Err(error) if crosses_filesystems(&error) && scope == Scope::User => {
             copy_tree(src, dst, reporter, scope, target_scope, None)?;
+            // P2bn: on disk before any original goes.
+            durable::flush(dst);
+            state(journal::ItemState::Copied);
+            state(journal::ItemState::Removing);
             // Kyle, Dec 9 (P2bm): the originals are removed after a checked
             // copy, no longer trashed. With one Trash on the main drive a
             // second-drive move would otherwise be copied twice. When the
@@ -4905,6 +5431,56 @@ fn move_item(
             Ok(())
         }
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Continue a stopped move (P2bn): finish the copy where it stopped, then
+/// the checked removal of the originals. Ones already removed are fine; the
+/// check compares what's left with the copy.
+fn resume_move(
+    item: &journal::JobItem,
+    target: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+    state: &mut dyn FnMut(journal::ItemState),
+) -> Result<(), String> {
+    let source = &item.source;
+    let source_there = fs::symlink_metadata(source).is_ok();
+    if matches!(
+        item.state,
+        journal::ItemState::Pending | journal::ItemState::Copying
+    ) {
+        if !source_there {
+            return Err("the source is gone".to_string());
+        }
+        if fs::symlink_metadata(target).is_err() && fs::rename(source, target).is_ok() {
+            return Ok(());
+        }
+        state(journal::ItemState::Copying);
+        copy_tree_with(
+            source,
+            target,
+            reporter,
+            Scope::User,
+            Scope::User,
+            Some(cancellable),
+            true,
+        )?;
+        durable::flush(target);
+        state(journal::ItemState::Copied);
+    }
+    if fs::symlink_metadata(source).is_err() {
+        return Ok(());
+    }
+    state(journal::ItemState::Removing);
+    match home_trash::remove_after_copy(source, target) {
+        Ok(()) => Ok(()),
+        Err(home_trash::Removal::Mismatch(why)) => Err(format!(
+            "the original didn't match the copy ({why}), so both are kept"
+        )),
+        Err(home_trash::Removal::Partial(why)) => {
+            Err(format!("part of the original couldn't be removed: {why}"))
+        }
     }
 }
 
@@ -4979,7 +5555,7 @@ fn trash_path(
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
 ) -> Result<(), String> {
-    trash_routed(path, scope, reporter, cancellable).map(|_| ())
+    trash_routed(path, scope, reporter, cancellable, &mut |_| {}).map(|_| ())
 }
 
 /// `trash_path`, returning the home trash entry when it was copied there.
@@ -4988,9 +5564,12 @@ fn trash_routed(
     scope: Scope,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
+    step: &mut dyn FnMut(home_trash::TrashStep<'_>),
 ) -> Result<Option<PathBuf>, String> {
     match home_trash::route(path, scope) {
-        home_trash::Route::Home => home_trash::trash_to_home(path, reporter, cancellable).map(Some),
+        home_trash::Route::Home => {
+            home_trash::trash_to_home(path, reporter, cancellable, step).map(Some)
+        }
         home_trash::Route::Gio => gfile(path, scope)
             .trash(gio::Cancellable::NONE)
             .map(|()| None)
@@ -5030,9 +5609,10 @@ fn trash_and_record(
     scope: Scope,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
+    step: &mut dyn FnMut(home_trash::TrashStep<'_>),
 ) -> Result<Trashed, String> {
     let at = SystemTime::now();
-    let copied = trash_routed(path, scope, reporter, cancellable)?;
+    let copied = trash_routed(path, scope, reporter, cancellable, step)?;
     // A copy into the home trash knows its entry; GIO's rename is found by
     // its `.trashinfo`.
     let entry = match copied {
@@ -5169,7 +5749,8 @@ fn copy_back(
             true => Err("cancelled".to_string()),
             false => Ok(()),
         },
-    );
+    )
+    .map(|()| durable::flush(original));
     if let Err(error) = copied {
         let _ = home_trash::remove_tree(original);
         return Err(format!(

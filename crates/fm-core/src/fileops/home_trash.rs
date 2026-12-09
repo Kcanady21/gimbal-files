@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 
 use gio::prelude::*;
 
-use super::{Reporter, copy_tree, log_event, trashinfo};
+use super::durable::flush;
+use super::journal::JobItem;
+use super::{Reporter, copy_tree_with, log_event, trashinfo};
 use crate::admin::Scope;
 
 /// The longest file name, in bytes. The `.trashinfo` name adds ten.
@@ -93,6 +95,28 @@ pub(super) fn route(path: &Path, scope: Scope) -> Route {
     )
 }
 
+/// What a delete from another drive reports as it goes, for the job
+/// journal (P2bn).
+pub(super) enum TrashStep<'a> {
+    /// The trash name is reserved: its entry, its `.trashinfo`, and where
+    /// the copy is written first.
+    Reserved {
+        entry: &'a Path,
+        info: &'a Path,
+        staging: &'a Path,
+    },
+    /// The copy is complete, on disk and in `Trash/files`.
+    Copied,
+    /// The original is being removed after the checked copy.
+    Removing,
+}
+
+/// The folder copies are written to before they're moved into
+/// `Trash/files`, so the Trash never lists a half-copied item (P2bn).
+pub(super) fn staging_folder(trash: &Path) -> PathBuf {
+    trash.join(".gimbal-part")
+}
+
 /// Put `path` in the home trash by a copy (or a rename, when the filesystem
 /// allows one after all) and return its `files/` entry. A failure or a
 /// cancel before the original is removed leaves the original untouched and
@@ -101,6 +125,7 @@ pub(super) fn trash_to_home(
     path: &Path,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
+    step: &mut dyn FnMut(TrashStep<'_>),
 ) -> Result<PathBuf, String> {
     let item = fs::symlink_metadata(path).map_err(|error| format!("it can't be read: {error}"))?;
     if item.is_dir() && path.parent().and_then(device_near) != Some(item.dev()) {
@@ -111,6 +136,12 @@ pub(super) fn trash_to_home(
     make_trash_folders(&trash)?;
     let (name, info) = reserve(&trash, path)?;
     let entry = trash.join("files").join(&name);
+    let staging = staging_folder(&trash).join(&name);
+    step(TrashStep::Reserved {
+        entry: &entry,
+        info: &info,
+        staging: &staging,
+    });
 
     match fs::rename(path, &entry) {
         Ok(()) => return Ok(entry),
@@ -125,20 +156,44 @@ pub(super) fn trash_to_home(
         "trash: copying {} to the Trash on the main drive",
         path.display()
     ));
-    let copied = copy_tree(
+    copy_into_trash(path, &staging, &entry, &info, reporter, cancellable, false)?;
+    step(TrashStep::Copied);
+    step(TrashStep::Removing);
+    finish_removal(path, &entry, &info)
+}
+
+/// Copy `path` to `staging`, then move it to `entry`. On a failure or a
+/// cancel, the staging copy and the `.trashinfo` are removed.
+fn copy_into_trash(
+    path: &Path,
+    staging: &Path,
+    entry: &Path,
+    info: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+    resume: bool,
+) -> Result<(), String> {
+    let copied = copy_tree_with(
         path,
-        &entry,
+        staging,
         reporter,
         Scope::User,
         Scope::User,
         cancellable,
+        resume,
     )
     .and_then(|()| match is_cancelled(cancellable) {
         true => Err("cancelled".to_string()),
         false => Ok(()),
+    })
+    .and_then(|()| {
+        // P2bn: on disk before it's put in the Trash and the original goes.
+        flush(staging);
+        fs::rename(staging, entry)
+            .map_err(|error| format!("it couldn't be put in the Trash: {error}"))
     });
     if let Err(error) = copied {
-        discard(&entry, &info);
+        discard(staging, info);
         log_event(&format!(
             "trash: copy of {} stopped, the original is untouched: {error}",
             path.display()
@@ -149,11 +204,16 @@ pub(super) fn trash_to_home(
             format!("it couldn't be copied to the Trash, so it was left where it was: {error}")
         });
     }
+    flush(entry);
+    Ok(())
+}
 
-    match remove_after_copy(path, &entry) {
-        Ok(()) => Ok(entry),
+/// The checked removal of a delete's original, once its copy is in the Trash.
+fn finish_removal(path: &Path, entry: &Path, info: &Path) -> Result<PathBuf, String> {
+    match remove_after_copy(path, entry) {
+        Ok(()) => Ok(entry.to_path_buf()),
         Err(Removal::Mismatch(why)) => {
-            discard(&entry, &info);
+            discard(entry, info);
             Err(format!(
                 "the copy in the Trash didn't match it ({why}), so it was left where it was"
             ))
@@ -161,6 +221,71 @@ pub(super) fn trash_to_home(
         Err(Removal::Partial(why)) => Err(format!(
             "it was copied to the Trash, but part of it couldn't be removed from its drive: {why}"
         )),
+    }
+}
+
+/// Continue an interrupted delete from another drive (P2bn): finish the
+/// copy into the Trash where it stopped, then remove the original. Returns
+/// the trash entry. `step` hears `Copied` and `Removing` as before.
+pub(super) fn resume_trash(
+    item: &JobItem,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+    step: &mut dyn FnMut(TrashStep<'_>),
+) -> Result<PathBuf, String> {
+    let (Some(entry), Some(info), Some(staging)) = (&item.target, &item.trash_info, &item.staging)
+    else {
+        // Interrupted before the trash name was reserved: start it again.
+        return trash_to_home(&item.source, reporter, cancellable, step);
+    };
+    if fs::symlink_metadata(entry).is_err() {
+        if fs::symlink_metadata(&item.source).is_err() {
+            // The original was removed, so the copy was complete: only its
+            // move into `Trash/files` didn't reach the disk.
+            if fs::symlink_metadata(staging).is_ok() {
+                fs::rename(staging, entry)
+                    .map_err(|error| format!("it couldn't be put in the Trash: {error}"))?;
+                flush(entry);
+                step(TrashStep::Copied);
+                return Ok(entry.clone());
+            }
+            return Err(
+                "it's gone from its drive, and its copy never reached the Trash".to_string(),
+            );
+        }
+        copy_into_trash(
+            &item.source,
+            staging,
+            entry,
+            info,
+            reporter,
+            cancellable,
+            true,
+        )?;
+    }
+    step(TrashStep::Copied);
+    if fs::symlink_metadata(&item.source).is_err() {
+        // The removal had finished; only the record hadn't caught up.
+        return Ok(entry.clone());
+    }
+    step(TrashStep::Removing);
+    finish_removal(&item.source, entry, info)
+}
+
+/// Clean Up after an interrupted delete (P2bn): remove Gimbal's own partial
+/// copy and an unused trash reservation. A copy that had reached
+/// `Trash/files` is complete and stays there as a normal Trash item, since
+/// the original may already be partly removed.
+pub(super) fn clean_up_trash(item: &JobItem) {
+    let (Some(entry), Some(info), Some(staging)) = (&item.target, &item.trash_info, &item.staging)
+    else {
+        return;
+    };
+    if fs::symlink_metadata(entry).is_err() {
+        // A file being copied is under its hidden partial name inside the
+        // staging folder (`durable`); a folder is under its own name.
+        let _ = fs::remove_file(super::durable::part_path(staging));
+        discard(staging, info);
     }
 }
 
@@ -172,7 +297,11 @@ fn is_cancelled(cancellable: Option<&gio::Cancellable>) -> bool {
 fn make_trash_folders(trash: &Path) -> Result<(), String> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
-    for folder in [trash.join("files"), trash.join("info")] {
+    for folder in [
+        trash.join("files"),
+        trash.join("info"),
+        staging_folder(trash),
+    ] {
         builder
             .create(&folder)
             .map_err(|error| format!("the Trash folder can't be made: {error}"))?;

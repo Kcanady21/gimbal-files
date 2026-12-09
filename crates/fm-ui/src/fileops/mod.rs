@@ -11,6 +11,7 @@
 pub mod clipboard;
 pub mod conflict;
 pub mod dialogs;
+mod inhibit;
 pub mod keys;
 pub mod menu;
 pub mod progress;
@@ -45,6 +46,21 @@ pub use worker::PauseHook as WorkerPause;
 const POLL_MS: u64 = 30;
 /// The file-op client queue is bounded even for ordinary UI work.
 pub const MAX_QUEUED_JOBS: usize = 64;
+
+/// The running job, as the close question describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BusyJob {
+    pub id: u64,
+    /// "copy", "move", "move to the Trash", …
+    pub noun: &'static str,
+    /// Bytes done and, when known, the total.
+    pub done: u64,
+    pub total: Option<u64>,
+    /// The folder it writes to, when it has one.
+    pub target: Option<PathBuf>,
+    /// Jobs waiting behind it.
+    pub waiting: usize,
+}
 
 /// The copies one export job wrote, and the one folder that holds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +121,8 @@ pub struct FileOps {
     /// test thread would let another test's main-context iteration touch its
     /// thread-guarded callback.
     manual_poll: bool,
+    /// Shutdown waits while a job runs (P2bn).
+    inhibitor: RefCell<Option<inhibit::Inhibitor>>,
 }
 
 impl FileOps {
@@ -165,6 +183,7 @@ impl FileOps {
             export_done: RefCell::new(HashMap::new()),
             baobab: Cell::new(baobab),
             manual_poll,
+            inhibitor: RefCell::new(None),
         })
     }
 
@@ -254,6 +273,23 @@ impl FileOps {
     }
 
     fn start(self: &Rc<Self>, job: Queued) {
+        if !job.dry_run && self.inhibitor.borrow().is_none() {
+            let why = format!("{} files", OpKind::from_request(&job.request).verb());
+            let weak = Rc::downgrade(self);
+            let held = inhibit::take(&why, move || {
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(fileops) = weak.upgrade() {
+                        crate::log!(
+                            "fileops",
+                            "shutdown during a job: its record lets the next launch resume it"
+                        );
+                        fileops.inhibitor.borrow_mut().take();
+                    }
+                });
+            });
+            *self.inhibitor.borrow_mut() = held;
+        }
         let cancellable = gio::Cancellable::new();
         let executing = Arc::new(AtomicBool::new(false));
         if self
@@ -546,6 +582,36 @@ impl FileOps {
                 }
                 self.start_next();
             }
+            worker::WorkerEvent::SpaceShort { id, short } => {
+                let (window, verb) = {
+                    let mut slot = self.current.borrow_mut();
+                    let Some(current) = slot.as_mut().filter(|current| current.id == id) else {
+                        return;
+                    };
+                    current.answering = true;
+                    let verb = if current.request.is_move() {
+                        "move"
+                    } else {
+                        "copy"
+                    };
+                    (current.window, verb)
+                };
+                let fileops = self.clone();
+                let done: Rc<dyn Fn(dialogs::SpaceAnswer)> = Rc::new(move |answer| match answer {
+                    dialogs::SpaceAnswer::Continue => fileops.confirm_space(id),
+                    dialogs::SpaceAnswer::Cancel => fileops.cancel_job(id),
+                    dialogs::SpaceAnswer::OpenTrash => {
+                        fileops.cancel_job(id);
+                        if let Some(process) = fileops.process.borrow().upgrade() {
+                            process.open_trash(window);
+                        }
+                    }
+                });
+                match self.process.borrow().upgrade() {
+                    Some(process) => process.fileop_space_short(window, id, &short, verb, done),
+                    None => done(dialogs::SpaceAnswer::Cancel),
+                }
+            }
             worker::WorkerEvent::Progress { id, progress } => {
                 let (window, request, shown) = {
                     let mut current = self.current.borrow_mut();
@@ -761,7 +827,61 @@ impl FileOps {
         let next = self.queue.borrow_mut().pop_front();
         if let Some(job) = next {
             self.start(job);
+        } else if self.current.borrow().is_none() {
+            if self.inhibitor.borrow_mut().take().is_some() {
+                crate::log!("fileops", "no job runs; shutdown no longer waits");
+            }
+            if let Some(process) = self.process.borrow().upgrade() {
+                process.fileops_idle();
+            }
         }
+    }
+
+    /// The running job, for the close question (P2bl/P2bn); `None` when
+    /// nothing runs or waits.
+    pub fn busy(&self) -> Option<BusyJob> {
+        let current = self.current.borrow();
+        let current = current.as_ref()?;
+        let noun = match &current.request {
+            Request::Copy { .. } => "copy",
+            Request::Move { .. } => "move",
+            Request::Trash { .. } => "move to the Trash",
+            Request::Extract { .. } => "extraction",
+            Request::Compress { .. } => "compression",
+            Request::Restore { .. } => "restore",
+            Request::ResumeJob { .. } => "resumed job",
+            _ => "file operation",
+        };
+        let target = match &current.request {
+            Request::Copy { to, .. } | Request::Move { to, .. } | Request::Extract { to, .. } => {
+                Some(to.clone())
+            }
+            _ => None,
+        };
+        Some(BusyJob {
+            id: current.id,
+            noun,
+            done: current
+                .last
+                .as_ref()
+                .map(|progress| progress.bytes_done)
+                .unwrap_or(0),
+            total: current
+                .last
+                .as_ref()
+                .and_then(|progress| progress.bytes_total),
+            target,
+            waiting: self.queue.borrow().len(),
+        })
+    }
+
+    /// Cancel the running job and drop the waiting ones (Stop and Close).
+    pub fn cancel_all(self: &Rc<Self>) {
+        let dropped = self.queue.borrow_mut().drain(..).count();
+        if dropped > 0 {
+            crate::log!("fileops", "dropped {dropped} waiting job(s) on close");
+        }
+        self.cancel_current();
     }
 
     /// Ask for the archive's password, then run the same request again. A wrong
@@ -889,6 +1009,17 @@ impl FileOps {
     /// The destructive dialog returned Delete Permanently for the selected
     /// Trash items. The worker revalidates the immutable selected plan before
     /// deleting anything.
+    /// The not-enough-space question returned Copy Anyway (P2bl).
+    pub fn confirm_space(self: &Rc<Self>, id: u64) {
+        if let Some(current) = self.current.borrow_mut().as_mut()
+            && current.id == id
+        {
+            current.answering = false;
+        }
+        crate::log!("fileops", "job {id}: copy anyway, despite the space check");
+        let _ = self.control.send(worker::WorkerMsg::ConfirmSpace { id });
+    }
+
     pub fn confirm_selected(self: &Rc<Self>, id: u64) {
         {
             let mut slot = self.current.borrow_mut();
@@ -1163,9 +1294,10 @@ fn request_touches_root(request: &Request, root: &Path) -> bool {
             .filter_map(|item| item.original())
             .any(|path| path.starts_with(root)),
         Request::EmptyTrash => false,
-        // An undo may move any path from the last operation; refuse
-        // conservatively while it is running.
-        Request::Undo => true,
+        // An undo may move any path from the last operation, and a resume or
+        // clean-up any path of the stopped job; refuse conservatively while
+        // one is running.
+        Request::Undo | Request::ResumeJob { .. } | Request::CleanUpJob { .. } => true,
     }
 }
 

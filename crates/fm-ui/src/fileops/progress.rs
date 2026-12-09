@@ -34,6 +34,8 @@ pub enum OpKind {
     DeleteSelected,
     PermanentDelete,
     Undo,
+    Resume,
+    CleanUp,
 }
 
 impl OpKind {
@@ -54,6 +56,8 @@ impl OpKind {
             Request::DeleteSelected { .. } => OpKind::DeleteSelected,
             Request::DeletePermanent { .. } => OpKind::PermanentDelete,
             Request::Undo => OpKind::Undo,
+            Request::ResumeJob { .. } => OpKind::Resume,
+            Request::CleanUpJob { .. } => OpKind::CleanUp,
         }
     }
 
@@ -74,6 +78,8 @@ impl OpKind {
             OpKind::DeleteSelected => "Deleting permanently",
             OpKind::PermanentDelete => "Deleting permanently",
             OpKind::Undo => "Undoing",
+            OpKind::Resume => "Resuming",
+            OpKind::CleanUp => "Cleaning up",
         }
     }
 }
@@ -198,6 +204,18 @@ pub fn summary(request: &Request, report: &Report) -> String {
     let total = counts.total();
     if total == 0 {
         return "Nothing to do".to_string();
+    }
+    // P2bl: a full drive is named, never left as a raw error line. Chosen
+    // from the report's typed marker (ENOSPC by its code), not the text.
+    if let Some(target) = &report.no_space {
+        let name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string());
+        return format!(
+            "The drive is full: “{name}” was only partly written, so it's incomplete ({} of {} items done)",
+            counts.done, total
+        );
     }
 
     match request {
@@ -392,6 +410,19 @@ pub fn summary(request: &Request, report: &Report) -> String {
             }
         }
         Request::Undo => "Undid the last file operation".to_string(),
+        Request::ResumeJob { .. } => {
+            if counts.not_done() == 0 {
+                format!("Finished the interrupted job ({})", items(counts.done))
+            } else {
+                format!(
+                    "Finished {} of {} interrupted items{}",
+                    counts.done,
+                    total,
+                    tail(counts)
+                )
+            }
+        }
+        Request::CleanUpJob { .. } => "Cleaned up after the interrupted job".to_string(),
     }
 }
 
@@ -519,6 +550,7 @@ mod tests {
         Report {
             cancelled: outcomes.contains(&ItemOutcome::Cancelled),
             password_need: None,
+            no_space: None,
             items: outcomes
                 .iter()
                 .enumerate()
@@ -740,6 +772,7 @@ mod tests {
         let made = Report {
             cancelled: false,
             password_need: None,
+            no_space: None,
             items: vec![ItemResult {
                 action: Action::NewFolder,
                 source: std::path::PathBuf::from("/tmp"),
@@ -758,6 +791,7 @@ mod tests {
         let made = Report {
             cancelled: false,
             password_need: None,
+            no_space: None,
             items: vec![ItemResult {
                 action: Action::NewFile,
                 source: std::path::PathBuf::from("/tmp"),
@@ -784,6 +818,7 @@ mod tests {
         let report = Report {
             cancelled: false,
             password_need: None,
+            no_space: None,
             items: vec![
                 ItemResult {
                     action: Action::Compress,
@@ -836,6 +871,7 @@ mod tests {
         let empty_report = Report {
             cancelled: true,
             password_need: None,
+            no_space: None,
             items: vec![
                 ItemResult {
                     action: Action::Empty,

@@ -4116,8 +4116,10 @@ fn child_one_trash() {
         items_done: 0,
         bytes_done: 0,
         bytes_total: None,
+        no_space: false,
     };
-    let error = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled)).unwrap_err();
+    let error = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled), &mut |_| {})
+        .unwrap_err();
     assert!(error.contains("cancelled"), "{error}");
     assert!(folder.join("sub/b.bin").is_file());
     assert_eq!(names_in(&trash.join("files")), ["a.txt"]);

@@ -185,6 +185,11 @@ pub fn parse(text: &str) -> Result<TrashInfo, TrashInfoError> {
     })
 }
 
+/// Percent-decode a path written by `percent_encode` (a job journal's).
+pub fn percent_decode_path(value: &str) -> Option<PathBuf> {
+    percent_decode(value).ok()
+}
+
 /// Percent-decode a `Path` value into bytes, then into a `PathBuf`, so a
 /// non-UTF-8 original path survives.
 fn percent_decode(value: &str) -> Result<PathBuf, TrashInfoError> {

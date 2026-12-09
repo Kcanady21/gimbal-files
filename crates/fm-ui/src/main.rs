@@ -149,6 +149,7 @@ fn activate(application: &adw::Application) {
     if created {
         crate::log!("fm_ui", "activated; the session is restored");
         process.clear_fresh_home();
+        process.check_interrupted_jobs();
     } else {
         crate::log!("fm_ui", "activated again; opening a window at home");
         process.open_request(&[]);
@@ -168,6 +169,7 @@ fn open(application: &adw::Application, files: &[gio::File], hint: &str) {
             "fm_ui",
             "first open; the session windows are restored first"
         );
+        process.check_interrupted_jobs();
     }
     if !paths.is_empty() {
         // A forwarded FileManager1 call carries its xdg-activation token in

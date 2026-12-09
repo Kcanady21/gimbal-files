@@ -45,6 +45,10 @@ pub enum WorkerMsg {
     ConfirmSelected {
         id: u64,
     },
+    /// The not-enough-space question returned Copy Anyway (P2bl).
+    ConfirmSpace {
+        id: u64,
+    },
     Cancel {
         id: u64,
     },
@@ -71,6 +75,12 @@ pub enum WorkerEvent {
     Progress {
         id: u64,
         progress: Progress,
+    },
+    /// The target drive hasn't room for this copy or move (P2bl). The worker
+    /// waits for `ConfirmSpace` or `Cancel`.
+    SpaceShort {
+        id: u64,
+        short: fm_core::fileops::space::SpaceShort,
     },
     Finished {
         id: u64,
@@ -147,7 +157,15 @@ fn run(
     pause_hook: Option<PauseHook>,
     passwords: Arc<PasswordStore>,
 ) {
+    #[cfg_attr(test, allow(unused_mut))]
     let mut operations = FileOperations::with_password_store(passwords);
+    // P2bn: the window's copies, moves and deletes keep a journal, so a
+    // stopped one can be resumed at the next launch. Never in tests: they
+    // must not write to Kyle's real state folder.
+    #[cfg(not(test))]
+    if let Some(dir) = fm_core::fileops::journal::default_dir() {
+        operations = operations.with_journal_dir(dir);
+    }
 
     while let Ok(WorkerMsg::Start {
         id,
@@ -325,6 +343,25 @@ fn run(
                     finish_cancelled(id, request, plan, &events);
                     continue;
                 }
+                // P2bl: a copy or move the target drive can't hold asks first
+                // (the window's own jobs); an agent's or the CLI's goes ahead,
+                // and the check's log line says it was short.
+                if let Some(short) = fm_core::fileops::space::space_short(&plan, &decisions) {
+                    if authorization.is_none() {
+                        let _ = events.send(WorkerEvent::SpaceShort { id, short });
+                        if !wait_for_approval(&control, id, &cancellable, Approval::Space) {
+                            finish_cancelled(id, request, plan, &events);
+                            continue;
+                        }
+                    } else {
+                        crate::log!(
+                            "fileops",
+                            "job {id}: the target drive may not have room ({} needed, {} free)",
+                            short.needed,
+                            short.free
+                        );
+                    }
+                }
                 pause(&pause_hook, "revalidate", id);
                 if !revalidate(&authorization, &executing, id, &request, &plan, &events) {
                     continue;
@@ -499,6 +536,7 @@ fn finish_operation(
 enum Approval {
     Empty,
     Selected,
+    Space,
 }
 
 /// Wait for the one destructive approval that belongs to this job and this
@@ -519,6 +557,11 @@ fn wait_for_approval(
             }
             Ok(WorkerMsg::ConfirmSelected { id: confirm_id })
                 if approval == Approval::Selected && confirm_id == id =>
+            {
+                return true;
+            }
+            Ok(WorkerMsg::ConfirmSpace { id: confirm_id })
+                if approval == Approval::Space && confirm_id == id =>
             {
                 return true;
             }
@@ -573,6 +616,7 @@ fn finish_cancelled(id: u64, request: Request, plan: Plan, events: &Sender<Worke
             })
             .collect(),
         password_need: None,
+        no_space: None,
     };
     crate::log!(
         "fileops",

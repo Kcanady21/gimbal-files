@@ -160,6 +160,9 @@ pub fn check_request(
             }
         }
         Request::EmptyTrash | Request::DeleteSelected { .. } | Request::Undo => {}
+        // Only the window builds these (P2bn's interrupted-job question); no
+        // command maps to them. Their items are checked by `check_steps`.
+        Request::ResumeJob { .. } | Request::CleanUpJob { .. } => {}
     }
     Ok(())
 }

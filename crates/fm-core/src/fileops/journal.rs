@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The record of a running copy, move or delete (P2bn; Kyle, Dec 9, 2026).
+//!
+//! One TOML file per job in `$XDG_STATE_HOME/gimbal-files/jobs/`, written
+//! atomically (`fsutil::save_atomic`: temp file, fsync, rename) before the job
+//! starts and at every item's change of state, and removed when the job ends
+//! by itself or is cancelled. A file left there means the process stopped
+//! mid-job (it was killed, crashed, or the computer shut off): the next
+//! launch offers to resume it or clean up after it.
+//!
+//! Paths are stored percent-encoded byte by byte, as `.trashinfo` does, so a
+//! non-UTF-8 name survives. A file that doesn't parse is set aside as
+//! `<name>.bad`, never acted on.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+
+use super::trashinfo;
+
+/// The journal format's version.
+const VERSION: i64 = 1;
+
+/// The folder the journals live in.
+pub fn default_dir() -> Option<PathBuf> {
+    crate::logfile::default_state_dir().map(|state| state.join("jobs"))
+}
+
+/// What a job does with its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    Copy,
+    Move,
+    /// Into the Trash on the main drive (P2bm).
+    Trash,
+}
+
+impl JobKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            JobKind::Copy => "copy",
+            JobKind::Move => "move",
+            JobKind::Trash => "trash",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "copy" => Some(JobKind::Copy),
+            "move" => Some(JobKind::Move),
+            "trash" => Some(JobKind::Trash),
+            _ => None,
+        }
+    }
+
+    /// The verb in "A copy to … was interrupted".
+    pub fn noun(self) -> &'static str {
+        match self {
+            JobKind::Copy => "copy",
+            JobKind::Move => "move",
+            JobKind::Trash => "move to the Trash",
+        }
+    }
+}
+
+/// Where one top-level item had got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemState {
+    /// Not started.
+    Pending,
+    /// Being copied (a move between drives, a copy, a delete from another
+    /// drive). The original is untouched.
+    Copying,
+    /// The copy is complete and on disk; the originals are about to be
+    /// removed (a move or delete between drives).
+    Copied,
+    /// The originals are being removed after the checked copy.
+    Removing,
+    Done,
+    Failed,
+    Skipped,
+}
+
+impl ItemState {
+    fn as_str(self) -> &'static str {
+        match self {
+            ItemState::Pending => "pending",
+            ItemState::Copying => "copying",
+            ItemState::Copied => "copied",
+            ItemState::Removing => "removing",
+            ItemState::Done => "done",
+            ItemState::Failed => "failed",
+            ItemState::Skipped => "skipped",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "pending" => ItemState::Pending,
+            "copying" => ItemState::Copying,
+            "copied" => ItemState::Copied,
+            "removing" => ItemState::Removing,
+            "done" => ItemState::Done,
+            "failed" => ItemState::Failed,
+            "skipped" => ItemState::Skipped,
+            _ => return None,
+        })
+    }
+
+    /// Whether a resume has something left to do for the item.
+    pub fn unfinished(self) -> bool {
+        matches!(
+            self,
+            ItemState::Pending | ItemState::Copying | ItemState::Copied | ItemState::Removing
+        )
+    }
+}
+
+/// One top-level item of a job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobItem {
+    pub source: PathBuf,
+    /// Its final place: the copy's or move's target, or its entry in
+    /// `Trash/files` (known once the trash name is reserved).
+    pub target: Option<PathBuf>,
+    pub state: ItemState,
+    /// The source's size and modification time when the job was planned:
+    /// a resume continues a file only when they still match.
+    pub size: u64,
+    pub mtime: i64,
+    /// A delete from another drive: its reserved `.trashinfo`.
+    pub trash_info: Option<PathBuf>,
+    /// A delete from another drive: where the copy is written before it's
+    /// moved into `Trash/files` (`Trash/.gimbal-part/<name>`).
+    pub staging: Option<PathBuf>,
+}
+
+impl JobItem {
+    pub fn new(source: PathBuf, target: Option<PathBuf>) -> Self {
+        let (size, mtime) = facts(&source);
+        Self {
+            source,
+            target,
+            state: ItemState::Pending,
+            size,
+            mtime,
+            trash_info: None,
+            staging: None,
+        }
+    }
+
+    /// Whether the source still looks as it did when the job was planned.
+    pub fn source_unchanged(&self) -> bool {
+        facts(&self.source) == (self.size, self.mtime)
+    }
+}
+
+fn facts(path: &Path) -> (u64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .map(|metadata| (metadata.len(), metadata.mtime()))
+        .unwrap_or((0, 0))
+}
+
+/// This process's mark in its journals' ids: its PID and start time, since
+/// a PID alone repeats after a restart and would hide an interrupted job
+/// from the next launch.
+fn process_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        format!("p{}t{nanos:x}", std::process::id())
+    })
+}
+
+/// Everything the journal holds about one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRecord {
+    pub id: String,
+    pub kind: JobKind,
+    /// The folder a copy or move goes to.
+    pub destination: Option<PathBuf>,
+    /// Unix seconds.
+    pub started: i64,
+    pub items: Vec<JobItem>,
+}
+
+impl JobRecord {
+    pub fn new(kind: JobKind, destination: Option<PathBuf>, items: Vec<JobItem>) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        let id = format!(
+            "{started}-{}-{}",
+            process_token(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        Self {
+            id,
+            kind,
+            destination,
+            started,
+            items,
+        }
+    }
+
+    /// Items finished (done or skipped), and all items.
+    pub fn progress(&self) -> (usize, usize) {
+        let finished = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.state, ItemState::Done | ItemState::Skipped))
+            .count();
+        (finished, self.items.len())
+    }
+
+    pub fn to_toml(&self) -> String {
+        let mut document = DocumentMut::new();
+        document["version"] = value(VERSION);
+        document["id"] = value(self.id.as_str());
+        document["kind"] = value(self.kind.as_str());
+        document["started"] = value(self.started);
+        if let Some(destination) = &self.destination {
+            document["destination"] = value(trashinfo::percent_encode(destination));
+        }
+        let mut items = ArrayOfTables::new();
+        for item in &self.items {
+            let mut table = Table::new();
+            table["source"] = value(trashinfo::percent_encode(&item.source));
+            if let Some(target) = &item.target {
+                table["target"] = value(trashinfo::percent_encode(target));
+            }
+            table["state"] = value(item.state.as_str());
+            table["size"] = value(i64::try_from(item.size).unwrap_or(i64::MAX));
+            table["mtime"] = value(item.mtime);
+            if let Some(info) = &item.trash_info {
+                table["trash_info"] = value(trashinfo::percent_encode(info));
+            }
+            if let Some(staging) = &item.staging {
+                table["staging"] = value(trashinfo::percent_encode(staging));
+            }
+            items.push(table);
+        }
+        document["items"] = Item::ArrayOfTables(items);
+        document.to_string()
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let document: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+        let int = |item: &Item| item.as_integer();
+        let path = |item: &Item| item.as_str().and_then(trashinfo::percent_decode_path);
+        if document.get("version").and_then(int) != Some(VERSION) {
+            return Err("an unknown journal version".to_string());
+        }
+        let kind = document
+            .get("kind")
+            .and_then(Item::as_str)
+            .and_then(JobKind::parse)
+            .ok_or("no kind")?;
+        let mut items = Vec::new();
+        for table in document
+            .get("items")
+            .and_then(Item::as_array_of_tables)
+            .ok_or("no items")?
+            .iter()
+        {
+            let get = |key: &str| table.get(key);
+            items.push(JobItem {
+                source: get("source")
+                    .and_then(path)
+                    .ok_or("an item has no source")?,
+                target: get("target").and_then(path),
+                state: get("state")
+                    .and_then(Item::as_str)
+                    .and_then(ItemState::parse)
+                    .ok_or("an item has no state")?,
+                size: get("size")
+                    .and_then(int)
+                    .and_then(|size| u64::try_from(size).ok())
+                    .unwrap_or(0),
+                mtime: get("mtime").and_then(int).unwrap_or(0),
+                trash_info: get("trash_info").and_then(path),
+                staging: get("staging").and_then(path),
+            });
+        }
+        Ok(Self {
+            id: document
+                .get("id")
+                .and_then(Item::as_str)
+                .ok_or("no id")?
+                .to_string(),
+            kind,
+            destination: document.get("destination").and_then(path),
+            started: document.get("started").and_then(int).unwrap_or(0),
+            items,
+        })
+    }
+}
+
+/// A job's journal on disk while it runs.
+#[derive(Debug)]
+pub struct Journal {
+    path: PathBuf,
+    pub record: JobRecord,
+}
+
+impl Journal {
+    /// Write the journal before the job starts.
+    pub fn create(dir: &Path, record: JobRecord) -> std::io::Result<Self> {
+        let journal = Self {
+            path: dir.join(format!("{}.toml", record.id)),
+            record,
+        };
+        journal.save()?;
+        Ok(journal)
+    }
+
+    /// Continue an interrupted job's journal.
+    pub fn reopen(job: InterruptedJob) -> Self {
+        Self {
+            path: job.path,
+            record: job.record,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        crate::fsutil::save_atomic(&self.path, &self.record.to_toml())
+    }
+
+    /// Record an item's new state. A journal that can't be written is
+    /// logged; the job carries on (it's a record, not a lock).
+    pub fn set(&mut self, index: usize, state: ItemState) {
+        if let Some(item) = self.record.items.get_mut(index) {
+            item.state = state;
+        }
+        self.save_or_log();
+    }
+
+    /// Record a delete's reserved trash names.
+    pub fn set_trash(&mut self, index: usize, entry: PathBuf, info: PathBuf, staging: PathBuf) {
+        if let Some(item) = self.record.items.get_mut(index) {
+            item.target = Some(entry);
+            item.trash_info = Some(info);
+            item.staging = Some(staging);
+        }
+        self.save_or_log();
+    }
+
+    fn save_or_log(&self) {
+        if let Err(error) = self.save() {
+            super::log_event(&format!(
+                "journal: {} couldn't be written: {error}",
+                self.path.display()
+            ));
+        }
+    }
+
+    /// The job ended by itself or was cancelled: nothing to resume.
+    pub fn finish(self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A job whose journal was left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedJob {
+    pub path: PathBuf,
+    pub record: JobRecord,
+}
+
+/// The jobs a stopped process left in `dir`, oldest first. A journal that
+/// doesn't parse is renamed `<name>.bad` and logged. Journals written by this
+/// process (a job still running) are left out.
+pub fn interrupted_jobs(dir: &Path) -> Vec<InterruptedJob> {
+    let mine = format!("-{}-", process_token());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut jobs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        match JobRecord::parse(&text) {
+            Ok(record) if record.id.contains(&mine) => {}
+            Ok(record) => jobs.push(InterruptedJob { path, record }),
+            Err(why) => {
+                let bad = path.with_extension("toml.bad");
+                let _ = fs::rename(&path, &bad);
+                super::log_event(&format!(
+                    "journal: {} doesn't parse ({why}); set aside as {}",
+                    path.display(),
+                    bad.display()
+                ));
+            }
+        }
+    }
+    jobs.sort_by_key(|job| job.record.started);
+    jobs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_record_reads_back_with_odd_names() {
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/mnt/a b/50%/\xff.bin"));
+        let mut item = JobItem::new(odd.clone(), Some(PathBuf::from("/home/k/a b/é")));
+        item.state = ItemState::Copied;
+        item.size = 7;
+        item.mtime = 1_700_000_000;
+        item.trash_info = Some(PathBuf::from("/t/info/x.trashinfo"));
+        item.staging = Some(PathBuf::from("/t/.gimbal-part/x"));
+        let record = JobRecord::new(JobKind::Trash, Some(PathBuf::from("/d")), vec![item]);
+        let back = JobRecord::parse(&record.to_toml()).unwrap();
+        assert_eq!(back, record);
+        assert_eq!(back.items[0].source, odd);
+    }
+
+    #[test]
+    fn progress_counts_finished_items() {
+        let mut record = JobRecord::new(
+            JobKind::Copy,
+            None,
+            vec![
+                JobItem::new("/a".into(), None),
+                JobItem::new("/b".into(), None),
+                JobItem::new("/c".into(), None),
+            ],
+        );
+        record.items[0].state = ItemState::Done;
+        record.items[1].state = ItemState::Skipped;
+        assert_eq!(record.progress(), (2, 3));
+        assert!(ItemState::Removing.unfinished());
+        assert!(!ItemState::Failed.unfinished());
+    }
+
+    #[test]
+    fn journals_are_listed_and_bad_ones_set_aside() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-p2bn-journal-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut other = JobRecord::new(JobKind::Copy, None, vec![JobItem::new("/a".into(), None)]);
+        // Another process's job (an interrupted one) is listed; this
+        // process's own running job isn't.
+        other.id = "1-p1t1-0".to_string();
+        fs::write(dir.join("old.toml"), other.to_toml()).unwrap();
+        Journal::create(&dir, JobRecord::new(JobKind::Move, None, Vec::new())).unwrap();
+        fs::write(dir.join("broken.toml"), "version = 1\nkind = ").unwrap();
+        let jobs = interrupted_jobs(&dir);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].record.id, "1-p1t1-0");
+        assert!(dir.join("broken.toml.bad").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
