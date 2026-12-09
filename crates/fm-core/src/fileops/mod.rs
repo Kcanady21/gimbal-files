@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! File operations: trash, copy, move, rename, new folder, and undo.
 //!
-//! Nothing here ever deletes a user's file. Removing anything goes through
-//! GIO's trash, and undoing a copy trashes the copies. The module is pure
+//! Nothing here deletes a user's file except (a) Empty Trash and the Trash
+//! page's Delete, (b) Delete Permanently, which the UI offers after its own
+//! confirmation (an administrator tab, or no room in the Trash, P2bm), and
+//! (c) the checked removal after a copy (`home_trash::remove_after_copy`): a
+//! move's originals between drives, an item copied into the Trash from
+//! another drive, and a trash entry copied back to another drive. Removing
+//! anything else goes to the Trash on the main drive (P2bm), and undoing a
+//! copy trashes the copies. The module is pure
 //! planning plus blocking GIO calls, so a UI can run [`FileOperations::execute`]
 //! on a worker thread: it never needs the main loop.
 //!
@@ -11,6 +17,7 @@
 //! user about each conflict; [`FileOperations::execute`] then runs with every
 //! decision already made and never calls back to ask.
 
+mod home_trash;
 pub mod trash;
 pub mod trashinfo;
 
@@ -782,6 +789,11 @@ pub enum Conflict {
     /// trash. Refused rather than deleted permanently: the copies may have
     /// been edited since. The user can delete them, behind a confirmation.
     NoAdminTrash,
+    /// Deleting this item copies it into the Trash on the main drive, and the
+    /// main drive hasn't room for everything being deleted (P2bm). The UI
+    /// offers Delete Permanently behind two questions; the agent and CLI get
+    /// this refusal.
+    NoRoomInTrash,
 }
 
 impl Conflict {
@@ -811,6 +823,7 @@ impl Conflict {
             Conflict::NoAdminTrash => {
                 "an administrator folder has no trash; delete it yourself to undo"
             }
+            Conflict::NoRoomInTrash => "there isn't room for it in the Trash on the main drive",
         }
     }
 }
@@ -941,9 +954,40 @@ pub struct Plan {
     password_need: Option<PasswordProblem>,
     scope: Scope,
     target_scope: Scope,
+    /// Set when deleting needs more room in the Trash on the main drive than
+    /// it has (P2bm).
+    trash_room: Option<TrashRoom>,
+}
+
+/// What a delete needs in the Trash on the main drive, when it doesn't fit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRoom {
+    /// The bytes copied there: the items on other drives.
+    pub needed: u64,
+    /// Free on the main drive.
+    pub free: u64,
+    /// The items that would be copied, which have the `NoRoomInTrash`
+    /// conflict.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Room kept free on the main drive by a delete that copies into its Trash:
+/// the larger of 1 GiB and 1% of the drive (P2bl's margin).
+const TRASH_MARGIN_MIN: u64 = 1 << 30;
+const TRASH_MARGIN_PERCENT: u64 = 1;
+
+/// Whether `needed` bytes fit in `free` with the margin of a drive of `size`.
+pub fn trash_fits(needed: u64, free: u64, size: u64) -> bool {
+    let margin = TRASH_MARGIN_MIN.max(size / 100 * TRASH_MARGIN_PERCENT);
+    needed.saturating_add(margin) <= free
 }
 
 impl Plan {
+    /// Set when the Trash on the main drive hasn't room for this delete.
+    pub fn trash_room(&self) -> Option<&TrashRoom> {
+        self.trash_room.as_ref()
+    }
+
     pub fn request(&self) -> &Request {
         &self.request
     }
@@ -1077,6 +1121,14 @@ impl Decisions {
             items: unique,
             answers: BTreeMap::new(),
             cancelled: false,
+        }
+    }
+
+    /// Answers that run nothing at all, as a Cancel would.
+    pub fn cancel_all() -> Self {
+        Self {
+            cancelled: true,
+            ..Self::default()
         }
     }
 
@@ -1812,6 +1864,15 @@ impl FileOperations {
             }
 
             if step.action == Action::Trash {
+                if let Some(conflict @ Conflict::NoRoomInTrash) = step.conflict {
+                    report.items.push(result(
+                        step,
+                        None,
+                        ItemOutcome::Refused(conflict.text().to_string()),
+                    ));
+                    reporter.item_finished();
+                    continue;
+                }
                 let Some(source) = step.source.clone() else {
                     report
                         .items
@@ -1819,7 +1880,7 @@ impl FileOperations {
                     reporter.item_finished();
                     continue;
                 };
-                match trash_and_record(&source, plan.scope) {
+                match trash_and_record(&source, plan.scope, &mut reporter, Some(cancellable)) {
                     Ok(trashed) => {
                         builder.trashed.push(trashed);
                         report.items.push(done_result(step, None));
@@ -1952,7 +2013,12 @@ impl FileOperations {
                 }
 
                 if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
-                    match trash_and_record(&target, plan.target_scope) {
+                    match trash_and_record(
+                        &target,
+                        plan.target_scope,
+                        &mut reporter,
+                        Some(cancellable),
+                    ) {
                         Ok(trashed) => builder.replaced.push(trashed),
                         Err(error) => {
                             report.items.push(failed_result(
@@ -1965,7 +2031,19 @@ impl FileOperations {
                     }
                 }
 
-                match self.trash.restore(&identity, &target, cancellable) {
+                // GVfs restores by a move with no fallback, which fails when
+                // the original location is on another drive than the trash
+                // entry (P2bm: everything is trashed to the main drive). Copy
+                // it back and check it there.
+                let across = self.trash.local_path(&identity).filter(|local| {
+                    fs::symlink_metadata(local).ok().map(|m| m.dev())
+                        != home_trash::device_near(&target)
+                });
+                let restored = match across {
+                    Some(local) => restore_files(&local, &target, &mut reporter, Some(cancellable)),
+                    None => self.trash.restore(&identity, &target, cancellable),
+                };
+                match restored {
                     Ok(()) => {
                         match fs::symlink_metadata(&target) {
                             Ok(metadata) => builder.restored.push(Restored {
@@ -2177,7 +2255,12 @@ impl FileOperations {
                 if decision == Some(Decision::Replace)
                     && path_exists(&final_target, plan.target_scope)
                 {
-                    match trash_and_record(&final_target, plan.target_scope) {
+                    match trash_and_record(
+                        &final_target,
+                        plan.target_scope,
+                        &mut reporter,
+                        Some(cancellable),
+                    ) {
                         Ok(trashed) => builder.replaced.push(trashed),
                         Err(error) => {
                             report.items.push(failed_result(
@@ -2348,7 +2431,18 @@ impl FileOperations {
             };
 
             if step.action == Action::PermanentDelete {
-                match gfile(&source, plan.scope).delete(gio::Cancellable::NONE) {
+                // The user's own items (P2bm's no-room choice) may be whole
+                // folders: removed as a tree, never following a link. An
+                // administrator tab keeps GVfs's delete.
+                let deleted = match plan.scope {
+                    Scope::User => {
+                        home_trash::remove_tree(&source).map_err(|error| error.to_string())
+                    }
+                    Scope::Admin => gfile(&source, plan.scope)
+                        .delete(gio::Cancellable::NONE)
+                        .map_err(|error| error.to_string()),
+                };
+                match deleted {
                     Ok(()) => report.items.push(done_result(step, None)),
                     Err(error) => report.items.push(failed_result(
                         step,
@@ -2470,7 +2564,8 @@ impl FileOperations {
             }
 
             if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
-                match trash_and_record(&target, plan.target_scope) {
+                match trash_and_record(&target, plan.target_scope, &mut reporter, Some(cancellable))
+                {
                     Ok(trashed) => builder.replaced.push(trashed),
                     Err(error) => {
                         report.items.push(failed_result(
@@ -2496,6 +2591,7 @@ impl FileOperations {
                     &mut reporter,
                     plan.scope,
                     plan.target_scope,
+                    None,
                 )
                 .map(|()| {
                     builder.copies.push(target.clone());
@@ -2752,7 +2848,8 @@ impl FileOperations {
             let outcome: Result<Option<PathBuf>, String> = match step.action {
                 Action::Restore => match (source, target) {
                     (Some(source), Some(target)) => {
-                        restore_files(&source, &target).map(|()| Some(target))
+                        restore_files(&source, &target, &mut reporter, Some(cancellable))
+                            .map(|()| Some(target))
                     }
                     _ => Err("the undo step is incomplete".to_string()),
                 },
@@ -2761,7 +2858,8 @@ impl FileOperations {
                         if new_folder_undo && !is_empty_dir(&source, plan.scope) {
                             Err("the folder is not empty".to_string())
                         } else {
-                            trash_path(&source, plan.scope).map(|()| None)
+                            trash_path(&source, plan.scope, &mut reporter, Some(cancellable))
+                                .map(|()| None)
                         }
                     }
                     None => Err("the undo step is incomplete".to_string()),
@@ -2881,7 +2979,7 @@ fn unique_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn plan_trash(paths: &[PathBuf], scope: Scope) -> Plan {
-    let steps = unique_paths(paths)
+    let mut steps: Vec<Step> = unique_paths(paths)
         .into_iter()
         .map(|path| Step {
             action: Action::Trash,
@@ -2892,6 +2990,43 @@ fn plan_trash(paths: &[PathBuf], scope: Scope) -> Plan {
             trash: None,
         })
         .collect();
+
+    // Items on another drive are copied into the Trash on the main drive
+    // (P2bm). When they don't fit there, none of them is started.
+    let copied: Vec<PathBuf> = steps
+        .iter()
+        .filter(|step| step.conflict.is_none())
+        .filter_map(|step| step.source.clone())
+        .filter(|path| home_trash::route(path, scope) == home_trash::Route::Home)
+        .collect();
+    let mut trash_room = None;
+    if !copied.is_empty()
+        && let Some((free, size)) = filesystem_room(&home_trash::home_trash())
+    {
+        let needed: u64 = copied.iter().map(|path| tree_size(path)).sum();
+        let fits = trash_fits(needed, free, size);
+        log_event(&format!(
+            "trash: room check: {} item(s) from other drives need {needed} bytes, {free} free on the main drive{}",
+            copied.len(),
+            if fits { "" } else { ", short" }
+        ));
+        if !fits {
+            for step in &mut steps {
+                if step
+                    .source
+                    .as_ref()
+                    .is_some_and(|path| copied.contains(path))
+                {
+                    step.conflict = Some(Conflict::NoRoomInTrash);
+                }
+            }
+            trash_room = Some(TrashRoom {
+                needed,
+                free,
+                paths: copied,
+            });
+        }
+    }
 
     Plan {
         request: Request::Trash {
@@ -2904,7 +3039,24 @@ fn plan_trash(paths: &[PathBuf], scope: Scope) -> Plan {
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room,
     }
+}
+
+/// Free bytes and size of the filesystem holding `path` (or its nearest
+/// existing ancestor). `None` when GIO can't say: then there's no check.
+fn filesystem_room(path: &Path) -> Option<(u64, u64)> {
+    let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
+    let info = gio::File::for_path(existing)
+        .query_filesystem_info("filesystem::free,filesystem::size", gio::Cancellable::NONE)
+        .ok()?;
+    if !info.has_attribute(gio::FILE_ATTRIBUTE_FILESYSTEM_FREE.as_str()) {
+        return None;
+    }
+    Some((
+        info.attribute_uint64(gio::FILE_ATTRIBUTE_FILESYSTEM_FREE.as_str()),
+        info.attribute_uint64(gio::FILE_ATTRIBUTE_FILESYSTEM_SIZE.as_str()),
+    ))
 }
 
 fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope) -> Plan {
@@ -2922,6 +3074,7 @@ fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope)
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     };
 
     if scope == Scope::Admin {
@@ -2973,6 +3126,7 @@ fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope)
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3021,6 +3175,7 @@ fn plan_extract(
         password_need,
         scope,
         target_scope: scope,
+        trash_room: None,
     };
     let empty_error = |error: crate::archive::ArchiveError| {
         empty(password_message(&error, access), error.password_problem())
@@ -3150,6 +3305,7 @@ fn plan_extract(
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3179,6 +3335,7 @@ fn plan_open_archive_entry(
         password_need,
         scope,
         target_scope: scope,
+        trash_room: None,
     };
     let empty_error = |error: crate::archive::ArchiveError| {
         empty(password_message(&error, access), error.password_problem())
@@ -3253,6 +3410,7 @@ fn plan_open_archive_entry(
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3317,6 +3475,7 @@ fn plan_export_archive_entries(
         password_need,
         scope,
         target_scope: scope,
+        trash_room: None,
     };
     let empty_error = |error: crate::archive::ArchiveError| {
         empty(password_message(&error, access), error.password_problem())
@@ -3402,6 +3561,7 @@ fn plan_export_archive_entries(
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3439,6 +3599,7 @@ fn plan_delete_permanent(paths: &[PathBuf], scope: Scope) -> Plan {
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3523,6 +3684,7 @@ fn plan_copy_or_move(
         password_need: None,
         scope,
         target_scope,
+        trash_room: None,
     }
 }
 
@@ -3559,6 +3721,7 @@ fn plan_rename(path: &Path, name: &str, scope: Scope) -> Plan {
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3594,6 +3757,7 @@ fn plan_new_folder(name: &str, in_folder: &Path, scope: Scope) -> Plan {
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3632,6 +3796,7 @@ fn plan_new_file(name: &str, in_folder: &Path, scope: Scope) -> Plan {
         password_need: None,
         scope,
         target_scope: scope,
+        trash_room: None,
     }
 }
 
@@ -3657,6 +3822,7 @@ fn plan_restore(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
                 password_need: None,
                 scope: Scope::User,
                 target_scope: Scope::User,
+                trash_room: None,
             };
         }
     };
@@ -3737,6 +3903,7 @@ fn plan_restore(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
         password_need: None,
         scope: Scope::User,
         target_scope: Scope::User,
+        trash_room: None,
     }
 }
 
@@ -3761,6 +3928,7 @@ fn plan_empty(backend: &dyn TrashBackend) -> Plan {
             password_need: None,
             scope: Scope::User,
             target_scope: Scope::User,
+            trash_room: None,
         },
         Err(error) => Plan {
             request,
@@ -3770,6 +3938,7 @@ fn plan_empty(backend: &dyn TrashBackend) -> Plan {
             password_need: None,
             scope: Scope::User,
             target_scope: Scope::User,
+            trash_room: None,
         },
     }
 }
@@ -3791,6 +3960,7 @@ fn plan_selected(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
             password_need: None,
             scope: Scope::User,
             target_scope: Scope::User,
+            trash_room: None,
         };
     }
 
@@ -3811,6 +3981,7 @@ fn plan_selected(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
                     password_need: None,
                     scope: Scope::User,
                     target_scope: Scope::User,
+                    trash_room: None,
                 };
             }
             continue;
@@ -3847,6 +4018,7 @@ fn plan_selected(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
         password_need: None,
         scope: Scope::User,
         target_scope: Scope::User,
+        trash_room: None,
     }
 }
 
@@ -4023,6 +4195,7 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
         target_scope: record
             .map(|record| record.target_scope)
             .unwrap_or(Scope::User),
+        trash_room: None,
     }
 }
 
@@ -4552,7 +4725,20 @@ fn plan_bytes_total(plan: &Plan) -> Option<u64> {
         .iter()
         .any(|step| matches!(step.action, Action::Copy | Action::Move))
     {
-        return None;
+        // A delete that copies items from other drives into the Trash on
+        // the main drive shows their bytes (P2bm).
+        if !matches!(plan.request, Request::Trash { .. }) {
+            return None;
+        }
+        let total: u64 = plan
+            .steps
+            .iter()
+            .filter(|step| step.conflict.is_none())
+            .filter_map(|step| step.source.as_deref())
+            .filter(|path| home_trash::route(path, plan.scope) == home_trash::Route::Home)
+            .map(tree_size)
+            .sum();
+        return (total > 0).then_some(total);
     }
 
     let total: u64 = plan
@@ -4588,7 +4774,11 @@ fn copy_tree(
     reporter: &mut Reporter<'_>,
     scope: Scope,
     target_scope: Scope,
+    cancellable: Option<&gio::Cancellable>,
 ) -> Result<(), String> {
+    if cancellable.is_some_and(|cancellable| cancellable.is_cancelled()) {
+        return Err("cancelled".to_string());
+    }
     let facts = path_facts(src, scope);
     if !facts.exists {
         return Err("the source is gone".to_string());
@@ -4616,7 +4806,7 @@ fn copy_tree(
         let result = gfile(src, scope).copy(
             &gfile(dst, target_scope),
             flags,
-            gio::Cancellable::NONE,
+            cancellable,
             Some(&mut report_progress),
         );
 
@@ -4652,6 +4842,7 @@ fn copy_tree(
             reporter,
             scope,
             target_scope,
+            cancellable,
         )?;
     }
 
@@ -4683,11 +4874,29 @@ fn move_item(
         None,
     ) {
         Ok(()) => Ok(()),
+        Err(error) if crosses_filesystems(&error) && scope == Scope::User => {
+            copy_tree(src, dst, reporter, scope, target_scope, None)?;
+            // Kyle, Dec 9 (P2bm): the originals are removed after a checked
+            // copy, no longer trashed. With one Trash on the main drive a
+            // second-drive move would otherwise be copied twice. When the
+            // copy doesn't match, both stay.
+            match home_trash::remove_after_copy(src, dst) {
+                Ok(()) => Ok(()),
+                Err(home_trash::Removal::Mismatch(why)) => Err(format!(
+                    "copied to {}, but the original didn't match the copy ({why}), so both are kept",
+                    dst.display()
+                )),
+                Err(home_trash::Removal::Partial(why)) => Err(format!(
+                    "copied to {}, but part of the original couldn't be removed: {why}",
+                    dst.display()
+                )),
+            }
+        }
         Err(error) if crosses_filesystems(&error) => {
-            copy_tree(src, dst, reporter, scope, target_scope)?;
-            // If the source can't be trashed, both copies stay: a duplicate
-            // is recoverable, a deletion isn't. Nothing here deletes.
-            if let Err(error) = trash_path(src, scope) {
+            copy_tree(src, dst, reporter, scope, target_scope, None)?;
+            // An administrator source keeps today's rule: its trash, through
+            // GVfs. If it can't be trashed, both copies stay.
+            if let Err(error) = trash_path(src, scope, reporter, gio::Cancellable::NONE) {
                 return Err(format!(
                     "copied to {} but could not trash the source, so both copies remain: {error}",
                     dst.display()
@@ -4762,10 +4971,31 @@ fn rename_item(src: &Path, dst: &Path, scope: Scope, target_scope: Scope) -> Res
     }
 }
 
-fn trash_path(path: &Path, scope: Scope) -> Result<(), String> {
-    gfile(path, scope)
-        .trash(gio::Cancellable::NONE)
-        .map_err(|error| error.to_string())
+/// Put one item in the Trash: the main drive's, by a rename through GIO or
+/// by a copy from another drive (P2bm, `home_trash`).
+fn trash_path(
+    path: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<(), String> {
+    trash_routed(path, scope, reporter, cancellable).map(|_| ())
+}
+
+/// `trash_path`, returning the home trash entry when it was copied there.
+fn trash_routed(
+    path: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<Option<PathBuf>, String> {
+    match home_trash::route(path, scope) {
+        home_trash::Route::Home => home_trash::trash_to_home(path, reporter, cancellable).map(Some),
+        home_trash::Route::Gio => gfile(path, scope)
+            .trash(gio::Cancellable::NONE)
+            .map(|()| None)
+            .map_err(|error| error.to_string()),
+    }
 }
 
 fn is_empty_dir(path: &Path, scope: Scope) -> bool {
@@ -4795,10 +5025,26 @@ struct TrashEntry {
     ino: u64,
 }
 
-fn trash_and_record(path: &Path, scope: Scope) -> Result<Trashed, String> {
+fn trash_and_record(
+    path: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<Trashed, String> {
     let at = SystemTime::now();
-    trash_path(path, scope)?;
-    let entry = find_trash_entry(path, at);
+    let copied = trash_routed(path, scope, reporter, cancellable)?;
+    // A copy into the home trash knows its entry; GIO's rename is found by
+    // its `.trashinfo`.
+    let entry = match copied {
+        Some(files) => fs::symlink_metadata(&files)
+            .ok()
+            .map(|metadata| TrashEntry {
+                files,
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            }),
+        None => find_trash_entry(path, at),
+    };
     Ok(Trashed {
         original: path.to_path_buf(),
         at,
@@ -4875,7 +5121,14 @@ fn find_trash_entry(original: &Path, at: SystemTime) -> Option<TrashEntry> {
 }
 
 /// Move a trashed item back, without overwriting, then drop its `.trashinfo`.
-fn restore_files(files: &Path, original: &Path) -> Result<(), String> {
+/// An item that came from another drive is copied back, checked, and only
+/// then removed from the trash (P2bm).
+fn restore_files(
+    files: &Path,
+    original: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<(), String> {
     if fs::symlink_metadata(original).is_ok() {
         return Err("the original path is taken".to_string());
     }
@@ -4883,9 +5136,58 @@ fn restore_files(files: &Path, original: &Path) -> Result<(), String> {
     let info = trash_info_for(files)
         .ok_or_else(|| "the trash entry has no information file".to_string())?;
 
-    fs::rename(files, original).map_err(|error| format!("could not move it back: {error}"))?;
+    match fs::rename(files, original) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_back(files, original, reporter, cancellable)?;
+        }
+        Err(error) => return Err(format!("could not move it back: {error}")),
+    }
     let _ = fs::remove_file(info);
     Ok(())
+}
+
+/// Copy a trash entry back to its drive, check the copy, then remove the
+/// entry. A failed or cancelled copy removes its partial result and leaves
+/// the entry in the trash.
+fn copy_back(
+    files: &Path,
+    original: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<(), String> {
+    let copied = copy_tree(
+        files,
+        original,
+        reporter,
+        Scope::User,
+        Scope::User,
+        cancellable,
+    )
+    .and_then(
+        |()| match cancellable.is_some_and(|cancellable| cancellable.is_cancelled()) {
+            true => Err("cancelled".to_string()),
+            false => Ok(()),
+        },
+    );
+    if let Err(error) = copied {
+        let _ = home_trash::remove_tree(original);
+        return Err(format!(
+            "could not copy it back, so it stays in the Trash: {error}"
+        ));
+    }
+    match home_trash::remove_after_copy(files, original) {
+        Ok(()) => Ok(()),
+        Err(home_trash::Removal::Mismatch(why)) => {
+            let _ = home_trash::remove_tree(original);
+            Err(format!(
+                "the copy didn't match the item in the Trash ({why}), so it stays in the Trash"
+            ))
+        }
+        Err(home_trash::Removal::Partial(why)) => Err(format!(
+            "it was copied back, but part of it couldn't be removed from the Trash: {why}"
+        )),
+    }
 }
 
 fn trash_info_for(files: &Path) -> Option<PathBuf> {

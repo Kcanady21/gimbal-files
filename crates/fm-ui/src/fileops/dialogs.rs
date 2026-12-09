@@ -652,6 +652,80 @@ pub fn confirm_admin(
     dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
 }
 
+/// The words of the no-room question (P2bm): deleting copies items from
+/// other drives into the Trash on the main drive, and they don't fit.
+pub fn no_room_text(names: &[String], needed: u64, free: u64) -> (String, String) {
+    let needed = glib::format_size(needed);
+    let free = glib::format_size(free);
+    let body = match names {
+        [one] => format!(
+            "Deleting “{one}” copies it to the Trash on your main drive. It needs about \
+             {needed}; {free} is free there."
+        ),
+        _ => format!(
+            "Deleting these copies them to the Trash on your main drive. They need about \
+             {needed}; {free} is free there."
+        ),
+    };
+    ("Not enough room in the Trash".to_string(), body)
+}
+
+/// The second question before Delete Permanently, after the no-room one.
+pub fn no_room_confirm_text(names: &[String]) -> String {
+    match names {
+        [one] => format!("Delete “{one}” permanently?"),
+        _ => format!("Delete these {} items permanently?", names.len()),
+    }
+}
+
+/// No room in the Trash: Cancel (the default) or Delete Permanently, which
+/// asks once more. `done(true)` only after both answers. The second question
+/// opens after the first one has closed: presented from its response, while
+/// the first was still closing, it took no clicks (Broadway, Dec 9).
+pub fn confirm_no_room(
+    ui: &Rc<WindowUi>,
+    names: &[String],
+    needed: u64,
+    free: u64,
+    done: Rc<dyn Fn(bool)>,
+) {
+    let (title, body) = no_room_text(names, needed, free);
+    let second = no_room_confirm_text(names);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("confirm", "Delete Permanently");
+    dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    let chosen = Rc::new(std::cell::Cell::new(false));
+    let chosen_response = chosen.clone();
+    dialog.connect_response(None, move |_, response| {
+        chosen_response.set(response == "confirm");
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        // `choose` emits `closed` before `response` (observed, Dec 9), so
+        // read the answer on the next turn of the main loop.
+        let (ui, chosen, second, done) = (
+            ui_closed.clone(),
+            chosen.clone(),
+            second.clone(),
+            done.clone(),
+        );
+        glib::idle_add_local_once(move || {
+            if chosen.get() {
+                confirm_admin(&ui, &second, "This can't be undone.", "Delete", done);
+            } else {
+                done(false);
+            }
+        });
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
 /// The permanent-delete confirmation for an administrator tab. The count,
 /// the first names and the word "permanently" are always present.
 pub fn confirm_admin_delete(ui: &Rc<WindowUi>, names: &[String], done: Rc<dyn Fn(bool)>) {
@@ -1055,6 +1129,29 @@ fn vbox(classes: &[&str]) -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_no_room_question_names_the_sizes() {
+        let one = vec!["Videos".to_string()];
+        let (title, body) = no_room_text(&one, 300_000_000_000, 20_000_000_000);
+        assert_eq!(title, "Not enough room in the Trash");
+        assert_eq!(
+            body,
+            "Deleting “Videos” copies it to the Trash on your main drive. It needs about \
+             300.0\u{a0}GB; 20.0\u{a0}GB is free there."
+        );
+        assert_eq!(no_room_confirm_text(&one), "Delete “Videos” permanently?");
+        let two = vec!["a".to_string(), "b".to_string()];
+        assert!(
+            no_room_text(&two, 1, 0)
+                .1
+                .starts_with("Deleting these copies them")
+        );
+        assert_eq!(
+            no_room_confirm_text(&two),
+            "Delete these 2 items permanently?"
+        );
+    }
 
     #[test]
     fn the_rename_entry_keeps_the_extension_and_selects_the_stem() {

@@ -6020,6 +6020,28 @@ impl Process {
         }
     }
 
+    /// No room in the Trash on the main drive for a delete (P2bm): ask, and
+    /// call `done(true)` only after Delete Permanently and Delete.
+    pub fn fileop_no_room(
+        &self,
+        window: WindowId,
+        id: u64,
+        room: &fm_core::fileops::TrashRoom,
+        done: Rc<dyn Fn(bool)>,
+    ) {
+        crate::agent::job_waiting(self, id);
+        let names: Vec<String> = room
+            .paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        match self.window(window) {
+            Some(ui) => dialogs::confirm_no_room(&ui, &names, room.needed, room.free, done),
+            None => done(false),
+        }
+    }
+
     fn launch_disk_usage(&self, path: &Path) -> Result<(), String> {
         let Some(executable) = menus::find_on_path("baobab", std::env::var_os("PATH").as_deref())
         else {

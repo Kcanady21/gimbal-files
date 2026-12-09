@@ -90,6 +90,8 @@ struct TestTrashState {
     fail_delete: Vec<String>,
     cancel_during_delete: bool,
     list_calls: usize,
+    /// Each item's own local path, for a restore to another drive (P2bm).
+    locals: Vec<(String, PathBuf)>,
 }
 
 #[derive(Clone, Default)]
@@ -131,6 +133,16 @@ impl TestTrash {
 }
 
 impl TrashBackend for TestTrash {
+    fn local_path(&self, item: &TrashIdentity) -> Option<PathBuf> {
+        self.state
+            .lock()
+            .unwrap()
+            .locals
+            .iter()
+            .find(|(uri, _)| uri == item.uri().as_str())
+            .map(|(_, path)| path.clone())
+    }
+
     fn list(&self) -> Result<Vec<TrashItem>, TrashError> {
         let mut state = self.state.lock().unwrap();
         state.list_calls += 1;
@@ -3858,4 +3870,322 @@ fn an_automation_job_never_uses_a_stored_password() {
     // The window's own plan still sees the stored password.
     let window = operations.plan(&extract_request(&archive, &out));
     assert!(window.problem().is_none(), "{:?}", window.problem());
+}
+
+// ---------------------------------------------------------------------------
+// P2bm: one Trash, on the main drive
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trashinfo_writes_an_absolute_encoded_path_that_reads_back() {
+    use std::os::unix::ffi::OsStrExt;
+    let odd = PathBuf::from(std::ffi::OsStr::from_bytes(
+        b"/mnt/drive 2/50%/caf\xc3\xa9/\xff.bin",
+    ));
+    let date = trashinfo::DeletionDate {
+        year: 2026,
+        month: 12,
+        day: 9,
+        hour: 13,
+        minute: 4,
+        second: 5,
+    };
+    let text = trashinfo::format(&odd, &date);
+    assert_eq!(
+        text,
+        "[Trash Info]\nPath=/mnt/drive%202/50%25/caf%C3%A9/%FF.bin\nDeletionDate=2026-12-09T13:04:05\n"
+    );
+    let parsed = trashinfo::parse(&text).unwrap();
+    assert_eq!(parsed.path, odd);
+    assert_eq!(parsed.deletion_date, date);
+}
+
+#[test]
+fn the_trash_margin_is_a_gib_or_one_percent() {
+    const GIB: u64 = 1 << 30;
+    assert!(trash_fits(GIB, 2 * GIB, 10 * GIB));
+    assert!(!trash_fits(GIB + 1, 2 * GIB, 10 * GIB));
+    // 1% of a 1 TB drive is more than 1 GiB.
+    let tb = 1_000_000_000_000;
+    assert!(!trash_fits(GIB, 2 * GIB + 1, tb));
+    assert!(trash_fits(GIB, GIB + tb / 100, tb));
+    assert!(!trash_fits(1, 0, 0));
+}
+
+const ONE_TRASH_CHILD_ENV: &str = "GIMBAL_P2BM_ONE_TRASH_CHILD";
+
+/// The child gets a scratch home trash under `/tmp` and items under
+/// `/dev/shm`, two filesystems, so every delete crosses drives as one on a
+/// second drive does. Kyle's real Trash must not change.
+#[test]
+fn one_trash_across_drives_in_a_scratch_home() {
+    let tag = format!("gimbal-p2bm-{}", std::process::id());
+    let home = std::env::temp_dir().join(&tag);
+    let drive = PathBuf::from("/dev/shm").join(&tag);
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&drive);
+    fs::create_dir_all(home.join("data")).unwrap();
+    if fs::create_dir_all(&drive).is_err() {
+        eprintln!("skipped: /dev/shm isn't writable here");
+        let _ = fs::remove_dir_all(&home);
+        return;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (
+        fs::metadata(&home).unwrap().dev(),
+        fs::metadata(&drive).unwrap().dev(),
+    );
+    if a == b {
+        eprintln!("skipped: /tmp and /dev/shm are one filesystem here");
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&drive);
+        return;
+    }
+
+    let before = real_trash_entries();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fileops::tests::child_one_trash",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(ONE_TRASH_CHILD_ENV, drive.as_os_str())
+        .env("GIO_USE_VFS", "local")
+        .env("XDG_DATA_HOME", home.join("data"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&drive);
+    assert!(
+        output.status.success(),
+        "child failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    assert_eq!(before, real_trash_entries(), "Kyle's real Trash changed");
+}
+
+fn make_tree(root: &Path) {
+    fs::create_dir_all(root.join("sub")).unwrap();
+    write(&root.join("a.txt"), "alpha");
+    fs::write(root.join("sub/b.bin"), vec![9u8; 70_000]).unwrap();
+    symlink(Path::new("a.txt"), &root.join("link"));
+}
+
+fn assert_tree(root: &Path) {
+    assert_eq!(read(&root.join("a.txt")), "alpha");
+    assert_eq!(fs::read(root.join("sub/b.bin")).unwrap(), vec![9u8; 70_000]);
+    assert_eq!(
+        fs::read_link(root.join("link")).unwrap(),
+        Path::new("a.txt")
+    );
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+#[ignore]
+fn child_one_trash() {
+    let Some(drive) = std::env::var_os(ONE_TRASH_CHILD_ENV).map(PathBuf::from) else {
+        panic!("this test only runs as a child of its parent");
+    };
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("XDG_DATA_HOME is set"));
+    let trash = data.join("Trash");
+    assert_eq!(home_trash::home_trash(), trash);
+    let folder = drive.join("Folder one");
+    make_tree(&folder);
+    assert_eq!(
+        home_trash::route(&folder, Scope::User),
+        home_trash::Route::Home
+    );
+    assert_eq!(
+        home_trash::route(&folder, Scope::Admin),
+        home_trash::Route::Gio
+    );
+
+    // 1. Delete copies it into the home trash and removes it from its drive.
+    let mut operations = FileOperations::new();
+    let request = Request::Trash {
+        paths: vec![folder.clone()],
+        scope: Scope::User,
+    };
+    let plan = operations.plan(&request);
+    assert_eq!(plan.trash_room(), None);
+    assert_eq!(
+        plan_bytes_total(&plan),
+        Some(70_010),
+        "two files and a link"
+    );
+    let report = operations
+        .execute(
+            &plan,
+            &Decisions::from_plan(&plan),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(!folder.exists());
+    assert_tree(&trash.join("files/Folder one"));
+    let info = trashinfo::parse(&read(&trash.join("info/Folder one.trashinfo"))).unwrap();
+    assert_eq!(info.path, folder, "an absolute Path");
+
+    // 2. Undo copies it back and empties the trash.
+    let report = run(
+        &mut operations,
+        &Request::Undo,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_tree(&folder);
+    assert!(names_in(&trash.join("files")).is_empty());
+    assert!(names_in(&trash.join("info")).is_empty());
+
+    // 3. Two items with one name get `name` and `name.2`.
+    let other = drive.join("again");
+    fs::create_dir_all(&other).unwrap();
+    write(&other.join("a.txt"), "second");
+    let report = run(
+        &mut operations,
+        &Request::Trash {
+            paths: vec![folder.join("a.txt"), other.join("a.txt")],
+            scope: Scope::User,
+        },
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(names_in(&trash.join("files")), ["a.txt", "a.txt.2"]);
+    assert_eq!(
+        names_in(&trash.join("info")),
+        ["a.txt.2.trashinfo", "a.txt.trashinfo"]
+    );
+
+    // 4. The Trash page's restore copies an item back to its drive.
+    let uri = "trash:///a.txt.2";
+    let item = trash_item(uri, Some(&other.join("a.txt")), Some(1_700_000_000));
+    let test_trash = TestTrash::with(vec![item.clone()]);
+    test_trash
+        .state
+        .lock()
+        .unwrap()
+        .locals
+        .push((uri.to_string(), trash.join("files/a.txt.2")));
+    let mut restoring = FileOperations::with_trash_backend(Box::new(test_trash.clone()));
+    let restore = Request::Restore {
+        items: vec![item.identity().clone()],
+    };
+    let plan = restoring.plan(&restore);
+    let report = restoring
+        .execute(
+            &plan,
+            &Decisions::from_plan(&plan),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(
+        read(&other.join("a.txt")),
+        "second",
+        "copied back, not the stand-in's text"
+    );
+    assert_eq!(names_in(&trash.join("files")), ["a.txt"]);
+    assert_eq!(names_in(&trash.join("info")), ["a.txt.trashinfo"]);
+
+    // 5. A cancel before the copy leaves the original and nothing in the trash.
+    let cancelled = gio::Cancellable::new();
+    cancelled.cancel();
+    let mut progress = |_: Progress| {};
+    let mut reporter = Reporter {
+        progress: &mut progress,
+        items_total: 1,
+        items_done: 0,
+        bytes_done: 0,
+        bytes_total: None,
+    };
+    let error = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled)).unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(folder.join("sub/b.bin").is_file());
+    assert_eq!(names_in(&trash.join("files")), ["a.txt"]);
+    assert_eq!(names_in(&trash.join("info")), ["a.txt.trashinfo"]);
+
+    // 6. A move between drives removes the originals after a checked copy and
+    //    puts nothing in the trash.
+    let target = data.join("moved");
+    fs::create_dir_all(&target).unwrap();
+    let report = run(
+        &mut operations,
+        &Request::Move {
+            paths: vec![folder.clone()],
+            to: target.clone(),
+            scope: Scope::User,
+            target_scope: Scope::User,
+        },
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(!folder.exists());
+    assert!(target.join("Folder one/sub/b.bin").is_file());
+    assert_eq!(names_in(&trash.join("files")), ["a.txt"]);
+
+    // 7. No room on the main drive: a 10 TiB sparse file is refused, nothing
+    //    starts, and the plan says how much is needed.
+    let huge = drive.join("huge.img");
+    fs::File::create(&huge).unwrap().set_len(10 << 40).unwrap();
+    let small = drive.join("small.txt");
+    write(&small, "small");
+    let request = Request::Trash {
+        paths: vec![huge.clone(), small.clone()],
+        scope: Scope::User,
+    };
+    let plan = operations.plan(&request);
+    let room = plan.trash_room().expect("no room").clone();
+    assert_eq!(room.paths, vec![huge.clone(), small.clone()]);
+    assert_eq!(room.needed, (10 << 40) + 5);
+    assert!(
+        plan.steps()
+            .iter()
+            .all(|step| step.conflict == Some(Conflict::NoRoomInTrash))
+    );
+    let report = operations
+        .execute(
+            &plan,
+            &Decisions::from_plan(&plan),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(!report.all_succeeded());
+    assert!(huge.exists() && small.exists());
+    assert_eq!(names_in(&trash.join("files")), ["a.txt"]);
+
+    // 8. Delete Permanently, the UI's answer to it, removes a whole folder.
+    let gone = drive.join("gone");
+    make_tree(&gone);
+    let report = run(
+        &mut operations,
+        &Request::DeletePermanent {
+            paths: vec![huge.clone(), gone.clone()],
+            scope: Scope::User,
+        },
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(!huge.exists() && !gone.exists());
 }

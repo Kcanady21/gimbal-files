@@ -425,6 +425,72 @@ impl FileOps {
                         );
                         process.fileop_empty_confirmation(window, id, plan.clone());
                     }
+                } else if let Some(room) = plan.trash_room().cloned()
+                    && self
+                        .current
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|current| current.authorization.is_none())
+                {
+                    // P2bm: the Trash on the main drive hasn't room for the
+                    // items from other drives. Only the person at the window
+                    // may choose Delete Permanently; agent and CLI jobs run
+                    // on and get the refusal.
+                    crate::log!(
+                        "fileops",
+                        "no room in the Trash for job {id}: needs {}, {} free",
+                        room.needed,
+                        room.free
+                    );
+                    if let Some(current) = self.current.borrow_mut().as_mut() {
+                        current.answering = true;
+                    }
+                    let others: Vec<PathBuf> = plan
+                        .steps()
+                        .iter()
+                        .filter(|step| step.conflict.is_none())
+                        .filter_map(|step| step.source.clone())
+                        .collect();
+                    let scope = plan.scope();
+                    let fileops = self.clone();
+                    let answer_room = room.clone();
+                    let done: Rc<dyn Fn(bool)> = Rc::new(move |delete| {
+                        fileops.answer(id, Decisions::cancel_all());
+                        if !delete {
+                            crate::log!("fileops", "no room in the Trash: job {id} cancelled");
+                            return;
+                        }
+                        crate::log!(
+                            "fileops",
+                            "permanent delete (no room in the Trash) after job {id}: {} item(s), {} bytes",
+                            answer_room.paths.len(),
+                            answer_room.needed
+                        );
+                        fileops.submit(
+                            window,
+                            Request::DeletePermanent {
+                                paths: answer_room.paths.clone(),
+                                scope,
+                            },
+                            false,
+                            None,
+                        );
+                        if !others.is_empty() {
+                            fileops.submit(
+                                window,
+                                Request::Trash {
+                                    paths: others.clone(),
+                                    scope,
+                                },
+                                false,
+                                None,
+                            );
+                        }
+                    });
+                    match self.process.borrow().upgrade() {
+                        Some(process) => process.fileop_no_room(window, id, &room, done),
+                        None => done(false),
+                    }
                 } else if conflicts == 0 {
                     self.answer(id, Decisions::from_plan(&plan));
                 } else if let Some(process) = self.process.borrow().upgrade() {

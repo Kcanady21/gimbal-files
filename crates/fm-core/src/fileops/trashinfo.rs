@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Reading freedesktop.org trash `*.trashinfo` files.
+//! Reading and writing freedesktop.org trash `*.trashinfo` files.
 //!
 //! The format is defined by the [Trash Specification 1.0], section 6,
 //! "Contents of a trash directory": a `[Trash Info]` header, a `Path` key
@@ -11,7 +11,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// One parsed `.trashinfo` file.
@@ -102,6 +102,56 @@ pub fn resolve_original(trash_dir: &Path, home_trash: &Path, path: &Path) -> Pat
         trash_dir.parent()
     };
     topdir.map_or_else(|| path.to_path_buf(), |topdir| topdir.join(path))
+}
+
+/// The text of a home-trash `.trashinfo` file (P2bm): `Path` absolute and
+/// percent-encoded, `DeletionDate` in local time. `parse` reads it back.
+pub fn format(original: &Path, date: &DeletionDate) -> String {
+    format!(
+        "[Trash Info]\nPath={}\nDeletionDate={:04}-{:02}-{:02}T{:02}:{:02}:{:02}\n",
+        percent_encode(original),
+        date.year,
+        date.month,
+        date.day,
+        date.hour,
+        date.minute,
+        date.second
+    )
+}
+
+/// Percent-encode a path for a `Path` key, byte by byte, so a non-UTF-8
+/// name survives. RFC 2396's unreserved characters and `/` stay as they are,
+/// as GLib's `g_uri_escape_string(path, "/", FALSE)` leaves them.
+pub fn percent_encode(path: &Path) -> String {
+    let mut out = String::new();
+    for &byte in path.as_os_str().as_bytes() {
+        let plain = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'!' | b'*' | b'\'' | b'(' | b')' | b'/'
+            );
+        if plain {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+impl DeletionDate {
+    /// Now, in local time.
+    pub fn now() -> Option<Self> {
+        let now = glib::DateTime::now_local().ok()?;
+        Some(Self {
+            year: now.year(),
+            month: u32::try_from(now.month()).ok()?,
+            day: u32::try_from(now.day_of_month()).ok()?,
+            hour: u32::try_from(now.hour()).ok()?,
+            minute: u32::try_from(now.minute()).ok()?,
+            second: u32::try_from(now.second()).ok()?,
+        })
+    }
 }
 
 /// Parse one `.trashinfo` file.

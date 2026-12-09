@@ -6,7 +6,9 @@
 //! `~/.local/share/Trash`. Each parent test therefore re-runs this test binary
 //! as a child with `XDG_DATA_HOME` pointed inside
 //! `~/.cache/gimbal-tests/p2f-<pid>-<n>/data`, so the child's scratch files and
-//! its trash are both on the home filesystem. The parent checks the outcome,
+//! its trash are on one filesystem. (On Gimbal OS `~/.cache` is its own btrfs
+//! subvolume; since P2bm such items go to the home trash by Gimbal's own
+//! route, not GIO's.) The parent checks the outcome,
 //! compares Kyle's real trash before and after, and removes the whole scratch
 //! folder.
 
@@ -142,14 +144,16 @@ fn new_folder_undo_trashes_only_an_empty_folder() {
     parent("new-folder", "child_new_folder_undo");
 }
 
+/// Kyle, Dec 9 (P2bm): a move between drives removes its originals after a
+/// checked copy; it no longer trashes them.
 #[test]
-fn a_cross_filesystem_folder_move_trashes_its_source() {
+fn a_cross_filesystem_folder_move_removes_its_source_after_a_checked_copy() {
     parent("cross-fs", "child_cross_filesystem_move");
 }
 
 #[test]
-fn an_untrashable_source_keeps_both_copies() {
-    parent("untrashable", "child_untrashable_source");
+fn an_unremovable_source_keeps_both_copies() {
+    parent("unremovable", "child_unremovable_source");
 }
 
 // ---------------------------------------------------------------------------
@@ -452,18 +456,27 @@ fn child_cross_filesystem_move() {
     assert!(!tree.exists(), "the source folder is gone");
     assert_eq!(
         trash_count(),
-        1,
-        "the source folder was trashed, not deleted"
+        0,
+        "the source folder was removed after the checked copy, not trashed"
     );
     assert_eq!(operations.undo_len(), 1);
+
+    // Undo moves it back the same way.
+    let undo = operations.plan(&Request::Undo);
+    let report = execute(&mut operations, &undo, &Decisions::new(Vec::new()));
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(fs::read_to_string(tree.join("sub/b.txt")).unwrap(), "b");
+    assert!(!moved.exists());
+    assert_eq!(trash_count(), 0);
 }
 
 #[test]
-#[ignore = "runs only as a child of an_untrashable_source_keeps_both_copies"]
-fn child_untrashable_source() {
-    // A folder moved from /tmp (which GIO refuses to trash) to the home
-    // filesystem: the copy succeeds, trashing the source fails, and neither
-    // copy may be deleted (Claude's P2f review fix).
+#[ignore = "runs only as a child of an_unremovable_source_keeps_both_copies"]
+fn child_unremovable_source() {
+    // A folder moved from /tmp (another filesystem) to the home filesystem
+    // whose files can't be removed (a read-only folder): the copy succeeds,
+    // the checked removal fails, and both copies stay. Nothing is trashed.
+    use std::os::unix::fs::PermissionsExt;
     let scratch = scratch();
     let source_root =
         PathBuf::from(std::env::var_os(DEST_ENV).expect("the parent sets the /tmp folder"));
@@ -476,6 +489,7 @@ fn child_untrashable_source() {
     let tree = source_root.join("tree");
     fs::create_dir_all(&tree).unwrap();
     write(&tree.join("a.txt"), "a");
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o555)).unwrap();
 
     let mut operations = FileOperations::new();
     let plan = operations.plan(&Request::Move {
@@ -485,14 +499,15 @@ fn child_untrashable_source() {
         to: scratch.clone(),
     });
     let report = execute(&mut operations, &plan, &Decisions::new(Vec::new()));
-    print_lines("untrashable source report", &report.lines());
+    print_lines("unremovable source report", &report.lines());
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert!(!report.all_succeeded());
     assert!(
         report
             .lines()
             .iter()
-            .any(|line| line.contains("both copies remain")),
+            .any(|line| line.contains("part of the original couldn't be removed")),
         "{:?}",
         report.lines()
     );

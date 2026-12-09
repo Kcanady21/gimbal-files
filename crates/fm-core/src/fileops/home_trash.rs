@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One Trash, on the main drive (P2bm; Kyle, Dec 9, 2026).
+//!
+//! Delete on any local drive puts the item in the home trash,
+//! `$XDG_DATA_HOME/Trash`, never in a drive's own `.Trash-<uid>`: that kept a
+//! second drive full after a delete (P2bl's Dec 8 log). An item on the home
+//! trash's filesystem still goes through GIO's `trash()`, a rename. An item on
+//! any other local filesystem is copied into the home trash and then removed
+//! from its drive, after the copy is checked. The Trash Specification 1.0
+//! allows the home trash for any file; its `Path` is then absolute.
+//!
+//! The same checked removal ends a move between drives (Kyle, Dec 9: the
+//! originals are removed after a checked copy, no longer trashed) and a
+//! restore or undo that copies an item back to another drive.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use gio::prelude::*;
+
+use super::{Reporter, copy_tree, log_event, trashinfo};
+use crate::admin::Scope;
+
+/// The longest file name, in bytes. The `.trashinfo` name adds ten.
+const MAX_NAME_BYTES: usize = 255;
+const INFO_SUFFIX: &str = ".trashinfo";
+
+/// The home trash.
+pub(super) fn home_trash() -> PathBuf {
+    glib::user_data_dir().join("Trash")
+}
+
+/// The device of `path`, or of its nearest existing ancestor.
+pub(super) fn device_near(path: &Path) -> Option<u64> {
+    path.ancestors()
+        .find_map(|ancestor| fs::metadata(ancestor).ok())
+        .map(|metadata| metadata.dev())
+}
+
+/// Where Delete puts an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Route {
+    /// GIO's `trash()`: the home trash by a rename, an administrator
+    /// location's rules, or a network location's own.
+    Gio,
+    /// Copied into the home trash, then removed from its drive.
+    Home,
+}
+
+/// The rule, with the facts looked up. GIO's `trash()` uses the home trash
+/// only for an item on the home folder's filesystem (`glocalfile.c`
+/// compares with `$HOME`'s device), and only a rename gets it there. So the
+/// user's own items go through GIO only when they share a filesystem with
+/// both the home folder and the home trash; every other one is copied into
+/// the home trash. On Gimbal OS that includes `~/.cache`, its own btrfs
+/// subvolume, where GIO refused with "Trashing on system internal mounts is
+/// not supported". A GVfs network location (its FUSE folder) is left to GIO.
+pub(super) fn route_for(
+    scope: Scope,
+    item_device: Option<u64>,
+    home_device: Option<u64>,
+    trash_device: Option<u64>,
+    network: bool,
+) -> Route {
+    match (scope, item_device) {
+        (Scope::User, Some(item))
+            if !network && (Some(item) != home_device || Some(item) != trash_device) =>
+        {
+            Route::Home
+        }
+        _ => Route::Gio,
+    }
+}
+
+/// Where Delete puts `path`.
+pub(super) fn route(path: &Path, scope: Scope) -> Route {
+    if scope != Scope::User {
+        return Route::Gio;
+    }
+    let item = fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| metadata.dev());
+    let network = path.starts_with(glib::user_runtime_dir().join("gvfs"));
+    route_for(
+        scope,
+        item,
+        device_near(&glib::home_dir()),
+        device_near(&home_trash()),
+        network,
+    )
+}
+
+/// Put `path` in the home trash by a copy (or a rename, when the filesystem
+/// allows one after all) and return its `files/` entry. A failure or a
+/// cancel before the original is removed leaves the original untouched and
+/// nothing of it in the trash.
+pub(super) fn trash_to_home(
+    path: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<PathBuf, String> {
+    let item = fs::symlink_metadata(path).map_err(|error| format!("it can't be read: {error}"))?;
+    if item.is_dir() && path.parent().and_then(device_near) != Some(item.dev()) {
+        return Err("it's the top folder of a drive, so it can't go to the Trash".to_string());
+    }
+
+    let trash = home_trash();
+    make_trash_folders(&trash)?;
+    let (name, info) = reserve(&trash, path)?;
+    let entry = trash.join("files").join(&name);
+
+    match fs::rename(path, &entry) {
+        Ok(()) => return Ok(entry),
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {}
+        Err(error) => {
+            let _ = fs::remove_file(&info);
+            return Err(format!("it couldn't be moved to the Trash: {error}"));
+        }
+    }
+
+    log_event(&format!(
+        "trash: copying {} to the Trash on the main drive",
+        path.display()
+    ));
+    let copied = copy_tree(
+        path,
+        &entry,
+        reporter,
+        Scope::User,
+        Scope::User,
+        cancellable,
+    )
+    .and_then(|()| match is_cancelled(cancellable) {
+        true => Err("cancelled".to_string()),
+        false => Ok(()),
+    });
+    if let Err(error) = copied {
+        discard(&entry, &info);
+        log_event(&format!(
+            "trash: copy of {} stopped, the original is untouched: {error}",
+            path.display()
+        ));
+        return Err(if is_cancelled(cancellable) {
+            "cancelled; it was left where it was".to_string()
+        } else {
+            format!("it couldn't be copied to the Trash, so it was left where it was: {error}")
+        });
+    }
+
+    match remove_after_copy(path, &entry) {
+        Ok(()) => Ok(entry),
+        Err(Removal::Mismatch(why)) => {
+            discard(&entry, &info);
+            Err(format!(
+                "the copy in the Trash didn't match it ({why}), so it was left where it was"
+            ))
+        }
+        Err(Removal::Partial(why)) => Err(format!(
+            "it was copied to the Trash, but part of it couldn't be removed from its drive: {why}"
+        )),
+    }
+}
+
+fn is_cancelled(cancellable: Option<&gio::Cancellable>) -> bool {
+    cancellable.is_some_and(|cancellable| cancellable.is_cancelled())
+}
+
+/// `Trash`, `Trash/files` and `Trash/info`, private to the user.
+fn make_trash_folders(trash: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    for folder in [trash.join("files"), trash.join("info")] {
+        builder
+            .create(&folder)
+            .map_err(|error| format!("the Trash folder can't be made: {error}"))?;
+    }
+    Ok(())
+}
+
+/// The name an item gets in the trash: its own, then `name.2`, `name.3`…
+pub(super) fn candidate_name(name: &std::ffi::OsStr, number: usize) -> OsString {
+    let mut candidate = name.to_os_string();
+    if number > 1 {
+        candidate.push(format!(".{number}"));
+    }
+    candidate
+}
+
+/// Reserve a name by creating its `.trashinfo` with `O_EXCL`, as the
+/// specification asks: the info file is the reservation.
+fn reserve(trash: &Path, original: &Path) -> Result<(OsString, PathBuf), String> {
+    let name = original
+        .file_name()
+        .ok_or_else(|| "it has no name".to_string())?;
+    let date =
+        trashinfo::DeletionDate::now().ok_or_else(|| "the local time can't be read".to_string())?;
+    let text = trashinfo::format(original, &date);
+
+    for number in 1..=10_000 {
+        let candidate = candidate_name(name, number);
+        if candidate.len() + INFO_SUFFIX.len() > MAX_NAME_BYTES {
+            return Err("its name is too long for the Trash".to_string());
+        }
+        if fs::symlink_metadata(trash.join("files").join(&candidate)).is_ok() {
+            continue;
+        }
+        let mut info_name = candidate.clone();
+        info_name.push(INFO_SUFFIX);
+        let info = trash.join("info").join(info_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&info)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(text.as_bytes()) {
+                    let _ = fs::remove_file(&info);
+                    return Err(format!("the Trash's record can't be written: {error}"));
+                }
+                return Ok((candidate, info));
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("the Trash's record can't be written: {error}")),
+        }
+    }
+    Err("the Trash has too many items with this name".to_string())
+}
+
+/// Remove Gimbal's own partial copy in the trash and its record.
+fn discard(entry: &Path, info: &Path) {
+    if let Err(error) = remove_tree(entry)
+        && error.kind() != ErrorKind::NotFound
+    {
+        log_event(&format!(
+            "trash: the partial copy {} couldn't be removed: {error}",
+            entry.display()
+        ));
+    }
+    let _ = fs::remove_file(info);
+}
+
+/// Why a checked removal didn't remove everything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Removal {
+    /// The copy differs from the source; nothing was removed.
+    Mismatch(String),
+    /// The copy matched, but removing the source stopped part way.
+    Partial(String),
+}
+
+/// Remove `src` after a copy to `dst`, only when every entry of `src` is in
+/// `dst` with the same kind, regular files with the same size and symlinks
+/// with the same target. This is the one place outside the Trash page's
+/// commands, and Delete Permanently after the no-room question, where a
+/// user's file is removed: a move's originals, a trashed item's original
+/// after its copy into the home trash, and a trash entry after its copy back.
+pub(super) fn remove_after_copy(src: &Path, dst: &Path) -> Result<(), Removal> {
+    same_tree(src, dst).map_err(Removal::Mismatch)?;
+    remove_tree(src).map_err(|error| Removal::Partial(error.to_string()))
+}
+
+/// Whether `dst` holds everything `src` does (see `remove_after_copy`).
+pub(super) fn same_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    let shown = || dst.display().to_string();
+    let source = fs::symlink_metadata(src)
+        .map_err(|error| format!("{} can't be read: {error}", src.display()))?;
+    let Ok(copy) = fs::symlink_metadata(dst) else {
+        return Err(format!("{} is missing from the copy", shown()));
+    };
+    let (kind, copy_kind) = (source.file_type(), copy.file_type());
+
+    if kind.is_symlink() {
+        if !copy_kind.is_symlink() || fs::read_link(src).ok() != fs::read_link(dst).ok() {
+            return Err(format!("{} isn't the same link", shown()));
+        }
+    } else if kind.is_dir() {
+        if !copy_kind.is_dir() || copy_kind.is_symlink() {
+            return Err(format!("{} isn't a folder", shown()));
+        }
+        let entries = fs::read_dir(src)
+            .map_err(|error| format!("{} can't be read: {error}", src.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("{} can't be read: {error}", src.display()))?;
+            let name = entry.file_name();
+            same_tree(&src.join(&name), &dst.join(&name))?;
+        }
+    } else if kind.is_file() {
+        if !copy_kind.is_file() || copy_kind.is_symlink() {
+            return Err(format!("{} isn't a file", shown()));
+        }
+        if source.len() != copy.len() {
+            return Err(format!(
+                "{} has {} bytes, the original {}",
+                shown(),
+                copy.len(),
+                source.len()
+            ));
+        }
+    } else if source.mode() & 0o170_000 != copy.mode() & 0o170_000 {
+        return Err(format!("{} isn't the same kind of file", shown()));
+    }
+    Ok(())
+}
+
+/// Remove a file, a symlink (never what it points to) or a folder tree.
+pub(super) fn remove_tree(path: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-p2bm-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_route_copies_only_the_users_items_on_another_filesystem() {
+        let (one, two) = (Some(1), Some(2));
+        // Home folder, trash and item on one filesystem: GIO's rename.
+        assert_eq!(route_for(Scope::User, one, one, one, false), Route::Gio);
+        // Another drive.
+        assert_eq!(route_for(Scope::User, two, one, one, false), Route::Home);
+        // ~/.cache on Gimbal OS: its own subvolume, the trash isn't.
+        assert_eq!(route_for(Scope::User, two, one, two, false), Route::Home);
+        // A trash on another filesystem than the home folder.
+        assert_eq!(route_for(Scope::User, one, one, two, false), Route::Home);
+        assert_eq!(route_for(Scope::Admin, two, one, one, false), Route::Gio);
+        assert_eq!(route_for(Scope::User, two, one, one, true), Route::Gio);
+        assert_eq!(route_for(Scope::User, None, one, one, false), Route::Gio);
+    }
+
+    #[test]
+    fn trash_names_count_up() {
+        let name = std::ffi::OsStr::new("report.pdf");
+        assert_eq!(candidate_name(name, 1), "report.pdf");
+        assert_eq!(candidate_name(name, 2), "report.pdf.2");
+        assert_eq!(candidate_name(name, 3), "report.pdf.3");
+    }
+
+    #[test]
+    fn a_checked_removal_removes_only_an_identical_copy() {
+        let dir = scratch("checked");
+        let make = |root: &Path| {
+            fs::create_dir_all(root.join("sub")).unwrap();
+            fs::write(root.join("a.txt"), b"hello").unwrap();
+            fs::write(root.join("sub/b.bin"), vec![7u8; 4096]).unwrap();
+            symlink("a.txt", root.join("link")).unwrap();
+        };
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        make(&src);
+        make(&dst);
+        assert_eq!(remove_after_copy(&src, &dst), Ok(()));
+        assert!(!src.exists() && dst.join("sub/b.bin").is_file());
+
+        // A size mismatch, a missing entry, a kind change and a link change
+        // each remove nothing.
+        type Spoil = fn(&Path);
+        let spoils: [(Spoil, &str); 4] = [
+            (|d| fs::write(d.join("a.txt"), b"hell").unwrap(), "bytes"),
+            (|d| fs::remove_file(d.join("sub/b.bin")).unwrap(), "missing"),
+            (
+                |d| {
+                    fs::remove_file(d.join("a.txt")).unwrap();
+                    fs::create_dir(d.join("a.txt")).unwrap();
+                },
+                "isn't a file",
+            ),
+            (
+                |d| {
+                    fs::remove_file(d.join("link")).unwrap();
+                    symlink("sub", d.join("link")).unwrap();
+                },
+                "same link",
+            ),
+        ];
+        for (spoil, word) in spoils {
+            let (src, dst) = (dir.join("src2"), dir.join("dst2"));
+            let _ = fs::remove_dir_all(&src);
+            let _ = fs::remove_dir_all(&dst);
+            make(&src);
+            make(&dst);
+            spoil(&dst);
+            match remove_after_copy(&src, &dst) {
+                Err(Removal::Mismatch(why)) => assert!(why.contains(word), "{word}: {why}"),
+                other => panic!("{word}: {other:?}"),
+            }
+            assert!(src.join("sub/b.bin").is_file(), "{word}: the source stays");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_link_is_removed_never_its_target() {
+        let dir = scratch("link");
+        fs::create_dir(dir.join("target")).unwrap();
+        fs::write(dir.join("target/keep.txt"), b"keep").unwrap();
+        symlink(dir.join("target"), dir.join("link")).unwrap();
+        remove_tree(&dir.join("link")).unwrap();
+        assert!(dir.join("target/keep.txt").is_file());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

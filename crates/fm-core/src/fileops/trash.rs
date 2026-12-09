@@ -731,6 +731,13 @@ pub trait TrashBackend: Send {
         }
     }
 
+    /// The trashed item's own local path (`standard::target-uri`), when the
+    /// backend can name one. A restore to another drive copies from it
+    /// (P2bm). The default names none, so the backend's `restore` runs.
+    fn local_path(&self, _item: &TrashIdentity) -> Option<PathBuf> {
+        None
+    }
+
     /// Move one trashed item back to its parent. The caller has checked the
     /// parent and decided any target conflict. A failure leaves the source.
     fn restore(
@@ -834,6 +841,20 @@ impl GioTrash {
 }
 
 impl TrashBackend for GioTrash {
+    fn local_path(&self, item: &TrashIdentity) -> Option<PathBuf> {
+        let info = item
+            .uri()
+            .file()
+            .query_info(
+                gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI.as_str(),
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let uri = info.attribute_string(gio::FILE_ATTRIBUTE_STANDARD_TARGET_URI.as_str())?;
+        gio::File::for_uri(&uri).path()
+    }
+
     fn list(&self) -> Result<Vec<TrashItem>, TrashError> {
         let root = Self::root();
         let enumerator = root

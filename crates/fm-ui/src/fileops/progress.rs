@@ -202,7 +202,11 @@ pub fn summary(request: &Request, report: &Report) -> String {
 
     match request {
         Request::Trash { .. } => {
-            if counts.not_done() == 0 {
+            if counts.done == 0 && report.cancelled && counts.cancelled == total {
+                // Also the no-room question's answer (P2bm): Cancel, or
+                // Delete Permanently, which runs as its own job.
+                "Nothing was moved to the trash".to_string()
+            } else if counts.not_done() == 0 {
                 format!("Moved {} to the trash", items(counts.done))
             } else {
                 format!(
