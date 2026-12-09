@@ -148,3 +148,12 @@ now land in the main Trash.
 - `../gimbal-files-prompts/phase2/P2bl-full-drive-and-stopped-copies.md`: its Replace sentence
   and decision 3 (a replaced target counts as freeing nothing) are out of date on another drive.
   P2bm's section 6 says what to change.
+
+## Released
+
+Dec 9 as Gimbal Files 0.2.1 (`cd53b05`, tag `v0.2.1`; Kyle: "Release both"),
+in gimbal-nix main=stable=`4c22e59` with Gimbal Manager 0.39.1. The flake
+build is `/nix/store/b9fqdhml…-gimbal-files-0.2.1`. `scripts/release.sh`
+(the signed tarball and `.deb` for the README's install steps) is Kyle's to
+run. The README already says 0.2.1, so those steps point at files that
+don't exist until he runs it.
