@@ -90,3 +90,7 @@ private session bus and scratch XDG folders, as P2bm's.
 - No Open Trash button on the full-drive summary, and no bytes in it.
 - Free-space checks for extract and compress (their size isn't known in advance; the brief left
   them out).
+
+## Released
+
+Dec 9 in Gimbal Files 0.2.2 with P2bn (see P2bn.md's Released).

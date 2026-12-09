@@ -5,6 +5,15 @@ owns it and approves every change. Agents write most of the code from briefs. Cl
 return, runs the live checks and commits. The plan is `Rust File Manager Plan for Claude Code.md`
 in this folder. Read its Phase 2 section and the brief you were given before writing code.
 
+## Focus (Kyle, Dec 9, 2026)
+
+For the foreseeable future, Gimbal Files targets **Gimbal OS and NixOS only**:
+the flake (`flake.nix`, tagged releases pinned by gimbal-nix). Don't build,
+test or publish the Ubuntu side (the apt repository on `gh-pages`,
+`scripts/build-deb.sh`, `scripts/release.sh`'s tarball and `.deb`, the apt
+update checks), and briefs shouldn't ask for it. The README says the apt
+package and the tarball stay at 0.2.0.
+
 ## Layout
 
 ```

@@ -179,3 +179,11 @@ Broadway's own problems, not the app's.
 
 **Not checked live:** a real power cut (the kills take the same code path; Kyle can try one with a
 USB stick if he wants), and Noctalia's power menu while the inhibitor is held.
+
+## Released
+
+Dec 9 as Gimbal Files 0.2.2 (`8f81b3f`, tag `v0.2.2`; Kyle: "Go ahead and release Gimbal Files
+0.2.2"), with P2bl. gimbal-nix main=stable=`0047d11`. Kyle's system built with it without
+switching (`gimbal-files-0.2.2` at `lzpy6wyz…`). No signed tarball or `.deb`: from this
+release on, Gimbal Files is Gimbal OS / NixOS only (Kyle, Dec 9; CLAUDE.md's Focus). The cache
+wasn't published (the signing key isn't on the new install).
