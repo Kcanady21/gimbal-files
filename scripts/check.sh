@@ -23,7 +23,10 @@ step() {
 
 step "cargo fmt --all --check" cargo fmt --all --check
 step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings
-step "cargo test --workspace" cargo test --workspace
+# The UI regressions open real windows; run them on a private display so they
+# never appear on the desktop or take its focus (scripts/headless.sh; Kyle,
+# Dec 9, 2026: a dozen test windows took over his desktop).
+step "cargo test --workspace" "${script_dir}/headless.sh" cargo test --workspace
 step "cargo build --workspace --release" cargo build --workspace --release
 step "cargo deny check" cargo deny check
 
