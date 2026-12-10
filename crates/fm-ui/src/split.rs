@@ -4,12 +4,13 @@
 //! The column rules (which tab sits where, the rebalance, the drops) live in
 //! `fm-core` (P2d). This module is the pixel side, ported from the spike's
 //! `look-body/split.rs` after P1m-r9: the frame, the slot layout, the pinned
-//! short column, the stuck tile, the pill layout, the drop hit test and line,
-//! the border hit test, and the drag preview. Every tile owns one P2i folder
-//! view, kept for as long as the tile is shown.
+//! short column, the stuck tile, the drop hit test and line, the border hit
+//! test, and the drag preview. Every tile owns one P2i folder view, kept for
+//! as long as the tile is shown.
 //!
-//! Widgets that move as one (a tile and its pill) are placed by one function
-//! from one rect, so a slide can never move one without the other.
+//! Each tile is one outlined frame with its title bar inside its top edge,
+//! a rule, then the grid (P2bo, Gimbal Text's M2c3/M2u pane bar). The bar is
+//! part of the frame, so a slide always moves both together.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -98,53 +99,24 @@ impl LayoutState {
     }
 }
 
-/// The narrowest a column may be dragged: one grid column wide. A tile can be
-/// narrower than its `PILL_W` pill: the pill loses its 270 px minimum below
-/// that width and its label ellipsizes, and the tile's content sits in a
-/// clipping scroller, so nothing draws over the gutter.
+/// The narrowest a column may be dragged: one grid column wide. The tile's
+/// title ellipsizes, and its content sits in a clipping scroller, so nothing
+/// draws over the gutter.
 pub fn min_column_width(scale: f64) -> i32 {
     scaled(CELL_W, scale)
 }
 
-/// Whether a tab pill at `tile_w` is wide enough for the design's `PILL_W`.
-pub fn pill_is_wide(tile_w: i32, scale: f64) -> bool {
-    tile_w >= scaled(PILL_W, scale)
+/// The part of a tile that isn't grid: its title bar, the rule under it and
+/// the frame's top and bottom borders.
+pub fn tile_chrome(scale: f64) -> i32 {
+    tile_bar_height(scale) + 3 * scaled(LINE_THIN, scale)
 }
 
-/// The label's natural-width cap in characters for a tile `tile_w` wide.
-pub fn pill_label_chars(tile_w: i32, scale: f64) -> i32 {
-    let overhead = pill_overhead(scale);
-    let char_w = pill_char_width(scale);
-    ((tile_w - overhead).max(0) / char_w).max(1)
-}
-
-fn pill_overhead(scale: f64) -> i32 {
-    2 * scaled(GAP_M, scale)
-        + 2 * scaled(LINE_MID, scale)
-        + scaled(ICON_TAB_CLOSE, scale)
-        + scaled(GAP_M, scale)
-}
-
-fn pill_char_width(scale: f64) -> i32 {
-    (scaled(TEXT_CONTROL, scale) * 3 / 5).max(1)
-}
-
-/// The width the pill actually takes in a tile `tile_w` wide.
-pub fn pill_width(tile_w: i32, scale: f64) -> i32 {
-    if tile_w <= 0 {
-        return 0;
-    }
-    if pill_is_wide(tile_w, scale) {
-        scaled(PILL_W, scale).min(tile_w)
-    } else {
-        (pill_overhead(scale) + 6 * pill_char_width(scale)).min(tile_w)
-    }
-}
-
-/// The shortest a tile's slot may be dragged: its pill, the pill's gap and
-/// one grid row of content.
+/// The shortest a tile's slot may be dragged: its title bar, the rule, the
+/// frame's borders and one grid row of content (P2bo; was the pill band plus
+/// one row).
 pub fn min_slot_height(scale: f64) -> i32 {
-    scaled(CONTROL_H + GAP_S + CELL_H, scale)
+    tile_chrome(scale) + scaled(CELL_H, scale)
 }
 
 /// The half-visible-height floor that a default layout applies beyond four
@@ -272,7 +244,7 @@ pub fn layout(
     let (left_w, right_w) = column_widths(&f, f64::from(width_permille) / 1000.0, counts, scale);
     let gap = f.gutter;
     let half = half_floor(total, &f);
-    let pill = scaled(CONTROL_H, scale) + scaled(GAP_S, scale);
+    let chrome = tile_chrome(scale);
     [0, 1].map(|column| {
         let n = counts[column];
         if n == 0 {
@@ -286,14 +258,14 @@ pub fn layout(
         let mut shown: Vec<i32> = match &heights[column] {
             Heights::Default => {
                 let avail = (f.inner_h - (n as i32 - 1) * gap).max(1);
-                vec![(avail / n as i32).max(pill + 1).max(half); n]
+                vec![(avail / n as i32).max(chrome + 1).max(half); n]
             }
             Heights::Hand(v) => {
                 let default = default_heights(n, f.inner_h, gap, half, scale);
                 (0..n)
                     .map(|row| {
                         let design = v.get(row).copied().unwrap_or(default[row]);
-                        scaled(design as f64, scale).max(pill + 1).max(1)
+                        scaled(design as f64, scale).max(chrome + 1).max(1)
                     })
                     .collect()
             }
@@ -345,141 +317,75 @@ pub fn offset_slots(slots: &mut [Vec<Rect>; 2], view_h: i32, scale: f64, scroll:
     }
 }
 
-/// The tile's frame inside its slot: the slot minus the pill band above it.
-pub fn frame_rect(slot: Rect, scale: f64) -> Rect {
-    let band = scaled(CONTROL_H, scale) + scaled(GAP_S, scale);
-    Rect {
-        x: slot.x,
-        y: slot.y + band,
-        w: slot.w,
-        h: (slot.h - band).max(0),
-    }
-}
-
-/// The grid scroller's size inside a tile: the frame's content box.
+/// The grid scroller's size inside a tile: the frame's content box under the
+/// title bar and its rule.
 pub fn grid_size(slot: Rect, scale: f64) -> (i32, i32) {
     let thin = scaled(LINE_THIN, scale);
-    let band = scaled(CONTROL_H, scale) + scaled(GAP_S, scale);
     (
         (slot.w - 2 * thin).max(1),
-        (slot.h - band - 2 * thin).max(1),
+        (slot.h - tile_chrome(scale)).max(1),
     )
 }
 
-/// The shortest a stuck tile's frame may stay visible: one grid row.
+/// The shortest a stuck tile's frame may stay visible: the same as the
+/// shortest slot, so its bar, its rule and one grid row.
 pub fn min_frame_height(scale: f64) -> i32 {
-    scaled(CELL_H, scale).max(1)
+    min_slot_height(scale)
 }
 
 /// A tile's stuck geometry, in content coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stuck {
-    pub pill_y: i32,
+    /// The visible frame: the bar sits at its top.
     pub frame: Rect,
+    /// How far the frame's top moved down its slot; the grid moves up by
+    /// the same amount so its bottom stays put.
     pub content_offset: i32,
 }
 
-pub fn stuck_geometry(
-    slot: Rect,
-    frame: Rect,
-    scroll: i32,
-    visible_h: i32,
-    pill_h: i32,
-    minimum: i32,
-) -> Stuck {
-    let natural = slot.y - scroll;
-    let gap = frame.y - slot.y - pill_h;
-    let band = pill_h + gap;
-    let bottom = frame.y + frame.h - scroll;
-    let minimum = minimum.clamp(0, frame.h.max(0));
+/// Gimbal Text's M2c3 rule: when a tile's top scrolls above the view, its
+/// frame's top edge and title bar hold the view's top while its bottom keeps
+/// moving; once only `minimum` is left, the whole tile scrolls off.
+pub fn stuck_geometry(slot: Rect, scroll: i32, visible_h: i32, minimum: i32) -> Stuck {
     let not_stuck = Stuck {
-        pill_y: slot.y,
-        frame,
+        frame: slot,
         content_offset: 0,
     };
-    if natural >= 0 || frame.y - scroll >= visible_h {
+    if slot.y >= scroll || slot.y - scroll >= visible_h {
         return not_stuck;
     }
-    if bottom - band < minimum {
-        let d = band + minimum - bottom;
-        return Stuck {
-            pill_y: scroll - d,
-            frame: Rect {
-                x: frame.x,
-                y: frame.y + frame.h - minimum,
-                w: frame.w,
-                h: minimum,
-            },
-            content_offset: (frame.h - minimum).max(0),
-        };
-    }
+    let bottom = slot.y + slot.h;
+    let minimum = minimum.clamp(0, slot.h.max(0));
+    let top = if bottom - scroll < minimum {
+        bottom - minimum
+    } else {
+        scroll
+    };
     Stuck {
-        pill_y: scroll,
         frame: Rect {
-            x: frame.x,
-            y: scroll + band,
-            w: frame.w,
-            h: bottom - band,
-        },
-        content_offset: scroll - slot.y,
-    }
-}
-
-/// Where a tile's pill wrap sits and how its frame content is offset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PillLayout {
-    pub wrap: Rect,
-    pub frame_top: i32,
-    pub content_offset: i32,
-}
-
-pub fn pill_layout(slot: Rect, scroll: i32, visible_h: i32, scale: f64) -> PillLayout {
-    let pill_h = scaled(CONTROL_H, scale);
-    let band = pill_h + scaled(GAP_S, scale);
-    let stuck = stuck_geometry(
-        slot,
-        frame_rect(slot, scale),
-        scroll,
-        visible_h,
-        pill_h,
-        min_frame_height(scale),
-    );
-    PillLayout {
-        wrap: Rect {
             x: slot.x,
-            y: stuck.pill_y,
-            w: slot.w.max(1),
-            h: band.max(1),
+            y: top,
+            w: slot.w,
+            h: bottom - top,
         },
-        frame_top: stuck.frame.y - slot.y,
-        content_offset: stuck.content_offset,
+        content_offset: top - slot.y,
     }
 }
 
-/// The dragged tile's pill layout: its natural geometry.
-pub fn dragged_pill_layout(slot: Rect, scale: f64) -> PillLayout {
-    let band = scaled(CONTROL_H, scale) + scaled(GAP_S, scale);
-    PillLayout {
-        wrap: Rect {
-            x: slot.x,
-            y: slot.y,
-            w: slot.w.max(1),
-            h: band.max(1),
-        },
-        frame_top: band,
-        content_offset: 0,
-    }
+/// How far a tile's frame (and its bar) sits below its slot's top: 0 unless
+/// the tile is stuck.
+pub fn frame_top(slot: Rect, scroll: i32, visible_h: i32, scale: f64) -> i32 {
+    stuck_geometry(slot, scroll, visible_h, min_frame_height(scale)).content_offset
 }
 
-/// The pill's rect in content coordinates, at its stuck position.
-pub fn pill_content_rect(slot: Rect, scroll: i32, visible_h: i32, scale: f64) -> Rect {
-    let pill_h = scaled(CONTROL_H, scale);
-    let pw = pill_width(slot.w, scale);
+/// A tile's title bar in content coordinates, at its stuck position: the
+/// slot's full width, `tile_bar_height` tall.
+pub fn bar_rect(slot: Rect, scroll: i32, visible_h: i32, scale: f64) -> Rect {
     Rect {
-        x: slot.x + (slot.w - pw) / 2,
-        y: pill_layout(slot, scroll, visible_h, scale).wrap.y,
-        w: pw,
-        h: pill_h,
+        x: slot.x,
+        y: slot.y + frame_top(slot, scroll, visible_h, scale),
+        w: slot.w,
+        h: tile_bar_height(scale),
     }
 }
 
@@ -597,11 +503,8 @@ pub enum Border {
     Heights { column: usize, row: usize },
 }
 
-fn pill_zone(r: Rect, x: i32, y: i32, scroll: i32, visible_h: i32, scale: f64) -> bool {
-    pill_content_rect(r, scroll, visible_h, scale).contains(x, y)
-}
-
-/// The whole strip between two stacked tiles grabs, except on any drawn pill.
+/// The whole strip between two stacked tiles grabs: the gap down to the lower
+/// frame's top, which follows that frame when it is stuck.
 pub fn border_at(
     slots: &[Vec<Rect>; 2],
     x: i32,
@@ -624,14 +527,6 @@ pub fn border_at(
             return Some(Border::Columns);
         }
     }
-    if slots
-        .iter()
-        .flatten()
-        .any(|r| pill_zone(*r, x, y, scroll, visible_h, scale))
-    {
-        return None;
-    }
-    let pill_h = scaled(CONTROL_H, scale);
     let minimum = min_frame_height(scale);
     for (column, s) in slots.iter().enumerate() {
         if s.len() < 2 {
@@ -643,16 +538,7 @@ pub fn border_at(
         }
         for row in 1..s.len() {
             let top = s[row - 1].y + s[row - 1].h;
-            let next_frame_top = stuck_geometry(
-                s[row],
-                frame_rect(s[row], scale),
-                scroll,
-                visible_h,
-                pill_h,
-                minimum,
-            )
-            .frame
-            .y;
+            let next_frame_top = stuck_geometry(s[row], scroll, visible_h, minimum).frame.y;
             if y >= top && y < next_frame_top {
                 return Some(Border::Heights { column, row });
             }
@@ -738,8 +624,8 @@ fn layout_grid(
     layout(columns, heights, width_permille, view.w, view.h, view.scale)
 }
 
-/// The pill hit test: which tile's drawn pill holds the point.
-pub fn pill_at(
+/// The title-bar hit test: which tile's drawn bar holds the point.
+pub fn bar_at(
     order: &[TabId],
     rects: &[Rect],
     x: i32,
@@ -750,8 +636,7 @@ pub fn pill_at(
 ) -> Option<TabId> {
     rects
         .iter()
-        .enumerate()
-        .position(|(_, r)| pill_content_rect(*r, scroll, visible_h, scale).contains(x, y))
+        .position(|r| bar_rect(*r, scroll, visible_h, scale).contains(x, y))
         .and_then(|index| order.get(index).copied())
 }
 
@@ -762,18 +647,6 @@ pub fn tile_at(order: &[TabId], rects: &[Rect], x: i32, y: i32) -> Option<TabId>
         .iter()
         .position(|r| r.contains(x, y))
         .and_then(|index| order.get(index).copied())
-}
-
-/// Whether a press at (x, y) inside a `tile_w`-wide tile landed on its pill.
-#[cfg(test)]
-pub fn press_on_pill(x: f64, y: f64, tile_w: i32, pill_top: i32, scale: f64) -> bool {
-    if tile_w <= 0 {
-        return false;
-    }
-    let pw = pill_width(tile_w, scale);
-    let px = (tile_w - pw) / 2;
-    let ph = scaled(CONTROL_H, scale);
-    x >= px as f64 && x < (px + pw) as f64 && y >= pill_top as f64 && y < (pill_top + ph) as f64
 }
 
 // ---------------------------------------------------------------------------
@@ -787,7 +660,7 @@ struct Slot {
     slide: Option<adw::TimedAnimation>,
 }
 
-/// One drawn tile or pill: its tab, its Fixed position and its size.
+/// One drawn tile: its tab, its Fixed position and its size.
 type VisualState = (TabId, (f64, f64), (i32, i32));
 
 type DisplayedFolder = Rc<RefCell<Option<PathBuf>>>;
@@ -798,8 +671,9 @@ struct Tile {
     frame: gtk::Box,
     grid_plane: gtk::Fixed,
     grid: gtk::ScrolledWindow,
-    pill: gtk::Box,
-    pill_wrap: gtk::ScrolledWindow,
+    /// The title bar inside the frame's top edge (P2bo).
+    bar: gtk::CenterBox,
+    title: gtk::Label,
     view: Rc<FolderView>,
     /// Shared, so `sync_folder` writes the tile's own cell: a cloned
     /// `RefCell` was a copy, so every model event re-listed every tile and
@@ -1281,16 +1155,20 @@ impl Inner {
             Some(id),
             Some(gate.clone()),
         );
-        let (outer, frame, grid_plane, grid, pill, close, pill_wrap) =
-            tile_widget(name, &view, scale);
+        let (outer, frame, grid_plane, grid, bar, title, close) = tile_widget(name, &view);
 
         self.fixed.put(&outer, 0.0, 0.0);
         outer.set_size_request(1, 1);
-        self.fixed.put(&pill_wrap, 0.0, 0.0);
-        pill_wrap.set_size_request(1, 1);
-        pill_wrap.insert_after(&self.fixed, Some(&outer));
 
-        attach_handlers(Rc::downgrade(self), id, &outer, &pill, &close);
+        attach_handlers(Rc::downgrade(self), id, &outer, &bar, &close);
+        crate::log!(
+            "split",
+            "tile bar {} px; pill band removed: +{} px per tile",
+            tile_bar_height(scale),
+            scaled(CONTROL_H, scale) + scaled(GAP_S, scale)
+                - tile_bar_height(scale)
+                - scaled(LINE_THIN, scale)
+        );
 
         self.tiles.borrow_mut().push(Tile {
             id,
@@ -1298,8 +1176,8 @@ impl Inner {
             frame,
             grid_plane,
             grid,
-            pill,
-            pill_wrap,
+            bar,
+            title,
             view,
             displayed_folder: Rc::new(RefCell::new(None)),
             gate,
@@ -1327,7 +1205,6 @@ impl Inner {
         if let Some(tile) = removed {
             self.bump_gen(id);
             self.fixed.remove(&tile.outer);
-            self.fixed.remove(&tile.pill_wrap);
             self.slots.borrow_mut().remove(&id);
             if let Some(Drag::Tile { from, .. }) = self.drag.borrow().clone()
                 && from == id
@@ -1341,7 +1218,7 @@ impl Inner {
         let Some(tab) = group.tab(id) else {
             return;
         };
-        let (view, displayed, gate, pill) = {
+        let (view, displayed, gate, bar, title) = {
             let tiles = self.tiles.borrow();
             let Some(tile) = tiles.iter().find(|tile| tile.id == id) else {
                 return;
@@ -1350,7 +1227,8 @@ impl Inner {
                 tile.view.clone(),
                 tile.displayed_folder.clone(),
                 tile.gate.clone(),
-                tile.pill.clone(),
+                tile.bar.clone(),
+                tile.title.clone(),
             )
         };
         let folder = tab.folder.clone();
@@ -1370,10 +1248,14 @@ impl Inner {
                 .map(|process| process.config.borrow().config().sort_for(&folder))
                 .unwrap_or_else(default_rule);
             view.set_folder(&folder, rule, anchor, restore_anchor, back_or_forward);
-            // The tile's pill names its folder, so it follows navigation
+            // The tile's bar names its folder, so it follows navigation
             // inside the tile (Kyle, after P2k: it kept the first name).
-            if let Some(label) = pill.first_child().and_downcast::<gtk::Label>() {
-                label.set_text(&folder_name(&folder));
+            let name = folder_name(&folder);
+            title.set_text(&name);
+            bar.update_property(&[gtk::accessible::Property::Label(name.as_str())]);
+            bar.set_tooltip_text(Some(&folder.display().to_string()));
+            if self.drag.borrow().is_some() {
+                bar.set_has_tooltip(false);
             }
             *displayed.borrow_mut() = Some(folder);
         }
@@ -1395,16 +1277,13 @@ impl Inner {
     fn refresh_classes(&self, focused: TabId) {
         for tile in self.tiles.borrow().iter() {
             tile.frame.remove_css_class("focused");
-            tile.pill.remove_css_class("active");
             if tile.id == focused {
                 tile.frame.add_css_class("focused");
-                tile.pill.add_css_class("active");
             }
         }
     }
 
     fn place_all(self: &Rc<Self>, order: &[TabId], rects: &[Rect], animate: bool) {
-        let scale = self.scale.get();
         for (index, id) in order.iter().enumerate() {
             let Some(rect) = rects.get(index).copied() else {
                 continue;
@@ -1412,20 +1291,6 @@ impl Inner {
             let Some(tile) = self.tile_parts(*id) else {
                 continue;
             };
-            let wide = pill_is_wide(rect.w, scale);
-            if wide {
-                tile.pill.add_css_class("wide");
-            } else {
-                tile.pill.remove_css_class("wide");
-            }
-            if let Some(label) = tile.pill.first_child().and_downcast::<gtk::Label>() {
-                label.set_max_width_chars(if wide {
-                    -1
-                } else {
-                    pill_label_chars(rect.w, scale)
-                });
-            }
-            tile.pill.set_width_request(pill_width(rect.w, scale));
             let fresh = self
                 .slots
                 .borrow()
@@ -1450,8 +1315,6 @@ impl Inner {
                 frame: tile.frame.clone(),
                 grid_plane: tile.grid_plane.clone(),
                 grid: tile.grid.clone(),
-                pill: tile.pill.clone(),
-                pill_wrap: tile.pill_wrap.clone(),
             })
     }
 
@@ -1467,20 +1330,20 @@ impl Inner {
     }
 
     /// One line per layout: the model's columns, heights and share, every
-    /// tile's rect and every pill's drawn position (content coordinates).
+    /// tile's rect and every title bar's drawn position (content coordinates).
     fn log_layout(&self) {
         let layout = self.current_layout();
         let (order, rects) = self.rects();
         let view = self.viewport();
         let scroll = self.scroll.get();
         let scale = view.scale;
-        let pills: Vec<(TabId, Rect)> = order
+        let bars: Vec<(TabId, Rect)> = order
             .iter()
             .enumerate()
             .filter_map(|(index, id)| {
                 rects
                     .get(index)
-                    .map(|rect| (*id, pill_content_rect(*rect, scroll, view.h, scale)))
+                    .map(|rect| (*id, bar_rect(*rect, scroll, view.h, scale)))
             })
             .collect();
         let actual: Vec<VisualState> = order
@@ -1492,22 +1355,15 @@ impl Inner {
                     .map(|slot| (*id, slot.pos.get(), slot.size.get()))
             })
             .collect();
-        let pill_actual: Vec<VisualState> = self
+        let bar_actual: Vec<(TabId, (i32, i32))> = self
             .tiles
             .borrow()
             .iter()
-            .map(|tile| {
-                let position = self.fixed.child_position(&tile.pill_wrap);
-                (
-                    tile.id,
-                    position,
-                    (tile.pill_wrap.width(), tile.pill_wrap.height()),
-                )
-            })
+            .map(|tile| (tile.id, (tile.bar.width(), tile.bar.height())))
             .collect();
         crate::log_verbose!(
             "split",
-            "layout columns {:?} heights {:?} share {} at scale {scale:.2}; rects {rects:?}; pills {pills:?}; actual {actual:?}; pill wraps {pill_actual:?}",
+            "layout columns {:?} heights {:?} share {} at scale {scale:.2}; rects {rects:?}; bars {bars:?}; actual {actual:?}; bar sizes {bar_actual:?}",
             layout.columns,
             layout.heights,
             layout.width_permille
@@ -1623,32 +1479,36 @@ impl Inner {
 
     fn place_parts(&self, id: TabId, rect: Rect) {
         let view = self.viewport();
-        let layout = pill_layout(rect, self.scroll.get(), view.h, self.scale.get());
-        self.apply_parts(id, rect, layout);
+        let top = frame_top(rect, self.scroll.get(), view.h, self.scale.get());
+        self.apply_parts(id, rect, top);
     }
 
-    fn apply_parts(&self, id: TabId, rect: Rect, layout: PillLayout) {
+    /// Move the frame's top `top` px down its slot (a stuck tile) and the
+    /// grid up by the same, so the grid's bottom stays where it was.
+    fn apply_parts(&self, id: TabId, rect: Rect, top: i32) {
         let Some(tile) = self.tile_parts(id) else {
             return;
         };
-        tile.pill_wrap
-            .set_size_request(layout.wrap.w, layout.wrap.h);
-        self.fixed
-            .move_(&tile.pill_wrap, layout.wrap.x as f64, layout.wrap.y as f64);
-        tile.pill_wrap.insert_after(&self.fixed, Some(&tile.outer));
-        if tile.frame.margin_top() != layout.frame_top {
-            tile.frame.set_margin_top(layout.frame_top);
+        if tile.frame.margin_top() != top {
+            tile.frame.set_margin_top(top);
         }
         let (w, h) = grid_size(rect, self.scale.get());
         tile.grid.set_size_request(w, h);
-        tile.grid_plane
-            .move_(&tile.grid, 0.0, -(layout.content_offset as f64));
+        tile.grid_plane.move_(&tile.grid, 0.0, -(top as f64));
     }
 
+    /// A dragged tile keeps its natural geometry: its bar at its own top.
     fn place_dragged(&self, id: TabId, widget: &gtk::Box, rect: Rect) {
         self.set_visual(id, widget, rect.x as f64, rect.y as f64, rect.w, rect.h);
-        let scale = self.scale.get();
-        self.apply_parts(id, rect, dragged_pill_layout(rect, scale));
+        self.apply_parts(id, rect, 0);
+    }
+
+    /// Hide every bar's tooltip while a tile drag runs, and bring them back
+    /// after (Gimbal Text's M2c3: a dragged bar's tooltip stayed on screen).
+    fn set_bar_tooltips(&self, on: bool) {
+        for tile in self.tiles.borrow().iter() {
+            tile.bar.set_has_tooltip(on);
+        }
     }
 
     fn begin_drag(self: &Rc<Self>, gesture: &gtk::GestureDrag, sx: f64, sy: f64) {
@@ -1666,7 +1526,7 @@ impl Inner {
         let slots = slots_of(&self.current_layout().columns, &order, &rects);
         let border = border_at(&slots, px, py, scroll, view.h, scale);
         crate::log!("split", "border press at ({px}, {py}) hit {border:?}");
-        if let Some(id) = pill_at(&order, &rects, px, py, scroll, view.h, scale) {
+        if let Some(id) = bar_at(&order, &rects, px, py, scroll, view.h, scale) {
             let Some(index) = order.iter().position(|candidate| *candidate == id) else {
                 return;
             };
@@ -1744,6 +1604,7 @@ impl Inner {
         if let Some(slot) = self.slots.borrow_mut().get_mut(&id) {
             slot.slide = None;
         }
+        self.set_bar_tooltips(false);
         if self.fixed.last_child().as_ref() != Some(tile.outer.upcast_ref::<gtk::Widget>()) {
             let last = self.fixed.last_child();
             tile.outer.insert_after(&self.fixed, last.as_ref());
@@ -1905,6 +1766,7 @@ impl Inner {
         let Some(Drag::Tile { from, .. }) = self.drag.borrow().clone() else {
             return;
         };
+        self.set_bar_tooltips(true);
         let layout = self.current_layout();
         let view = self.viewport();
         let (order, rects) = self.rects();
@@ -1946,6 +1808,7 @@ impl Inner {
         match drag {
             Drag::Tile { .. } => {
                 *self.preview.borrow_mut() = None;
+                self.set_bar_tooltips(true);
                 self.restore_tiles();
                 self.menu_blocked.set(true);
                 // The same right press must not open the context menu.
@@ -2076,18 +1939,18 @@ impl Inner {
     }
 
     fn popup_menu(self: &Rc<Self>, id: TabId) {
-        let pill = {
+        let bar = {
             let tiles = self.tiles.borrow();
             tiles
                 .iter()
                 .find(|tile| tile.id == id)
-                .map(|tile| tile.pill.clone())
+                .map(|tile| tile.bar.clone())
         };
-        let Some(pill) = pill else {
+        let Some(bar) = bar else {
             return;
         };
         let popover = gtk::Popover::new();
-        popover.set_parent(&pill);
+        popover.set_parent(&bar);
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         menu.add_css_class("gl-menu");
 
@@ -2157,24 +2020,23 @@ struct TileParts {
     frame: gtk::Box,
     grid_plane: gtk::Fixed,
     grid: gtk::ScrolledWindow,
-    pill: gtk::Box,
-    pill_wrap: gtk::ScrolledWindow,
 }
 
+/// One tile: an outlined frame holding its title bar (the folder name
+/// centred, a ✕ at the right), a rule, then the grid (P2bo, from Gimbal
+/// Text's `make_tile`).
 fn tile_widget(
     name: &str,
     view: &Rc<FolderView>,
-    scale: f64,
 ) -> (
     gtk::Box,
     gtk::Box,
     gtk::Fixed,
     gtk::ScrolledWindow,
-    gtk::Box,
+    gtk::CenterBox,
+    gtk::Label,
     gtk::Button,
-    gtk::ScrolledWindow,
 ) {
-    let band = scaled(CONTROL_H, scale) + scaled(GAP_S, scale);
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
     let clip = gtk::ScrolledWindow::new();
     clip.set_policy(gtk::PolicyType::External, gtk::PolicyType::External);
@@ -2183,33 +2045,27 @@ fn tile_widget(
     clip.set_hexpand(true);
     clip.set_vexpand(true);
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    pill.add_css_class("gl-pill");
-    pill.add_css_class("tab");
-    pill.add_css_class("tile");
-    pill.set_halign(gtk::Align::Center);
-    let label = gtk::Label::new(Some(name));
-    label.set_hexpand(true);
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    pill.append(&label);
+
+    let bar = gtk::CenterBox::new();
+    bar.add_css_class("gl-tile-bar");
+    bar.update_property(&[gtk::accessible::Property::Label(name)]);
+    let title = gtk::Label::new(Some(name));
+    title.set_ellipsize(pango::EllipsizeMode::End);
+    bar.set_center_widget(Some(&title));
     let close = gtk::Button::new();
-    close.add_css_class("gl-pill-close");
-    close.set_halign(gtk::Align::Center);
+    close.add_css_class("gl-tile-close");
     close.set_valign(gtk::Align::Center);
+    close.set_tooltip_text(Some("Close Tab"));
+    close.update_property(&[gtk::accessible::Property::Label("Close Tab")]);
     close.set_child(Some(&gtk::Image::from_icon_name("window-close-symbolic")));
-    pill.append(&close);
-    let pill_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    pill_row.append(&pill);
-    let pill_wrap = gtk::ScrolledWindow::new();
-    pill_wrap.set_policy(gtk::PolicyType::External, gtk::PolicyType::External);
-    pill_wrap.set_propagate_natural_width(false);
-    pill_wrap.set_propagate_natural_height(false);
-    pill_wrap.set_child(Some(&pill_row));
+    bar.set_end_widget(Some(&close));
+    let rule = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    rule.add_css_class("gl-tile-bar-rule");
+    rule.set_can_target(false);
 
     let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
     frame.add_css_class("gl-tile");
     frame.set_vexpand(true);
-    frame.set_margin_top(band);
     frame.set_overflow(gtk::Overflow::Hidden);
     let grid = gtk::ScrolledWindow::new();
     grid.set_policy(gtk::PolicyType::External, gtk::PolicyType::External);
@@ -2219,19 +2075,24 @@ fn tile_widget(
     let grid_plane = gtk::Fixed::new();
     grid_plane.set_hexpand(true);
     grid_plane.set_vexpand(true);
+    // A stuck tile moves its grid up inside the plane; the plane clips it so
+    // it never draws over the bar.
+    grid_plane.set_overflow(gtk::Overflow::Hidden);
     grid_plane.put(&grid, 0.0, 0.0);
+    frame.append(&bar);
+    frame.append(&rule);
     frame.append(&grid_plane);
     content.append(&frame);
     clip.set_child(Some(&content));
     outer.append(&clip);
-    (outer, frame, grid_plane, grid, pill, close, pill_wrap)
+    (outer, frame, grid_plane, grid, bar, title, close)
 }
 
 fn attach_handlers(
     weak: Weak<Inner>,
     id: TabId,
     outer: &gtk::Box,
-    pill: &gtk::Box,
+    bar: &gtk::CenterBox,
     close: &gtk::Button,
 ) {
     if let Some(inner) = weak.upgrade()
@@ -2239,7 +2100,7 @@ fn attach_handlers(
     {
         let weak_folder = weak.clone();
         dnd::attach_folder_target(
-            pill,
+            bar,
             Rc::downgrade(&process),
             inner.window,
             Rc::new(move || {
@@ -2252,7 +2113,7 @@ fn attach_handlers(
         );
         let spring = process.clone();
         let window = inner.window;
-        dnd::spring_load(pill, Rc::new(move || spring.spring_focus_tab(window, id)));
+        dnd::spring_load(bar, Rc::new(move || spring.spring_focus_tab(window, id)));
     }
 
     let click = gtk::GestureClick::new();
@@ -2277,11 +2138,11 @@ fn attach_handlers(
     });
     outer.add_controller(click);
 
-    let pill_click = gtk::GestureClick::new();
-    pill_click.set_button(0);
-    let weak_pill = weak.clone();
-    pill_click.connect_pressed(move |gesture, _, _, _| {
-        let Some(inner) = weak_pill.upgrade() else {
+    let bar_click = gtk::GestureClick::new();
+    bar_click.set_button(0);
+    let weak_bar = weak.clone();
+    bar_click.connect_pressed(move |gesture, _, _, _| {
+        let Some(inner) = weak_bar.upgrade() else {
             return;
         };
         match gesture.current_button() {
@@ -2296,20 +2157,31 @@ fn attach_handlers(
             _ => {}
         }
     });
-    pill.add_controller(pill_click);
+    bar.add_controller(bar_click);
+
+    // Middle-click closes the tab, as on Gimbal Text's pane bar.
+    let middle = gtk::GestureClick::new();
+    middle.set_button(2);
+    let weak_middle = weak.clone();
+    middle.connect_released(move |_, _, _, _| {
+        close_tab(&weak_middle, id);
+    });
+    bar.add_controller(middle);
 
     let weak_close = weak.clone();
-    close.connect_clicked(move |_| {
-        if let Some(inner) = weak_close.upgrade()
-            && let Some(process) = inner.process.upgrade()
-        {
-            process.focus_tab_and_dispatch(
-                inner.window,
-                id,
-                fm_core::command::Invocation::new("tab.close", Vec::new()),
-            );
-        }
-    });
+    close.connect_clicked(move |_| close_tab(&weak_close, id));
+}
+
+fn close_tab(weak: &Weak<Inner>, id: TabId) {
+    if let Some(inner) = weak.upgrade()
+        && let Some(process) = inner.process.upgrade()
+    {
+        process.focus_tab_and_dispatch(
+            inner.window,
+            id,
+            fm_core::command::Invocation::new("tab.close", Vec::new()),
+        );
+    }
 }
 
 fn menu_item(popover: &gtk::Popover, menu: &gtk::Box, text: &str, action: impl Fn() + 'static) {
@@ -2407,7 +2279,7 @@ mod tests {
         assert_eq!(six[4].h, half);
         assert!(six[4].y + six[4].h > VIEW.1);
         assert!(six[5].y + six[5].h > VIEW.1);
-        let frame_h = |r: Rect| r.h - scaled(CONTROL_H, 1.0) - scaled(GAP_S, 1.0);
+        let frame_h = |r: Rect| r.h - tile_chrome(1.0);
         assert!(frame_h(three[1]) > frame_h(three[0]));
     }
 
@@ -2824,7 +2696,7 @@ mod tests {
     }
 
     #[test]
-    fn border_hit_test_covers_the_whole_strip_except_the_pill() {
+    fn border_hit_test_covers_the_gap_but_not_the_bar() {
         let columns = initial_columns(&tabs(&[0, 1, 2, 3]));
         let rects = rects_for(&columns);
         let order = order_of(&columns);
@@ -2834,7 +2706,8 @@ mod tests {
         assert_eq!(border_at(&s, x, 40, 0, VIEW.1, 1.0), Some(Border::Columns));
         let edge = s[0][0].x + 5;
         let top = s[0][0].y + s[0][0].h;
-        let bottom = s[0][1].y + scaled(CONTROL_H, 1.0) + scaled(GAP_S, 1.0);
+        let bottom = s[0][1].y;
+        assert_eq!(bottom - top, gap);
         for y in top..bottom {
             assert_eq!(
                 border_at(&s, edge, y, 0, VIEW.1, 1.0),
@@ -2842,19 +2715,24 @@ mod tests {
                 "y {y} in the strip"
             );
         }
-        assert_eq!(border_at(&s, edge, bottom, 0, VIEW.1, 1.0), None);
+        // The lower tile's bar starts at its slot top and is never a border.
         let lower = s[0][1];
-        let pw = scaled(PILL_W, 1.0).min(lower.w);
-        let pill_x = lower.x + (lower.w - pw) / 2 + pw / 2;
-        let pill_y = lower.y + scaled(CONTROL_H, 1.0) / 2;
-        assert_eq!(border_at(&s, pill_x, pill_y, 0, VIEW.1, 1.0), None);
+        let bar = bar_rect(lower, 0, VIEW.1, 1.0);
+        assert_eq!(bar.y, lower.y);
+        for y in bar.y..bar.y + bar.h {
+            assert_eq!(border_at(&s, edge, y, 0, VIEW.1, 1.0), None, "bar y {y}");
+            assert_eq!(
+                border_at(&s, lower.x + lower.w / 2, y, 0, VIEW.1, 1.0),
+                None
+            );
+        }
         assert_eq!(
-            border_at(&s, pill_x, top + 1, 0, VIEW.1, 1.0),
+            border_at(&s, lower.x + lower.w / 2, top + 1, 0, VIEW.1, 1.0),
             Some(Border::Heights { column: 0, row: 1 })
         );
         assert_eq!(border_at(&s, edge, 100, 0, VIEW.1, 1.0), None);
         let top = s[1][0].y + s[1][0].h;
-        let bottom = s[1][1].y + scaled(CONTROL_H, 1.0) + scaled(GAP_S, 1.0);
+        let bottom = s[1][1].y;
         for y in top..bottom {
             assert_eq!(
                 border_at(&s, s[1][0].x + 5, y, 0, VIEW.1, 1.0),
@@ -2862,6 +2740,7 @@ mod tests {
                 "right y {y}"
             );
         }
+        assert_eq!(border_at(&s, s[1][0].x + 5, bottom, 0, VIEW.1, 1.0), None);
     }
 
     #[test]
@@ -2922,196 +2801,135 @@ mod tests {
             ],
             vec![],
         ];
-        for y in 800..958 {
+        // The lower tile is stuck: its frame top (and bar) hold y 900.
+        for y in 800..900 {
             assert_eq!(
                 border_at(&s, 45, y, 900, VIEW.1, 1.0),
                 Some(Border::Heights { column: 0, row: 1 }),
                 "y {y} in the stuck strip"
             );
         }
-        assert_eq!(border_at(&s, 45, 958, 900, VIEW.1, 1.0), None);
-        assert_eq!(border_at(&s, 200, 925, 900, VIEW.1, 1.0), None);
-        assert_eq!(
-            border_at(&s, 45, 955, 900, VIEW.1, 1.0),
-            Some(Border::Heights { column: 0, row: 1 })
-        );
+        assert_eq!(border_at(&s, 45, 900, 900, VIEW.1, 1.0), None);
+        assert_eq!(border_at(&s, 200, 920, 900, VIEW.1, 1.0), None);
     }
 
     #[test]
-    fn pill_hit_test() {
+    fn bar_hit_test() {
         let columns = initial_columns(&tabs(&[0, 1, 2, 3]));
         let rects = rects_for(&columns);
         let order = order_of(&columns);
         let r = rects[0];
-        let px = r.x + (r.w - scaled(PILL_W, 1.0)) / 2;
-        let ph = scaled(CONTROL_H, 1.0);
+        let bh = tile_bar_height(1.0);
+        // The whole width of the bar, edge to edge.
+        for x in [r.x, r.x + 10, r.x + r.w / 2, r.x + r.w - 1] {
+            assert_eq!(
+                bar_at(&order, &rects, x, r.y + 10, 0, VIEW.1, 1.0),
+                Some(tab(0)),
+                "x {x}"
+            );
+        }
         assert_eq!(
-            pill_at(&order, &rects, px + 10, r.y + 10, 0, VIEW.1, 1.0),
+            bar_at(&order, &rects, r.x + r.w / 2, r.y + bh - 1, 0, VIEW.1, 1.0),
             Some(tab(0))
         );
+        // The grid under the bar and the gutter beside it are not the bar.
         assert_eq!(
-            pill_at(&order, &rects, r.x + 10, r.y + 10, 0, VIEW.1, 1.0),
+            bar_at(&order, &rects, r.x + r.w / 2, r.y + bh, 0, VIEW.1, 1.0),
             None
         );
         assert_eq!(
-            pill_at(&order, &rects, px + 10, r.y + ph, 0, VIEW.1, 1.0),
+            bar_at(&order, &rects, r.x + r.w, r.y + 10, 0, VIEW.1, 1.0),
             None
         );
-        assert!(!press_on_pill(10.0, 10.0, 500, 0, 1.0));
-        assert!(press_on_pill(240.0, 10.0, 500, 0, 1.0));
+        assert_eq!(
+            bar_at(&order, &rects, r.x + r.w / 2, r.y + 200, 0, VIEW.1, 1.0),
+            None
+        );
     }
 
-    fn sticky_case() -> (Rect, Rect) {
-        let slot = Rect {
+    fn sticky_slot() -> Rect {
+        Rect {
             x: 40,
             y: 100,
             w: 300,
             h: 700,
-        };
-        (slot, frame_rect(slot, 1.0))
+        }
     }
 
     fn stuck_at(scroll: i32) -> Stuck {
-        let (slot, frame) = sticky_case();
-        stuck_geometry(
-            slot,
-            frame,
-            scroll,
-            VIEW.1,
-            scaled(CONTROL_H, 1.0),
-            min_frame_height(1.0),
-        )
+        stuck_geometry(sticky_slot(), scroll, VIEW.1, min_frame_height(1.0))
     }
 
     #[test]
-    fn a_pills_wrap_sits_with_its_tile_when_not_stuck() {
-        let (slot, _) = sticky_case();
-        let p = pill_layout(slot, 0, VIEW.1, 1.0);
+    fn the_minimum_tile_is_the_bar_the_rule_and_one_grid_row() {
+        assert_eq!(tile_chrome(1.0), 36 + 3 * 2);
+        assert_eq!(min_slot_height(1.0), 36 + 6 + 144);
+        assert_eq!(min_frame_height(1.0), min_slot_height(1.0));
+        assert_eq!(grid_size(sticky_slot(), 1.0), (296, 700 - 42));
+        // Every tile gains the pill band minus the bar and its rule.
         assert_eq!(
-            p.wrap,
-            Rect {
-                x: 40,
-                y: 100,
-                w: 300,
-                h: 58
-            }
+            scaled(CONTROL_H, 1.0) + scaled(GAP_S, 1.0) - tile_bar_height(1.0) - 2,
+            20
         );
-        assert_eq!(p.frame_top, 58);
-        assert_eq!(p.content_offset, 0);
-        let after = pill_layout(slot, 40, VIEW.1, 1.0);
-        assert_eq!(after, p);
-        assert_eq!(after.wrap.y - 40, 60);
     }
 
     #[test]
-    fn a_stuck_pills_wrap_holds_the_view_top_with_its_frame() {
-        let (slot, _) = sticky_case();
-        let p = pill_layout(slot, 200, VIEW.1, 1.0);
-        assert_eq!(
-            p.wrap,
-            Rect {
-                x: 40,
-                y: 200,
-                w: 300,
-                h: 58
-            }
-        );
-        assert_eq!(p.wrap.y - 200, 0);
-        assert_eq!(p.frame_top, 158);
-        assert_eq!(p.content_offset, 100);
-        assert_eq!(pill_content_rect(slot, 200, VIEW.1, 1.0).y, p.wrap.y);
+    fn a_visible_slot_leaves_its_bar_at_the_slot_top() {
+        let slot = sticky_slot();
+        for scroll in [0, 40, 100] {
+            let g = stuck_at(scroll);
+            assert_eq!(g.frame, slot, "scroll {scroll}");
+            assert_eq!(g.content_offset, 0);
+            assert_eq!(frame_top(slot, scroll, VIEW.1, 1.0), 0);
+            assert_eq!(bar_rect(slot, scroll, VIEW.1, 1.0).y, 100);
+        }
     }
 
     #[test]
-    fn a_dragged_tile_keeps_its_pill_at_its_own_top() {
-        let (slot, _) = sticky_case();
-        let p = dragged_pill_layout(slot, 1.0);
-        assert_eq!(
-            p.wrap,
-            Rect {
-                x: 40,
-                y: 100,
-                w: 300,
-                h: 58
-            }
-        );
-        assert_eq!(p.frame_top, 58);
-        assert_eq!(p.content_offset, 0);
-        assert_eq!(pill_layout(slot, 200, VIEW.1, 1.0).wrap.y, 200);
-    }
-
-    #[test]
-    fn a_visible_slot_leaves_its_pill_at_the_slot_top() {
-        let (slot, frame) = sticky_case();
-        let g = stuck_at(0);
-        assert_eq!(g.pill_y, 100);
-        assert_eq!(g.frame, frame);
-        assert_eq!(g.content_offset, 0);
-        let g = stuck_at(40);
-        assert_eq!(g.pill_y, 100);
-        assert_eq!(g.pill_y - 40, 60);
-        assert_eq!(g.frame, frame);
-        assert_eq!(pill_content_rect(slot, 40, VIEW.1, 1.0).y, 100);
-    }
-
-    #[test]
-    fn a_slot_top_above_the_view_sticks_the_pill_and_the_frame_top() {
+    fn a_slot_top_above_the_view_sticks_the_frame_top_and_bar() {
+        let slot = sticky_slot();
         let g = stuck_at(200);
-        assert_eq!(g.pill_y, 200);
-        assert_eq!(g.pill_y - 200, 0);
-        assert_eq!(g.frame.y, 200 + 58);
+        assert_eq!(g.frame.y, 200);
         assert_eq!(g.frame.y + g.frame.h, 800);
-        assert_eq!(g.frame.y + g.frame.h - 200, 600);
-        assert_eq!(g.frame.h, 542);
+        assert_eq!(g.frame.h, 600);
         assert_eq!(g.content_offset, 100);
-        assert_eq!(pill_content_rect(sticky_case().0, 200, VIEW.1, 1.0).y, 200);
+        assert_eq!(bar_rect(slot, 200, VIEW.1, 1.0).y, 200);
         let g = stuck_at(500);
-        assert_eq!((g.pill_y, g.frame.y), (500, 558));
-        assert_eq!(g.frame.h, 242);
+        assert_eq!((g.frame.y, g.frame.h), (500, 300));
         assert_eq!(g.content_offset, 400);
     }
 
     #[test]
-    fn the_frame_shrinks_to_one_grid_row_at_the_minimum() {
-        let g = stuck_at(598);
-        assert_eq!(g.pill_y - 598, 0);
-        assert_eq!(g.frame.y - 598, 58);
-        assert_eq!(g.frame.h, min_frame_height(1.0));
-        assert_eq!(g.frame.h, 144);
-        assert_eq!(g.content_offset, 598 - 100);
-    }
-
-    #[test]
-    fn below_the_minimum_the_whole_tile_scrolls_off() {
-        let at = stuck_at(598);
-        let past = stuck_at(650);
-        assert_eq!(past.pill_y, at.pill_y);
-        assert_eq!(past.frame, at.frame);
-        assert_eq!(past.content_offset, at.content_offset);
-        assert_eq!(past.pill_y - 650, -52);
-        assert_eq!(past.frame.h, 144);
+    fn the_frame_shrinks_to_its_minimum_then_scrolls_off() {
+        let minimum = min_frame_height(1.0);
+        let at = stuck_at(800 - minimum);
+        assert_eq!(at.frame.y, 800 - minimum);
+        assert_eq!(at.frame.h, minimum);
+        assert_eq!(at.content_offset, 700 - minimum);
+        let past = stuck_at(700);
+        assert_eq!(past, at);
+        assert_eq!(past.frame.y - 700, -minimum + 100);
         let gone = stuck_at(800);
+        assert_eq!(gone, at);
         assert_eq!(gone.frame.y + gone.frame.h - 800, 0);
-        assert_eq!(gone.pill_y + scaled(CONTROL_H, 1.0) - 800, -152);
+        assert_eq!(
+            bar_rect(sticky_slot(), 800, VIEW.1, 1.0).y,
+            800 - minimum,
+            "the bar leaves with the frame"
+        );
     }
 
     #[test]
-    fn a_pinned_column_never_moves_its_pills() {
+    fn a_pinned_column_never_moves_its_bars() {
         let columns = [tabs(&[0, 1, 2, 3]), tabs(&[4])];
         let mut slots = layout(&columns, &defaults(), 500, VIEW.0, VIEW.1, 1.0);
         offset_slots(&mut slots, VIEW.1, 1.0, 300);
         let pinned = slots[1][0];
-        let g = stuck_geometry(
-            pinned,
-            frame_rect(pinned, 1.0),
-            300,
-            VIEW.1,
-            scaled(CONTROL_H, 1.0),
-            min_frame_height(1.0),
-        );
-        assert_eq!(g.pill_y, pinned.y);
+        let g = stuck_geometry(pinned, 300, VIEW.1, min_frame_height(1.0));
+        assert_eq!(g.frame, pinned);
         assert_eq!(g.content_offset, 0);
-        assert_eq!(pill_content_rect(slots[0][0], 300, VIEW.1, 1.0).y, 300);
+        assert_eq!(bar_rect(pinned, 300, VIEW.1, 1.0).y, pinned.y);
+        assert_eq!(bar_rect(slots[0][0], 300, VIEW.1, 1.0).y, 300);
     }
 
     #[test]
@@ -3218,10 +3036,7 @@ mod tests {
         assert_eq!(rects[1].x, f.inset + left + f.gutter);
         assert_eq!(rects[0].w, left);
         assert_eq!(rects[0].h, scaled(800.0, 0.75));
-        assert_eq!(
-            rects[2].h,
-            scaled(600.0, 0.75).max(scaled(CONTROL_H + GAP_S, 0.75) + 1)
-        );
+        assert_eq!(rects[2].h, scaled(600.0, 0.75).max(tile_chrome(0.75) + 1));
         assert_eq!(rects[1].h, rects[3].h);
     }
 

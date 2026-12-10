@@ -78,6 +78,10 @@ fn css_impl(
     let pill_w = (p(PILL_W) - 2 * gm - 2 * mid).max(1);
     let sect_h = (p(SECTION_H) - 2 * thin).max(1);
     let close_inner = (itc - 2 * thin).max(1);
+    let bar_h = tile_bar_height(scale);
+    let bar_pad = (gs / 2).max(1);
+    let bar_inner = (bar_h - 2 * bar_pad).max(1);
+    let pane_close_inner = (p(ICON_PANE_CLOSE) - 2 * thin).max(1);
     let search_w = (p(SEARCH_W) - 2 * gm - 2 * mid).max(1);
     let search_entry_w = (search_w - isearch - gm - p(SEARCH_HINT_W)).max(1);
     // No outline (Kyle, Nov 16): the box keeps its full TRASH size so the
@@ -156,8 +160,6 @@ window.gimbal-look, window.gimbal-look.background {{ background-color: {window_b
 .gl-pill.archive image {{ color: @accent_color; }}
 .gl-pill label {{ font-size: {tc}px; }}
 .gl-pill.tab {{ margin-bottom: {gs}px; }}
-.gl-pill.tile {{ min-width: 0; }}
-.gl-pill.tile.wide {{ min-width: {pill_w}px; }}
 .gl-pill-close {{ all: unset; min-width: {close_inner}px; min-height: {close_inner}px; padding: 0; -gtk-icon-size: {close_inner}px; border: {thin}px solid {FG}; border-radius: {rp}px; color: {FG}; margin-left: {gm}px; }}
 .gl-pill-close:hover {{ background-color: {HOVER_STRONG}; }}
 .gl-pill-close:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
@@ -215,6 +217,17 @@ gridview > child {{ padding: 0; }}
 .gl-tile {{ background-color: {tile}; border: {thin}px solid {OUTLINE}; border-radius: {r}px; color: {FG}; }}
 .gl-tile.focused {{ box-shadow: inset 0 0 0 {thin}px {FOCUS_RING}; }}
 .gl-tile.admin {{ border-color: @error_bg_color; box-shadow: inset 0 0 0 {thin}px alpha(@error_bg_color, 0.65); }}
+.gl-tile-bar {{ min-height: {bar_inner}px; padding: {bar_pad}px {gm}px; border-radius: {r}px {r}px 0 0; background-color: transparent; color: {FG}; }}
+.gl-tile-bar label {{ font-size: {trow}px; }}
+.gl-tile.focused .gl-tile-bar {{ background-color: alpha(@accent_bg_color, 0.35); color: {FG}; }}
+.gl-tile-close {{ all: unset; min-width: {pane_close_inner}px; min-height: {pane_close_inner}px; padding: 0; -gtk-icon-size: {pane_close_inner}px; border: {thin}px solid {FG}; border-radius: {rp}px; color: {FG}; margin-left: {gm}px; }}
+.gl-tile-close:hover {{ background-color: {HOVER_STRONG}; }}
+.gl-tile-close:focus-visible {{ box-shadow: 0 0 0 {thin}px {FOCUS_RING}; }}
+.gl-tile-bar-rule {{ min-height: {thin}px; background-color: {OUTLINE}; }}
+.gl-tile.admin .gl-tile-bar {{ background-color: @error_bg_color; color: @error_fg_color; }}
+.gl-tile.admin .gl-tile-bar label {{ color: @error_fg_color; }}
+.gl-tile.admin .gl-tile-close {{ color: @error_fg_color; border-color: @error_fg_color; }}
+.gl-tile.admin .gl-tile-bar-rule {{ background-color: @error_bg_color; }}
 .gl-admin-banner > revealer > widget, .gl-admin-banner > revealer > widget:backdrop {{ background-color: @error_bg_color; color: @error_fg_color; }}
 .gl-admin-banner > revealer > widget > label, .gl-admin-banner > revealer > widget:backdrop > label {{ color: @error_fg_color; filter: none; }}
 .gl-admin-banner > revealer > widget > button, .gl-admin-banner > revealer > widget:backdrop > button {{ background-color: alpha(@error_fg_color, 0.18); color: @error_fg_color; filter: none; }}
@@ -496,6 +509,32 @@ mod tests {
         // the others.
         let plain = css(1.0, None, PLAIN);
         assert!(plain.contains(".gl-tile.focused { box-shadow: inset 0 0 0 2px @accent_color; }"));
+    }
+
+    #[test]
+    fn the_tile_title_bar_replaces_the_tile_pill() {
+        // P2bo: Gimbal Text's pane bar. 36 px at 100 %: 28 px inside plus
+        // 4 px above and below.
+        let plain = css(1.0, None, PLAIN);
+        assert!(plain.contains(
+            ".gl-tile-bar { min-height: 28px; padding: 4px 16px; border-radius: 12px 12px 0 0; background-color: transparent;"
+        ));
+        assert!(plain.contains(".gl-tile-bar label { font-size: 20px; }"));
+        assert!(plain.contains(
+            ".gl-tile.focused .gl-tile-bar { background-color: alpha(@accent_bg_color, 0.35);"
+        ));
+        assert!(plain.contains(".gl-tile-close { all: unset; min-width: 16px; min-height: 16px;"));
+        assert!(
+            plain.contains(
+                ".gl-tile-bar-rule { min-height: 2px; background-color: @accent_color; }"
+            )
+        );
+        assert!(plain.contains(
+            ".gl-tile.admin .gl-tile-bar { background-color: @error_bg_color; color: @error_fg_color; }"
+        ));
+        assert!(!plain.contains(".gl-pill.tile"));
+        let half = css(0.5, None, PLAIN);
+        assert!(half.contains(".gl-tile-bar { min-height: 14px; padding: 2px 8px;"));
     }
 
     #[test]

@@ -76,6 +76,10 @@ pub const ICON_ROW: f64 = 32.0;
 pub const ICON_PIN: f64 = 24.0;
 pub const ICON_GRID: f64 = 80.0;
 pub const ICON_TAB_CLOSE: f64 = 28.0;
+/// A split tile's title-bar ✕ (P2bo, from Gimbal Text's M2u). A 20 px box
+/// keeps the bar slim while staying easy to click; the header pills keep
+/// `ICON_TAB_CLOSE`.
+pub const ICON_PANE_CLOSE: f64 = 20.0;
 pub const ICON_NAV: f64 = 32.0;
 pub const ICON_SEARCH: f64 = 32.0;
 /// The header's small chrome glyphs: Refresh, Trash, Minimize, Float /
@@ -109,6 +113,20 @@ pub fn scaled(token: f64, scale: f64) -> i32 {
     if token > 0.0 { value.max(1) } else { value }
 }
 
+/// A split tile's title bar (P2bo, as Gimbal Text's `tile_bar_height`): one
+/// `TEXT_ROW` line or the ✕, whichever is taller, with `GAP_S / 2` above and
+/// below. Pango allocates the label 1.40 em, so the line is that, not the
+/// font size. At 100 % the bar is `max(28, 20) + 2 × 4 = 36 px`.
+pub fn tile_bar_height(scale: f64) -> i32 {
+    let padding = 2 * (scaled(GAP_S, scale) / 2).max(1);
+    let close = scaled(ICON_PANE_CLOSE, scale);
+    let text = scaled(TEXT_ROW, scale);
+    let line = ((f64::from(text) * 1.40).ceil() as i32)
+        .max(text)
+        .max(close);
+    line + padding
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +137,21 @@ mod tests {
         assert_eq!(scaled(LINE_HAIR, 0.5), 1);
         assert_eq!(scaled(GAP_2XL, 1.0), 40);
         assert_eq!(scaled(0.0, 1.0), 0);
+    }
+
+    #[test]
+    fn the_tile_bar_is_one_row_with_half_gaps() {
+        assert_eq!(ICON_PANE_CLOSE, 20.0);
+        assert_eq!(tile_bar_height(1.0), 36);
+        assert_eq!(tile_bar_height(0.5), 18);
+        assert_eq!(tile_bar_height(2.0), 72);
+        // Never shorter than the ✕ plus its padding, and never as tall as
+        // the old pill band (`CONTROL_H + GAP_S`).
+        for scale in [0.5, 0.75, 1.0, 1.5, 2.0] {
+            let bar = tile_bar_height(scale);
+            assert!(bar >= scaled(ICON_PANE_CLOSE, scale) + 2);
+            assert!(bar < scaled(CONTROL_H, scale) + scaled(GAP_S, scale));
+        }
     }
 
     #[test]
