@@ -1287,6 +1287,11 @@ impl Process {
         config.config().look.base * config.config().look.scale
     }
 
+    /// The split view's pane gap in design px (`[view] split_gap`, P2bp).
+    pub fn split_gap(&self) -> u32 {
+        self.config.borrow().config().view.split_gap
+    }
+
     pub fn opacity(&self) -> f64 {
         self.config.borrow().config().look.opacity
     }
@@ -2167,10 +2172,15 @@ impl Process {
         self.finish(result);
     }
 
-    /// The column border's new share, written once when its drag ends.
-    pub fn set_width_share(self: &Rc<Self>, window: WindowId, permille: u16) {
+    /// Every column's width, written once when a column-border drag ends or
+    /// a double-click resets them (P2bp).
+    pub fn set_column_widths(
+        self: &Rc<Self>,
+        window: WindowId,
+        widths: Vec<fm_core::workspace::Width>,
+    ) {
         self.focus_model_window(window);
-        let result = self.workspace.borrow_mut().set_width_share(permille);
+        let result = self.workspace.borrow_mut().set_column_widths(widths);
         self.finish(result);
     }
 
@@ -4331,6 +4341,18 @@ impl Process {
             Change::SetViewMode(mode) => {
                 self.apply_view_mode(*mode);
             }
+            Change::SetSplitGap(gap) => {
+                let windows: Vec<Rc<WindowUi>> = self.windows.borrow().values().cloned().collect();
+                for ui in &windows {
+                    ui.apply_split_gap(*gap);
+                    ui.header().refresh_split_gap(*gap);
+                }
+                crate::log!(
+                    "split",
+                    "pane gap set to {gap} px in {} window(s)",
+                    windows.len()
+                );
+            }
             Change::BindHotkey { .. }
             | Change::RemoveHotkey { .. }
             | Change::ResetHotkey { .. }
@@ -5057,6 +5079,31 @@ impl Process {
                         return Outcome::Done;
                     }
                 };
+                self.finish(result);
+            }
+            // P2bp: Gimbal Text's column commands.
+            "split.add-column" => {
+                let result = self.workspace.borrow_mut().split_add_column();
+                self.finish(result);
+            }
+            "split.move-tile-left"
+            | "split.move-tile-right"
+            | "split.move-tile-up"
+            | "split.move-tile-down" => {
+                let direction = split_direction(command.name());
+                let result = self.workspace.borrow_mut().split_move_tile(direction);
+                self.finish(result);
+            }
+            "split.focus-left" | "split.focus-right" | "split.focus-up" | "split.focus-down" => {
+                let direction = split_direction(command.name());
+                let result = self.workspace.borrow_mut().split_focus(direction);
+                self.finish(result);
+            }
+            "split.focus-previous" | "split.focus-next" => {
+                let result = self
+                    .workspace
+                    .borrow_mut()
+                    .split_focus_reading(command.name() == "split.focus-next");
                 self.finish(result);
             }
             "picker.accept" => {
@@ -6442,6 +6489,20 @@ pub fn prompt_pending(
     windows.into_iter().any(|(dialog, activity)| {
         dialog || activity.is_some_and(|activity| activity.dirty || activity.saving)
     })
+}
+
+/// The direction in a `split.move-tile-*` or `split.focus-*` name.
+fn split_direction(name: &str) -> fm_core::workspace::FocusDir {
+    use fm_core::workspace::FocusDir;
+    if name.ends_with("-left") {
+        FocusDir::Left
+    } else if name.ends_with("-right") {
+        FocusDir::Right
+    } else if name.ends_with("-up") {
+        FocusDir::Up
+    } else {
+        FocusDir::Down
+    }
 }
 
 fn log_outcome(invocation: &Invocation, outcome: &Outcome) {

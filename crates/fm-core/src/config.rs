@@ -600,6 +600,14 @@ pub struct Integration {
     pub show_in_folder: bool,
 }
 
+/// The split view's pane gap in design px (P2bp, Gimbal Text's M2c3
+/// `split_gap`): one value for the gap between columns, between stacked tiles
+/// and the split's left, right and bottom margin.
+pub const MIN_SPLIT_GAP: u32 = 0;
+pub const MAX_SPLIT_GAP: u32 = 48;
+pub const DEFAULT_SPLIT_GAP: u32 = 16;
+pub const SPLIT_GAP_STEP: u32 = 4;
+
 /// How the shared folder models are presented. One app-wide setting, owned by
 /// `view.set-mode` / `view.toggle-mode`; the file chooser follows it read-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -638,13 +646,26 @@ impl ViewMode {
 /// defaults to the grid. Like `[integration]` and `[updates]`, this section is
 /// layered from the system defaults file, so a distro like GimbalOS could ship
 /// a starting value; the user's own file always wins.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
     /// Show names that begin with `.`, dimmed. One app-wide setting owned by
     /// `view.set-hidden` / `view.toggle-hidden`.
     pub show_hidden: bool,
     /// Present the shared model chain as a grid or a list.
     pub mode: ViewMode,
+    /// The split view's pane gap in design px, [`MIN_SPLIT_GAP`]–
+    /// [`MAX_SPLIT_GAP`], owned by `view.split-gap-larger/smaller/reset`.
+    pub split_gap: u32,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            show_hidden: false,
+            mode: ViewMode::default(),
+            split_gap: DEFAULT_SPLIT_GAP,
+        }
+    }
 }
 
 impl Default for Config {
@@ -732,6 +753,15 @@ pub fn default_hotkeys() -> BTreeMap<String, Hotkey> {
         ("<Alt>Return", "file.properties"),
         ("F5", "nav.refresh"),
         ("Delete", "file.trash"),
+        // P2bp, Gimbal Text's M4a defaults. Gimbal OS's Mango binds
+        // Ctrl+Alt+arrows (resize the window), so `split.focus-left/right/
+        // up/down` and `split.add-column` have no default key.
+        ("<Control><Alt>Page_Up", "split.focus-previous"),
+        ("<Control><Alt>Page_Down", "split.focus-next"),
+        ("<Control><Alt><Shift>Left", "split.move-tile-left"),
+        ("<Control><Alt><Shift>Right", "split.move-tile-right"),
+        ("<Control><Alt><Shift>Up", "split.move-tile-up"),
+        ("<Control><Alt><Shift>Down", "split.move-tile-down"),
     ];
 
     let mut hotkeys = BTreeMap::new();
@@ -792,6 +822,8 @@ pub enum Change {
     SetShowHidden(bool),
     /// Present every folder view as a grid or a list.
     SetViewMode(ViewMode),
+    /// The split view's pane gap in design px.
+    SetSplitGap(u32),
     /// Bind `accelerator` to a bindable command, replacing whatever it ran.
     BindHotkey {
         accelerator: String,
@@ -1273,6 +1305,18 @@ pub fn change_for(
         }
         // The no-argument flip the header toggle and a hotkey use.
         "view.toggle-mode" => Some(Change::SetViewMode(config.view.mode.toggled())),
+        // P2bp: Gimbal Text's pane gap. A step past either end is no change.
+        "view.split-gap-larger" => {
+            let next = config.view.split_gap.saturating_add(SPLIT_GAP_STEP);
+            (next <= MAX_SPLIT_GAP).then_some(Change::SetSplitGap(next))
+        }
+        "view.split-gap-smaller" => config
+            .view
+            .split_gap
+            .checked_sub(SPLIT_GAP_STEP)
+            .filter(|next| (MIN_SPLIT_GAP..=MAX_SPLIT_GAP).contains(next))
+            .map(Change::SetSplitGap),
+        "view.split-gap-reset" => Some(Change::SetSplitGap(DEFAULT_SPLIT_GAP)),
         // P2as: the shortcut editor. fm-core has no GTK, so it checks the
         // bindable target and a non-empty accelerator; the dialog checks that
         // `gtk::accelerator_parse` accepts the string before it dispatches.
@@ -2020,7 +2064,8 @@ impl Loader<'_> {
         config.integration.show_in_folder = valid && show_in_folder;
     }
 
-    /// `[view] show_hidden = true|false` and `[view] mode = "grid"|"list"`.
+    /// `[view] show_hidden = true|false`, `[view] mode = "grid"|"list"` and
+    /// `[view] split_gap = 0..48` (P2bp; default 16).
     /// Hidden files default Off and the mode defaults to the grid. As with
     /// `[agent]`, `[updates]` and `[integration]`, the whole section must be
     /// valid before its values apply: a wrong shape, an unknown key or a wrong
@@ -2040,7 +2085,7 @@ impl Loader<'_> {
 
         let mut valid = true;
         for (key, value) in table.iter() {
-            if key != "show_hidden" && key != "mode" {
+            if key != "show_hidden" && key != "mode" && key != "split_gap" {
                 self.unknown_entry(table, "view", key, value);
                 valid = false;
             }
@@ -2071,8 +2116,33 @@ impl Loader<'_> {
                 None => valid = false,
             }
         }
+        let mut split_gap = config.view.split_gap;
+        if let Some(item) = table.get("split_gap") {
+            match self.read_number_in_range(
+                item,
+                "view.split_gap",
+                f64::from(MIN_SPLIT_GAP),
+                f64::from(MAX_SPLIT_GAP),
+            ) {
+                Some(value) if value.fract() == 0.0 => split_gap = value as u32,
+                Some(value) => {
+                    self.report_item(
+                        ConfigProblemKind::OutOfRange,
+                        "view.split_gap",
+                        item,
+                        format!("value `{value}` is not a whole number of pixels"),
+                    );
+                    valid = false;
+                }
+                None => valid = false,
+            }
+        }
         config.view = if valid {
-            View { show_hidden, mode }
+            View {
+                show_hidden,
+                mode,
+                split_gap,
+            }
         } else {
             View::default()
         };
@@ -2464,6 +2534,9 @@ fn apply_to_config(config: &mut Config, change: &Change) {
         Change::SetShowInFolder(enabled) => config.integration.show_in_folder = *enabled,
         Change::SetShowHidden(show) => config.view.show_hidden = *show,
         Change::SetViewMode(mode) => config.view.mode = *mode,
+        Change::SetSplitGap(gap) => {
+            config.view.split_gap = (*gap).clamp(MIN_SPLIT_GAP, MAX_SPLIT_GAP);
+        }
         Change::BindHotkey {
             accelerator,
             command,
@@ -2722,6 +2795,10 @@ fn apply_to_document(document: &mut DocumentMut, change: &Change, config: &Confi
         }
         Change::SetViewMode(mode) => {
             set_root_value(document, "view", "mode", Value::from(mode.as_str()));
+        }
+        Change::SetSplitGap(gap) => {
+            let gap = (*gap).clamp(MIN_SPLIT_GAP, MAX_SPLIT_GAP);
+            set_root_value(document, "view", "split_gap", Value::from(i64::from(gap)));
         }
         Change::BindHotkey {
             accelerator,
@@ -3087,7 +3164,8 @@ mod tests {
         assert!(config.sort.folders_first);
         assert!(config.sort.folders.is_empty());
         assert!(!config.view.show_hidden);
-        assert_eq!(config.hotkeys.len(), 20);
+        assert_eq!(config.view.split_gap, DEFAULT_SPLIT_GAP);
+        assert_eq!(config.hotkeys.len(), 26);
         assert_eq!(config.home, PathBuf::from("/home/kyle"));
 
         let expected = [
@@ -3108,6 +3186,12 @@ mod tests {
             ("<Alt>Return", "file.properties"),
             ("F5", "nav.refresh"),
             ("Delete", "file.trash"),
+            ("<Control><Alt>Page_Up", "split.focus-previous"),
+            ("<Control><Alt>Page_Down", "split.focus-next"),
+            ("<Control><Alt><Shift>Left", "split.move-tile-left"),
+            ("<Control><Alt><Shift>Right", "split.move-tile-right"),
+            ("<Control><Alt><Shift>Up", "split.move-tile-up"),
+            ("<Control><Alt><Shift>Down", "split.move-tile-down"),
         ];
         for (accelerator, command) in expected {
             assert_eq!(config.hotkeys[accelerator].command, command);
@@ -4172,6 +4256,9 @@ order = "ascending"
             ("view.set-scale", &["view.set-scale", "scale=0.95"]),
             ("view.zoom-in", &["view.zoom-in"]),
             ("view.zoom-out", &["view.zoom-out"]),
+            ("view.split-gap-larger", &["view.split-gap-larger"]),
+            ("view.split-gap-smaller", &["view.split-gap-smaller"]),
+            ("view.split-gap-reset", &["view.split-gap-reset"]),
             ("view.set-opacity", &["view.set-opacity", "opacity=0.8"]),
             ("view.toggle-sidebar", &["view.toggle-sidebar", "side=left"]),
             (
@@ -4830,6 +4917,67 @@ answer = 42
         let (file, problems) = ConfigFile::load_with(&parse, home, &SpecialFolders::default());
         assert!(!file.config().view.show_hidden);
         assert_eq!(problems[0].kind, ConfigProblemKind::Parse);
+    }
+
+    #[test]
+    fn split_gap_reads_0_16_and_48_and_rejects_the_rest() {
+        let temp = TempDir::new("split-gap");
+        let home = temp.path();
+        for gap in [0, 16, 48] {
+            let path = temp.write(
+                &format!("gap-{gap}.toml"),
+                &format!("[view]\nsplit_gap = {gap}\n"),
+            );
+            let (file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+            assert!(problems.is_empty(), "{problems:?}");
+            assert_eq!(file.config().view.split_gap, gap);
+        }
+        for (name, text) in [
+            ("negative", "[view]\nsplit_gap = -4\n"),
+            ("too-wide", "[view]\nsplit_gap = 52\n"),
+            ("fraction", "[view]\nsplit_gap = 7.5\n"),
+            ("text", "[view]\nsplit_gap = \"wide\"\n"),
+        ] {
+            let path = temp.write(&format!("{name}.toml"), text);
+            let (file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+            assert!(!problems.is_empty(), "{name}");
+            assert_eq!(file.config().view.split_gap, DEFAULT_SPLIT_GAP, "{name}");
+        }
+    }
+
+    #[test]
+    fn split_gap_steps_by_four_stops_at_the_ends_and_saves_one_key() {
+        let temp = TempDir::new("split-gap-steps");
+        let home = temp.path();
+        let path = temp.write("config.toml", "# mine\n[view]\nmode = \"list\"\n");
+        let (mut file, problems) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert!(problems.is_empty(), "{problems:?}");
+        let folder = Path::new("/tmp");
+        let larger = check("view.split-gap-larger", &["view.split-gap-larger"]);
+        let smaller = check("view.split-gap-smaller", &["view.split-gap-smaller"]);
+        let reset = check("view.split-gap-reset", &["view.split-gap-reset"]);
+        assert_eq!(
+            change_for(&larger, file.config(), folder),
+            Some(Change::SetSplitGap(20))
+        );
+        assert_eq!(
+            change_for(&smaller, file.config(), folder),
+            Some(Change::SetSplitGap(12))
+        );
+        file.apply(Change::SetSplitGap(48)).expect("saves");
+        assert_eq!(change_for(&larger, file.config(), folder), None);
+        file.apply(Change::SetSplitGap(0)).expect("saves");
+        assert_eq!(change_for(&smaller, file.config(), folder), None);
+        assert_eq!(
+            change_for(&reset, file.config(), folder),
+            Some(Change::SetSplitGap(16))
+        );
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(text.contains("# mine"), "{text}");
+        assert!(text.contains("mode = \"list\""), "{text}");
+        assert!(text.contains("split_gap = 0"), "{text}");
+        let (file, _) = ConfigFile::load_with(&path, home, &SpecialFolders::default());
+        assert_eq!(file.config().view.split_gap, 0);
     }
 
     #[test]

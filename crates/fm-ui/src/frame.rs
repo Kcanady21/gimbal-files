@@ -386,6 +386,11 @@ impl WindowUi {
         &self.content
     }
 
+    /// The pane gap changed (P2bp): the split view relays out.
+    pub fn apply_split_gap(&self, gap: u32) {
+        self.content.set_split_gap(gap);
+    }
+
     pub fn preview(&self) -> &Rc<PreviewPanel> {
         &self.preview
     }

@@ -23,8 +23,8 @@ use toml_edit::{Array, ArrayOfTables, Document, DocumentMut, InlineTable, Item, 
 
 use crate::fsutil;
 use crate::workspace::{
-    DEFAULT_WIDTH_PERMILLE, FileSelection, Group, GroupId, Heights, RestoreData, RestoreGroup,
-    RestoreProblem, RestoreTab, RestoreWindow, Tab, TabId, Window, Workspace,
+    FileSelection, Group, GroupId, Heights, RestoreData, RestoreGroup, RestoreProblem, RestoreTab,
+    RestoreWindow, SplitLayout, Tab, TabId, Width, Window, Workspace,
 };
 
 pub const SESSION_DIR: &str = "gimbal-files";
@@ -256,9 +256,9 @@ fn one_window_at_home(home: &Path) -> RestoreData {
             groups: vec![RestoreGroup {
                 name: None,
                 number: 1,
-                width_permille: DEFAULT_WIDTH_PERMILLE,
-                heights: [None, None],
-                columns: [vec![0], Vec::new()],
+                widths: Vec::new(),
+                heights: Vec::new(),
+                columns: vec![vec![0]],
                 tabs: vec![RestoreTab {
                     folder: home.to_path_buf(),
                     ..RestoreTab::default()
@@ -364,8 +364,7 @@ fn saved_group(group: &Group) -> Option<Group> {
         return None;
     }
     let ids: Vec<TabId> = saved.tabs.iter().map(|tab| tab.id).collect();
-    saved.layout.columns = crate::workspace::initial_columns(&ids);
-    saved.layout.heights = [Heights::Default, Heights::Default];
+    saved.layout = SplitLayout::with_columns(crate::workspace::initial_columns(&ids));
     Some(saved)
 }
 
@@ -383,11 +382,7 @@ fn home_group(home: &Path, number: u32) -> Group {
     Group {
         id: GroupId::from_raw(0),
         tabs: vec![tab],
-        layout: crate::workspace::SplitLayout {
-            columns: crate::workspace::initial_columns(&[id]),
-            heights: [Heights::Default, Heights::Default],
-            width_permille: DEFAULT_WIDTH_PERMILLE,
-        },
+        layout: SplitLayout::single(id),
         name: None,
         number,
     }
@@ -399,10 +394,13 @@ fn group_table(group: &Group) -> Table {
         table.insert("name", Item::Value(Value::from(name.clone())));
     }
     table.insert("number", Item::Value(Value::from(i64::from(group.number))));
-    table.insert(
-        "width_permille",
-        Item::Value(Value::from(i64::from(group.layout.width_permille))),
-    );
+    // P2bp: one width per column, "default" or design px, in Gimbal Text's
+    // format. 0.2.2's `width_permille` is no longer written.
+    let mut widths = Array::new();
+    for width in &group.layout.widths {
+        widths.push(width_value(*width));
+    }
+    table.insert("widths", Item::Value(Value::Array(widths)));
 
     let mut heights = Array::new();
     for column in &group.layout.heights {
@@ -470,6 +468,13 @@ fn tab_table(tab: &Tab) -> Table {
     table
 }
 
+fn width_value(width: Width) -> Value {
+    match width {
+        Width::Default => Value::from("default"),
+        Width::Hand(value) => Value::from(i64::from(value)),
+    }
+}
+
 fn heights_value(heights: &Heights) -> Value {
     match heights {
         Heights::Default => Value::from("default"),
@@ -523,11 +528,9 @@ fn read_groups(table: &Table, home: &Path) -> Vec<RestoreGroup> {
                 .and_then(Item::as_integer)
                 .and_then(|value| u32::try_from(value).ok())
                 .unwrap_or(index as u32 + 1),
-            width_permille: group
-                .get("width_permille")
-                .and_then(Item::as_integer)
-                .map(|value| value.clamp(0, i64::from(u16::MAX)) as u16)
-                .unwrap_or(DEFAULT_WIDTH_PERMILLE),
+            // A 0.2.2 session has `width_permille` instead: it loads as
+            // default widths, and its old share is dropped once (P2bp).
+            widths: read_widths(group.get("widths")),
             heights: read_heights(group.get("heights")),
             columns: read_columns(group.get("columns")),
             tabs: group
@@ -595,44 +598,65 @@ fn read_recent_dirs(item: Option<&Item>) -> Vec<PathBuf> {
     read_paths(item)
 }
 
-fn read_heights(item: Option<&Item>) -> [Option<Vec<i32>>; 2] {
-    let mut heights = [None, None];
+fn read_heights(item: Option<&Item>) -> Vec<Option<Vec<i32>>> {
     let Some(array) = item.and_then(Item::as_array) else {
-        return heights;
+        return Vec::new();
     };
-    for (column, value) in array.iter().take(2).enumerate() {
-        if let Some(values) = value.as_array() {
-            heights[column] = Some(
+    array
+        .iter()
+        .map(|value| {
+            value.as_array().map(|values| {
                 values
                     .iter()
                     .filter_map(Value::as_integer)
                     .map(|value| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
-                    .collect(),
-            );
-        }
-    }
-    heights
+                    .collect()
+            })
+        })
+        .collect()
 }
 
-fn read_columns(item: Option<&Item>) -> [Vec<usize>; 2] {
-    let mut columns = [Vec::new(), Vec::new()];
+// From gimbal-text 65131ff: crates/gt-core/src/session.rs (`read_widths`).
+fn read_widths(item: Option<&Item>) -> Vec<Width> {
     let Some(array) = item.and_then(Item::as_array) else {
-        return columns;
+        return Vec::new();
     };
-    for (column, value) in array.iter().take(2).enumerate() {
-        if let Some(values) = value.as_array() {
-            columns[column] = values
-                .iter()
+    array
+        .iter()
+        .map(|value| {
+            value
+                .as_integer()
                 .map(|value| {
-                    value
-                        .as_integer()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .unwrap_or(usize::MAX)
+                    Width::Hand(value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
                 })
-                .collect();
-        }
-    }
-    columns
+                .unwrap_or(Width::Default)
+        })
+        .collect()
+}
+
+fn read_columns(item: Option<&Item>) -> Vec<Vec<usize>> {
+    let Some(array) = item.and_then(Item::as_array) else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .map(|value| {
+            value
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_integer()
+                                .and_then(|value| usize::try_from(value).ok())
+                                .unwrap_or(usize::MAX)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn read_indices(item: Option<&Item>) -> Vec<usize> {
@@ -720,9 +744,9 @@ mod tests {
     struct GroupView {
         name: Option<String>,
         number: u32,
-        width: u16,
-        heights: [Heights; 2],
-        columns: [Vec<usize>; 2],
+        widths: Vec<Width>,
+        heights: Vec<Heights>,
+        columns: Vec<Vec<usize>>,
         tabs: Vec<TabView>,
     }
 
@@ -753,12 +777,14 @@ mod tests {
         GroupView {
             name: group.name.clone(),
             number: group.number,
-            width: group.layout.width_permille,
+            widths: group.layout.widths.clone(),
             heights: group.layout.heights.clone(),
-            columns: [
-                positions(&group.layout.columns[0]),
-                positions(&group.layout.columns[1]),
-            ],
+            columns: group
+                .layout
+                .columns
+                .iter()
+                .map(|column| positions(column))
+                .collect(),
             tabs: group.tabs.iter().map(tab_view).collect(),
         }
     }
@@ -825,7 +851,9 @@ mod tests {
         workspace
             .set_column_heights(1, Heights::Hand(vec![310, 290]))
             .unwrap();
-        workspace.set_width_share(600).unwrap();
+        workspace
+            .set_column_widths(vec![Width::Hand(600), Width::Default])
+            .unwrap();
 
         workspace.pill_ctrl_click(0).unwrap();
         workspace.focus_tab(history_tab).unwrap();
@@ -873,7 +901,8 @@ mod tests {
         assert!(text.contains("[[window.group]]"));
         assert!(text.contains("[[window.group.tab]]"));
         assert!(text.contains("name = \"Build & test\""));
-        assert!(text.contains("width_permille = 600"));
+        assert!(text.contains("widths = [600, \"default\"]"));
+        assert!(!text.contains("width_permille"));
 
         if std::env::var_os("GIMBAL_P2E_PRINT").is_some() {
             println!("{text}");
@@ -892,6 +921,175 @@ mod tests {
         for window in &loaded.windows {
             assert!(window.selection.selected.iter().all(|selected| !selected));
         }
+    }
+
+    /// A workspace whose first group is a split with `columns` columns (P2bp),
+    /// hand widths on every other column and hand heights on the first.
+    fn columns_workspace(home: &Path, columns: usize) -> Workspace {
+        let mut workspace = Workspace::with_home(home.to_path_buf());
+        workspace.window_new(Some(home.join("t0"))).unwrap();
+        for index in 1..columns * 2 {
+            workspace
+                .tab_new(Some(home.join(format!("t{index}"))))
+                .unwrap();
+        }
+        workspace.pill_click(0).unwrap();
+        workspace.pill_shift_click(columns * 2 - 1).unwrap();
+        workspace.group_split().unwrap();
+        while workspace
+            .focused()
+            .and_then(Window::focused_group)
+            .map(|group| group.layout.columns.len())
+            .unwrap_or(0)
+            < columns
+        {
+            workspace.split_add_column().unwrap();
+        }
+        let widths = (0..columns)
+            .map(|column| {
+                if column % 2 == 0 {
+                    Width::Hand(440 + column as i32 * 10)
+                } else {
+                    Width::Default
+                }
+            })
+            .collect();
+        workspace.set_column_widths(widths).unwrap();
+        let first = workspace
+            .focused()
+            .unwrap()
+            .focused_group()
+            .unwrap()
+            .layout
+            .columns[0]
+            .len();
+        workspace
+            .set_column_heights(
+                0,
+                Heights::Hand((0..first).map(|row| 300 + row as i32).collect()),
+            )
+            .unwrap();
+        workspace
+    }
+
+    #[test]
+    fn splits_of_two_three_and_five_columns_round_trip() {
+        let temp = TempDir::new("columns");
+        let home = Path::new("/home/kyle");
+        for columns in [2, 3, 5] {
+            let workspace = columns_workspace(home, columns);
+            workspace.check_invariants().unwrap();
+            let group = workspace
+                .focused()
+                .unwrap()
+                .focused_group()
+                .unwrap()
+                .clone();
+            assert_eq!(group.layout.columns.len(), columns);
+            let path = temp.path().join(format!("columns-{columns}.toml"));
+            save(&path, &workspace).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("widths = [440, "), "{text}");
+            let (loaded, problems) = load(&path, home, |_| true);
+            assert!(problems.is_empty(), "{columns} columns: {problems:?}");
+            loaded.check_invariants().unwrap();
+            assert_eq!(view(&workspace), view(&loaded), "{columns} columns");
+        }
+    }
+
+    #[test]
+    fn a_0_2_2_session_loads_as_two_default_columns_without_a_problem() {
+        let temp = TempDir::new("old-session");
+        let home = temp.path().to_path_buf();
+        let text = format!(
+            r#"version = 1
+focused_window = 0
+
+[[window]]
+pills = [0, 1]
+focused_tab = 0
+
+[[window.group]]
+number = 1
+width_permille = 700
+heights = [[420, 260], "default"]
+columns = [[0, 2], [1]]
+
+[[window.group.tab]]
+folder = "{home}"
+
+[[window.group.tab]]
+folder = "{home}"
+
+[[window.group.tab]]
+folder = "{home}"
+
+[[window.group]]
+number = 2
+width_permille = 500
+heights = ["default", "default"]
+columns = [[0], []]
+
+[[window.group.tab]]
+folder = "{home}"
+"#,
+            home = home.display()
+        );
+        let path = temp.write("old.toml", &text);
+        let (loaded, problems) = load(&path, &home, |_| true);
+        assert!(problems.is_empty(), "{problems:?}");
+        loaded.check_invariants().unwrap();
+        let window = &loaded.windows[0];
+        let split = &window.groups[&window.pills[0]];
+        assert_eq!(split.layout.columns.len(), 2);
+        assert_eq!(split.layout.columns[0].len(), 2);
+        assert_eq!(split.layout.widths, vec![Width::Default, Width::Default]);
+        assert_eq!(split.layout.heights[0], Heights::Hand(vec![420, 260]));
+        let single = &window.groups[&window.pills[1]];
+        assert_eq!(single.layout.columns.len(), 1);
+        assert_eq!(single.layout.widths, vec![Width::Default]);
+    }
+
+    #[test]
+    fn mismatched_width_and_height_lists_are_padded_or_cut() {
+        let temp = TempDir::new("lengths");
+        let home = temp.path().to_path_buf();
+        let text = format!(
+            r#"version = 1
+focused_window = 0
+
+[[window]]
+pills = [0]
+focused_tab = 0
+
+[[window.group]]
+number = 1
+widths = [500]
+heights = ["default", "default", "default", [1, 2]]
+columns = [[0], [1], [2]]
+
+[[window.group.tab]]
+folder = "{home}"
+
+[[window.group.tab]]
+folder = "{home}"
+
+[[window.group.tab]]
+folder = "{home}"
+"#,
+            home = home.display()
+        );
+        let path = temp.write("lengths.toml", &text);
+        let (loaded, problems) = load(&path, &home, |_| true);
+        assert!(problems.is_empty(), "{problems:?}");
+        loaded.check_invariants().unwrap();
+        let window = &loaded.windows[0];
+        let group = &window.groups[&window.pills[0]];
+        assert_eq!(
+            group.layout.widths,
+            vec![Width::Hand(500), Width::Default, Width::Default]
+        );
+        assert_eq!(group.layout.heights, vec![Heights::Default; 3]);
     }
 
     #[test]

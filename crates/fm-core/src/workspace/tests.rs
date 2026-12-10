@@ -481,7 +481,7 @@ fn group_open_with_four_folders_builds_the_split_layout() {
         })
         .collect();
     assert_eq!(group.layout.columns, initial_columns(&input_ids));
-    assert_eq!(column_counts(&group.layout.columns), (2, 2));
+    assert_eq!(column_counts(&group.layout.columns), vec![2, 2]);
     assert_eq!(window.focused_tab, input_ids[0]);
     assert_eq!(window.focused_tab_ref().unwrap().folder, paths[0]);
     workspace.check_invariants().unwrap();
@@ -713,13 +713,13 @@ fn closing_two_tiles_from_a_three_plus_three_group_rebalances_to_two_plus_two() 
     workspace.tab_close().unwrap();
     let window = workspace.focused().unwrap();
     let group = &window.groups[&window.pills[0]];
-    assert_eq!(column_counts(&group.layout.columns), (3, 2));
+    assert_eq!(column_counts(&group.layout.columns), vec![3, 2]);
 
     workspace.focus_tab(tabs[3]).unwrap();
     workspace.tab_close().unwrap();
     let window = workspace.focused().unwrap();
     let group = &window.groups[&window.pills[0]];
-    assert_eq!(column_counts(&group.layout.columns), (2, 2));
+    assert_eq!(column_counts(&group.layout.columns), vec![2, 2]);
     assert_eq!(
         group.layout.columns,
         [vec![tabs[0], tabs[1]], vec![tabs[4], tabs[2]]]
@@ -741,7 +741,7 @@ fn a_hand_made_three_plus_one_survives_a_close_from_the_long_column() {
                 .layout
                 .columns
         ),
-        (3, 1)
+        vec![3, 1]
     );
 
     // Close from the long column: 2 + 1 is only one apart, so it stays.
@@ -753,7 +753,7 @@ fn a_hand_made_three_plus_one_survives_a_close_from_the_long_column() {
                 .layout
                 .columns
         ),
-        (2, 1)
+        vec![2, 1]
     );
 }
 
@@ -967,7 +967,7 @@ fn group_add_tab_uses_the_shorter_column_and_resets_that_columns_heights() {
     let events = workspace.group_add_tab(0).unwrap();
     let window = workspace.focused().unwrap();
     let group = &window.groups[&group_id];
-    assert_eq!(column_counts(&group.layout.columns), (3, 2));
+    assert_eq!(column_counts(&group.layout.columns), vec![3, 2]);
     assert_eq!(group.layout.heights[0], Heights::Default);
     assert!(group.layout.columns[0].contains(&outside));
     assert!(
@@ -1866,7 +1866,7 @@ fn a_tile_drop_swaps_reorders_and_inserts() {
         .apply_tile_drop(tabs[1], Drop::Insert { column: 1, row: 2 })
         .unwrap();
     let group = &workspace.focused().unwrap().groups[&group_id];
-    assert_eq!(column_counts(&group.layout.columns), (1, 3));
+    assert_eq!(column_counts(&group.layout.columns), vec![1, 3]);
     assert_eq!(
         group.layout.columns,
         [vec![tabs[2]], vec![tabs[0], tabs[3], tabs[1]]]
@@ -1887,7 +1887,7 @@ fn a_drop_that_would_empty_a_column_is_refused_and_changes_nothing() {
                 .layout
                 .columns
         ),
-        (3, 1)
+        vec![3, 1]
     );
 
     let before = workspace.clone();
@@ -1949,16 +1949,27 @@ fn hand_heights_need_one_entry_per_tile_and_the_width_share_is_permille() {
         WorkspaceError::ColumnOutOfRange(2)
     );
     assert_eq!(
-        workspace.set_width_share(1001).unwrap_err(),
-        WorkspaceError::WidthShareOutOfRange(1001)
+        workspace
+            .set_column_widths(vec![Width::Hand(-1), Width::Default])
+            .unwrap_err(),
+        WorkspaceError::WidthOutOfRange(-1)
+    );
+    assert_eq!(
+        workspace
+            .set_column_widths(vec![Width::Default; 3])
+            .unwrap_err(),
+        WorkspaceError::WidthsLength {
+            expected: 2,
+            got: 3
+        }
     );
 
-    workspace.set_width_share(750).unwrap();
+    workspace
+        .set_column_widths(vec![Width::Hand(750), Width::Default])
+        .unwrap();
     assert_eq!(
-        workspace.focused().unwrap().groups[&group_id]
-            .layout
-            .width_permille,
-        750
+        workspace.focused().unwrap().groups[&group_id].layout.widths,
+        vec![Width::Hand(750), Width::Default]
     );
     let _ = tabs;
 }
@@ -2037,7 +2048,11 @@ fn a_failed_operation_changes_nothing() {
     assert!(workspace.group_rename("").is_err());
     assert_eq!(workspace, before);
 
-    assert!(workspace.set_width_share(1001).is_err());
+    assert!(
+        workspace
+            .set_column_widths(vec![Width::Hand(MAX_HAND_WIDTH + 1)])
+            .is_err()
+    );
     assert_eq!(workspace, before);
 }
 
@@ -2048,13 +2063,13 @@ fn restore_tab(folder_name: &str) -> RestoreTab {
     }
 }
 
-fn restore_group(tabs: Vec<RestoreTab>, columns: [Vec<usize>; 2]) -> RestoreGroup {
+fn restore_group(tabs: Vec<RestoreTab>, columns: impl Into<Vec<Vec<usize>>>) -> RestoreGroup {
     RestoreGroup {
         name: None,
         number: 1,
-        width_permille: DEFAULT_WIDTH_PERMILLE,
-        heights: [None, None],
-        columns,
+        widths: Vec::new(),
+        heights: Vec::new(),
+        columns: columns.into(),
         tabs,
     }
 }
@@ -2107,7 +2122,7 @@ fn restore_repairs_hand_heights_of_the_wrong_length() {
         ],
         [vec![0, 1], vec![2]],
     );
-    group.heights = [Some(vec![420, 260]), Some(vec![300, 400])];
+    group.heights = vec![Some(vec![420, 260]), Some(vec![300, 400])];
 
     let data = RestoreData {
         focused_window: 0,
@@ -2133,9 +2148,20 @@ fn restore_repairs_hand_heights_of_the_wrong_length() {
 }
 
 #[test]
-fn restore_repairs_a_width_share_over_1000() {
-    let mut group = restore_group(vec![restore_tab("/tmp/a")], [vec![0], Vec::new()]);
-    group.width_permille = 1500;
+fn restore_repairs_a_hand_width_out_of_range() {
+    let mut group = restore_group(
+        vec![
+            restore_tab("/tmp/a"),
+            restore_tab("/tmp/b"),
+            restore_tab("/tmp/c"),
+        ],
+        vec![vec![0], vec![1], vec![2]],
+    );
+    group.widths = vec![
+        Width::Hand(480),
+        Width::Hand(-5),
+        Width::Hand(MAX_HAND_WIDTH + 1),
+    ];
 
     let data = RestoreData {
         focused_window: 0,
@@ -2146,18 +2172,27 @@ fn restore_repairs_a_width_share_over_1000() {
     let (workspace, problems) = Workspace::restore(home(), data);
     assert_eq!(
         problems,
-        vec![RestoreProblem::WidthShare {
-            window: 0,
-            group: 0,
-            value: 1500
-        }]
+        vec![
+            RestoreProblem::Width {
+                window: 0,
+                group: 0,
+                column: 1,
+                value: -5
+            },
+            RestoreProblem::Width {
+                window: 0,
+                group: 0,
+                column: 2,
+                value: MAX_HAND_WIDTH + 1
+            },
+        ]
     );
     workspace.check_invariants().unwrap();
 
     let window = &workspace.windows[0];
     assert_eq!(
-        window.groups[&window.pills[0]].layout.width_permille,
-        DEFAULT_WIDTH_PERMILLE
+        window.groups[&window.pills[0]].layout.widths,
+        vec![Width::Hand(480), Width::Default, Width::Default]
     );
 }
 
@@ -2441,7 +2476,8 @@ fn a_long_random_sequence_keeps_the_invariants() {
                     let len = window
                         .as_ref()
                         .and_then(|window| window.groups.get(&group))
-                        .map(|group| group.layout.columns[column].len())
+                        .and_then(|group| group.layout.columns.get(column))
+                        .map(Vec::len)
                         .unwrap_or(0);
                     let heights = if lcg.below(2) == 0 {
                         Heights::Default
@@ -2450,7 +2486,15 @@ fn a_long_random_sequence_keeps_the_invariants() {
                     };
                     workspace.set_column_heights(column, heights).ok();
                 }
-                workspace.set_width_share(lcg.below(1001) as u16).ok();
+                let count = workspace
+                    .focused()
+                    .and_then(Window::focused_group)
+                    .map(|group| group.layout.columns.len())
+                    .unwrap_or(0);
+                let widths = (0..count)
+                    .map(|_| Width::Hand(lcg.below(1200) as i32))
+                    .collect();
+                workspace.set_column_widths(widths).ok();
             }
             _ => {}
         }
@@ -2575,4 +2619,152 @@ fn nav_up_from_an_archive_root_lands_beside_it_and_selects_it() {
     assert!(tab.selection.names.is_empty());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+// P2bp: Gimbal Text's column commands on the Files model.
+
+fn focused_layout(workspace: &Workspace) -> SplitLayout {
+    workspace
+        .focused()
+        .unwrap()
+        .focused_group()
+        .unwrap()
+        .layout
+        .clone()
+}
+
+#[test]
+fn add_column_takes_the_longest_columns_bottom_tile_and_resets_widths() {
+    let mut workspace = workspace();
+    split_first(&mut workspace, 5);
+    let before = focused_layout(&workspace).columns;
+    assert_eq!(column_counts(&before), vec![3, 2]);
+    workspace
+        .set_column_widths(vec![Width::Hand(500), Width::Hand(700)])
+        .unwrap();
+    let events = workspace.split_add_column().unwrap();
+    workspace.check_invariants().unwrap();
+    let layout = focused_layout(&workspace);
+    assert_eq!(column_counts(&layout.columns), vec![2, 2, 1]);
+    assert_eq!(layout.columns[2], vec![before[0][2]]);
+    assert_eq!(layout.widths, vec![Width::Default; 3]);
+    assert_eq!(workspace.focused().unwrap().focused_tab, before[0][2]);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::LayoutChanged { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::TabAdded { .. }))
+    );
+}
+
+#[test]
+fn add_column_with_all_singles_makes_a_new_tab_at_home() {
+    let mut workspace = workspace();
+    let (group_id, _) = split_first(&mut workspace, 2);
+    let events = workspace.split_add_column().unwrap();
+    workspace.check_invariants().unwrap();
+    let window = workspace.focused().unwrap();
+    let group = &window.groups[&group_id];
+    assert_eq!(column_counts(&group.layout.columns), vec![1, 1, 1]);
+    let new_tab = group.layout.columns[2][0];
+    assert_eq!(window.focused_tab, new_tab);
+    assert_eq!(window.tab(new_tab).unwrap().folder, home());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::TabAdded { tab, index: 0, .. } if *tab == new_tab
+    )));
+}
+
+#[test]
+fn add_column_refuses_a_single_tab() {
+    let mut workspace = workspace();
+    let before = workspace.clone();
+    assert!(matches!(
+        workspace.split_add_column(),
+        Err(WorkspaceError::GroupNotSplit(_))
+    ));
+    assert_eq!(workspace, before);
+}
+
+#[test]
+fn moving_tiles_left_right_up_and_down_follows_text_s_rules() {
+    let mut workspace = workspace();
+    split_first(&mut workspace, 4);
+    let start = focused_layout(&workspace).columns;
+    let (a, b, c, d) = (start[0][0], start[0][1], start[1][0], start[1][1]);
+    // [[a, b], [c, d]]: b goes to the bottom of the next column.
+    workspace.focus_tab(b).unwrap();
+    workspace.split_move_tile(FocusDir::Right).unwrap();
+    assert_eq!(
+        focused_layout(&workspace).columns,
+        vec![vec![a], vec![c, d, b]]
+    );
+    // At the right edge: a new column.
+    workspace.split_move_tile(FocusDir::Right).unwrap();
+    assert_eq!(
+        focused_layout(&workspace).columns,
+        vec![vec![a], vec![c, d], vec![b]]
+    );
+    workspace.focus_tab(d).unwrap();
+    workspace.split_move_tile(FocusDir::Up).unwrap();
+    assert_eq!(focused_layout(&workspace).columns[1], vec![d, c]);
+    assert!(workspace.split_move_tile(FocusDir::Up).is_err());
+    // A lone tile moving left from the first column has nowhere to go.
+    workspace.focus_tab(a).unwrap();
+    assert!(workspace.split_move_tile(FocusDir::Left).is_err());
+    workspace.check_invariants().unwrap();
+}
+
+#[test]
+fn focus_moves_by_direction_and_in_reading_order() {
+    let mut workspace = workspace();
+    split_first(&mut workspace, 5);
+    let columns = focused_layout(&workspace).columns;
+    // [[a, c, e], [b, d]]
+    let (a, c, e) = (columns[0][0], columns[0][1], columns[0][2]);
+    let (b, d) = (columns[1][0], columns[1][1]);
+    let focused = |workspace: &Workspace| workspace.focused().unwrap().focused_tab;
+    workspace.focus_tab(e).unwrap();
+    workspace.split_focus(FocusDir::Right).unwrap();
+    assert_eq!(focused(&workspace), d);
+    workspace.split_focus(FocusDir::Up).unwrap();
+    assert_eq!(focused(&workspace), b);
+    assert!(workspace.split_focus(FocusDir::Up).is_err());
+    workspace.split_focus_reading(true).unwrap();
+    assert_eq!(focused(&workspace), d);
+    workspace.split_focus_reading(true).unwrap();
+    assert_eq!(focused(&workspace), a);
+    workspace.split_focus_reading(false).unwrap();
+    assert_eq!(focused(&workspace), d);
+    let _ = c;
+}
+
+#[test]
+fn a_new_column_drop_focuses_the_tile_and_a_close_removes_an_emptied_column() {
+    let mut workspace = workspace();
+    let (group_id, _) = split_first(&mut workspace, 4);
+    let start = focused_layout(&workspace).columns;
+    let (a, b, c, d) = (start[0][0], start[0][1], start[1][0], start[1][1]);
+    workspace.focus_tab(a).unwrap();
+    let events = workspace
+        .apply_tile_drop(d, Drop::NewColumn { at: 1 })
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::FocusChanged { tab, .. } if *tab == d))
+    );
+    assert_eq!(
+        focused_layout(&workspace).columns,
+        vec![vec![a, b], vec![d], vec![c]]
+    );
+    workspace.tab_close().unwrap();
+    workspace.check_invariants().unwrap();
+    let group = &workspace.focused().unwrap().groups[&group_id];
+    assert_eq!(group.layout.columns.len(), 2);
+    assert_eq!(group.layout.widths.len(), 2);
 }

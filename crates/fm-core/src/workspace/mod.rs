@@ -4,7 +4,7 @@
 //! A [`Workspace`] holds its [`Window`]s and the most recently focused one. A
 //! window holds its strip [`Pill`]s in order, each naming a [`Group`]; a group
 //! holds one or more [`Tab`]s and, when it has two or more, the split view's
-//! two columns and remembered heights. A tab holds its folder, history, file
+//! columns (two or more, P2bp) and their remembered heights and widths. A tab holds its folder, history, file
 //! selection and scroll anchor.
 //!
 //! Every operation returns the [`Event`]s it caused, in order. A failed
@@ -18,9 +18,10 @@ mod split;
 mod tests;
 
 pub use split::{
-    Columns, Drop, Heights, Selection, add_to_shorter, apply_drop, column_counts,
-    columns_after_insert, columns_after_swap, columns_without, heights_after_change,
-    initial_columns, selection_after,
+    AddColumn, Columns, Drop, FocusDir, Heights, Selection, Width, add_column, add_column_plan,
+    add_to_shorter, apply_drop, column_counts, columns_after_insert, columns_after_new_column,
+    columns_after_swap, columns_without, heights_after_change, initial_columns, move_to_column,
+    move_within_column, neighbour, push_size, reading_order, selection_after, widths_after_change,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,8 +35,9 @@ pub const HISTORY_LIMIT: usize = 100;
 /// The most folders the shared Recent Directories list remembers.
 pub const RECENT_LIMIT: usize = 5;
 
-/// The default width share: half of the width left after the gutter.
-pub const DEFAULT_WIDTH_PERMILLE: u16 = 500;
+/// The widest a hand-set column may be, in design px. A stored width past
+/// it (or below zero) is a damaged value and goes back to `Width::Default`.
+pub const MAX_HAND_WIDTH: i32 = 100_000;
 
 macro_rules! stable_id {
     ($name:ident) => {
@@ -153,13 +155,30 @@ impl Tab {
 /// The split view's data for one group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitLayout {
-    /// The two columns, left first, each top to bottom.
+    /// The columns, left first, each top to bottom: two or more while the
+    /// group has two or more tabs, one one-tile column for a single tab.
     pub columns: Columns,
-    /// Each column's remembered heights.
-    pub heights: [Heights; 2],
-    /// The left column's share of the width left after the gutter, in
-    /// permille (0–1000), never a float.
-    pub width_permille: u16,
+    /// Each column's remembered heights, one entry per column.
+    pub heights: Vec<Heights>,
+    /// Each column's width, one entry per column (P2bp, from Gimbal Text).
+    pub widths: Vec<Width>,
+}
+
+impl SplitLayout {
+    /// Default heights and widths for `columns`.
+    pub fn with_columns(columns: Columns) -> Self {
+        let count = columns.len();
+        Self {
+            columns,
+            heights: vec![Heights::Default; count],
+            widths: vec![Width::Default; count],
+        }
+    }
+
+    /// A single tab: one one-tile column.
+    pub fn single(tab: TabId) -> Self {
+        Self::with_columns(vec![vec![tab]])
+    }
 }
 
 /// One group of tabs, shown as a normal pill with one tab and as the split
@@ -184,11 +203,7 @@ impl Group {
         let mut group = Self {
             id,
             tabs,
-            layout: SplitLayout {
-                columns,
-                heights: [Heights::Default, Heights::Default],
-                width_permille: DEFAULT_WIDTH_PERMILLE,
-            },
+            layout: SplitLayout::with_columns(columns),
             name: None,
             number,
         };
@@ -342,7 +357,7 @@ pub enum Event {
         from: usize,
         to: usize,
     },
-    /// A group's columns, heights or width share changed.
+    /// A group's columns, heights or widths changed.
     LayoutChanged {
         window: WindowId,
         group: GroupId,
@@ -399,7 +414,11 @@ pub enum WorkspaceError {
         expected: usize,
         got: usize,
     },
-    WidthShareOutOfRange(u16),
+    WidthsLength {
+        expected: usize,
+        got: usize,
+    },
+    WidthOutOfRange(i32),
     DropRefused,
 }
 
@@ -426,8 +445,11 @@ impl fmt::Display for WorkspaceError {
             WorkspaceError::HeightsLength { expected, got } => {
                 write!(f, "heights need {expected} entries, got {got}")
             }
-            WorkspaceError::WidthShareOutOfRange(value) => {
-                write!(f, "width share {value} is outside 0–1000 permille")
+            WorkspaceError::WidthsLength { expected, got } => {
+                write!(f, "widths need {expected} entries, got {got}")
+            }
+            WorkspaceError::WidthOutOfRange(value) => {
+                write!(f, "column width {value} is outside 0–{MAX_HAND_WIDTH} px")
             }
             WorkspaceError::DropRefused => f.write_str("the drop would empty a column"),
         }
@@ -511,11 +533,16 @@ pub struct RestoreWindow {
 pub struct RestoreGroup {
     pub name: Option<String>,
     pub number: u32,
-    pub width_permille: u16,
+    /// One per column; missing entries are `Width::Default`, extra ones are
+    /// ignored. A hand width outside 0–[`MAX_HAND_WIDTH`] is a problem.
+    pub widths: Vec<Width>,
     /// `None` is the default, equal-share heights. `Some` is a hand-set list
     /// in design px, which restore checks against the column's tile count.
-    pub heights: [Option<Vec<i32>>; 2],
-    pub columns: [Vec<usize>; 2],
+    /// One per column; missing entries are the default.
+    pub heights: Vec<Option<Vec<i32>>>,
+    /// Indexes into `tabs`, left column first. Empty columns are dropped
+    /// silently (0.2.2 wrote a single tab as `[[0], []]`).
+    pub columns: Vec<Vec<usize>>,
     pub tabs: Vec<RestoreTab>,
 }
 
@@ -542,11 +569,12 @@ pub enum RestoreProblem {
         group: usize,
         column: usize,
     },
-    /// A width share above 1000 permille became 500.
-    WidthShare {
+    /// A hand width outside 0–[`MAX_HAND_WIDTH`] became the default.
+    Width {
         window: usize,
         group: usize,
-        value: u16,
+        column: usize,
+        value: i32,
     },
     /// A focused tab index past the window's tabs became the first tab.
     FocusedTab { window: usize, index: usize },
@@ -594,15 +622,17 @@ impl fmt::Display for RestoreProblem {
                 group + 1,
                 column + 1
             ),
-            Self::WidthShare {
+            Self::Width {
                 window,
                 group,
+                column,
                 value,
             } => write!(
                 f,
-                "window {} group {}: width share {value} is over 1000 permille; used 500",
+                "window {} group {} column {}: width {value} px is out of range; used the default",
                 window + 1,
-                group + 1
+                group + 1,
+                column + 1
             ),
             Self::FocusedTab { window, index } => write!(
                 f,
@@ -776,17 +806,22 @@ impl Workspace {
                     });
                 }
 
-                let columns = if columns_match(&source_group.columns, tab_ids.len()) {
-                    [
-                        source_group.columns[0]
-                            .iter()
-                            .map(|index| tab_ids[*index])
-                            .collect(),
-                        source_group.columns[1]
-                            .iter()
-                            .map(|index| tab_ids[*index])
-                            .collect(),
-                    ]
+                // 0.2.2 wrote a single tab as `[[0], []]`: its empty column
+                // is the old format, not damage.
+                let stored: Vec<(usize, &Vec<usize>)> = source_group
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, column)| !column.is_empty())
+                    .collect();
+                let stored_columns: Vec<Vec<usize>> =
+                    stored.iter().map(|(_, column)| (*column).clone()).collect();
+                let matched = columns_match(&stored_columns, tab_ids.len());
+                let columns: Columns = if matched {
+                    stored_columns
+                        .iter()
+                        .map(|column| column.iter().map(|index| tab_ids[*index]).collect())
+                        .collect()
                 } else {
                     problems.push(RestoreProblem::Columns {
                         window: window_index,
@@ -795,32 +830,35 @@ impl Workspace {
                     initial_columns(&tab_ids)
                 };
 
-                let mut heights = [Heights::Default, Heights::Default];
-                for column in 0..2 {
-                    let Some(values) = &source_group.heights[column] else {
-                        continue;
-                    };
-                    if values.len() == columns[column].len() {
-                        heights[column] = Heights::Hand(values.clone());
-                    } else {
-                        problems.push(RestoreProblem::Heights {
-                            window: window_index,
-                            group: group_index,
-                            column,
-                        });
+                let mut heights = vec![Heights::Default; columns.len()];
+                let mut widths = vec![Width::Default; columns.len()];
+                if matched && columns.len() >= 2 {
+                    for (column, (source_column, _)) in stored.iter().enumerate() {
+                        if let Some(Some(values)) = source_group.heights.get(*source_column) {
+                            if values.len() == columns[column].len() {
+                                heights[column] = Heights::Hand(values.clone());
+                            } else {
+                                problems.push(RestoreProblem::Heights {
+                                    window: window_index,
+                                    group: group_index,
+                                    column,
+                                });
+                            }
+                        }
+                        if let Some(Width::Hand(value)) = source_group.widths.get(*source_column) {
+                            if (0..=MAX_HAND_WIDTH).contains(value) {
+                                widths[column] = Width::Hand(*value);
+                            } else {
+                                problems.push(RestoreProblem::Width {
+                                    window: window_index,
+                                    group: group_index,
+                                    column,
+                                    value: *value,
+                                });
+                            }
+                        }
                     }
                 }
-
-                let width_permille = if source_group.width_permille > 1000 {
-                    problems.push(RestoreProblem::WidthShare {
-                        window: window_index,
-                        group: group_index,
-                        value: source_group.width_permille,
-                    });
-                    DEFAULT_WIDTH_PERMILLE
-                } else {
-                    source_group.width_permille
-                };
 
                 let mut number = source_group.number;
                 if tabs.len() >= 2 && !numbers.insert(number) {
@@ -841,18 +879,13 @@ impl Workspace {
                     layout: SplitLayout {
                         columns,
                         heights,
-                        width_permille,
+                        widths,
                     },
                     name: source_group.name.clone(),
                     number,
                 };
                 reorder_tabs(&mut group);
-                flat_tabs.extend(
-                    group.layout.columns[0]
-                        .iter()
-                        .chain(group.layout.columns[1].iter())
-                        .copied(),
-                );
+                flat_tabs.extend(flatten(&group.layout.columns));
                 groups.insert(group_id, group);
                 pills.push(group_id);
             }
@@ -1312,7 +1345,7 @@ impl Workspace {
                 .position(|id| *id == tab_id)
                 .ok_or(WorkspaceError::NoSuchTab(tab_id))?;
             let new_columns = columns_without(&old_columns, tab_id);
-            let new_heights = heights_after_change(&old_columns, &old_heights, &new_columns);
+            let new_heights = split::heights_after_close(&old_columns, &old_heights, &new_columns);
             let new_flat = flatten(&new_columns);
             let next_focus = new_flat
                 .get(removed_at)
@@ -1331,12 +1364,15 @@ impl Workspace {
                 .ok_or(WorkspaceError::NoSuchTab(tab_id))?;
             let tab = group.tabs.remove(position);
             moved_tab = tab;
+            group.layout.widths = widths_after_change(
+                group.layout.widths.len(),
+                &group.layout.widths,
+                &new_columns,
+            );
             group.layout.columns = new_columns;
             group.layout.heights = new_heights;
             if group.tabs.len() == 1 {
-                let only = group.tabs[0].id;
-                group.layout.columns = [vec![only], vec![]];
-                group.layout.heights = [Heights::Default, Heights::Default];
+                group.layout = SplitLayout::single(group.tabs[0].id);
             }
             reorder_tabs(group);
 
@@ -1666,13 +1702,16 @@ impl Workspace {
             let old_columns = group.layout.columns.clone();
             let old_heights = group.layout.heights.clone();
             let new_columns = columns_without(&old_columns, tab_id);
-            let new_heights = heights_after_change(&old_columns, &old_heights, &new_columns);
+            let new_heights = split::heights_after_close(&old_columns, &old_heights, &new_columns);
+            group.layout.widths = widths_after_change(
+                group.layout.widths.len(),
+                &group.layout.widths,
+                &new_columns,
+            );
             group.layout.columns = new_columns;
             group.layout.heights = new_heights;
             if group.tabs.len() == 1 {
-                let only = group.tabs[0].id;
-                group.layout.columns = [vec![only], vec![]];
-                group.layout.heights = [Heights::Default, Heights::Default];
+                group.layout = SplitLayout::single(group.tabs[0].id);
             }
             reorder_tabs(group);
             source_split_after = group.is_split();
@@ -1689,11 +1728,7 @@ impl Workspace {
                 .get_mut(&target_group)
                 .ok_or(WorkspaceError::NoSuchGroup(target_group))?;
             target_split_before = group.is_split();
-            let old_columns = group.layout.columns.clone();
-            let old_heights = group.layout.heights.clone();
-            add_to_shorter(&mut group.layout.columns, tab_id);
-            group.layout.heights =
-                heights_after_change(&old_columns, &old_heights, &group.layout.columns);
+            add_tile(&mut group.layout, tab_id);
             group.tabs.push(tab);
             reorder_tabs(group);
             target_split_after = group.is_split();
@@ -2226,14 +2261,29 @@ impl Workspace {
             .ok_or(WorkspaceError::NoSuchGroup(group_id))?;
         let new_heights =
             heights_after_change(&group.layout.columns, &group.layout.heights, &new_columns);
+        group.layout.widths = widths_after_change(
+            group.layout.widths.len(),
+            &group.layout.widths,
+            &new_columns,
+        );
         group.layout.columns = new_columns;
         group.layout.heights = new_heights;
         reorder_tabs(group);
 
-        Ok(vec![Event::LayoutChanged {
+        let mut events = vec![Event::LayoutChanged {
             window: window_id,
             group: group_id,
-        }])
+        }];
+        // Gimbal Text focuses the dropped tile; so does Files now that a drop
+        // can make a new column far from the old focus.
+        if self.windows[window_index].focused_tab != from {
+            self.windows[window_index].focused_tab = from;
+            events.push(Event::FocusChanged {
+                window: window_id,
+                tab: from,
+            });
+        }
+        Ok(events)
     }
 
     /// Set one column's remembered heights after a border drag.
@@ -2242,9 +2292,6 @@ impl Workspace {
         column: usize,
         heights: Heights,
     ) -> Result<Vec<Event>, WorkspaceError> {
-        if column > 1 {
-            return Err(WorkspaceError::ColumnOutOfRange(column));
-        }
         let window_index = self.focused_index_or_error()?;
         let window_id = self.windows[window_index].id;
         let group_id = self.windows[window_index]
@@ -2255,6 +2302,9 @@ impl Workspace {
             .groups
             .get_mut(&group_id)
             .ok_or(WorkspaceError::NoSuchGroup(group_id))?;
+        if column >= group.layout.columns.len() {
+            return Err(WorkspaceError::ColumnOutOfRange(column));
+        }
         if let Heights::Hand(values) = &heights {
             let expected = group.layout.columns[column].len();
             if values.len() != expected {
@@ -2271,26 +2321,168 @@ impl Workspace {
         }])
     }
 
-    /// Set the left column's width share after the column border is dragged.
-    pub fn set_width_share(&mut self, permille: u16) -> Result<Vec<Event>, WorkspaceError> {
-        if permille > 1000 {
-            return Err(WorkspaceError::WidthShareOutOfRange(permille));
+    /// Set every column's width after a column-border drag or reset. One
+    /// entry per column; a hand width must be 0–[`MAX_HAND_WIDTH`] design px.
+    pub fn set_column_widths(&mut self, widths: Vec<Width>) -> Result<Vec<Event>, WorkspaceError> {
+        if let Some(Width::Hand(value)) = widths.iter().find(
+            |width| matches!(width, Width::Hand(value) if !(0..=MAX_HAND_WIDTH).contains(value)),
+        ) {
+            return Err(WorkspaceError::WidthOutOfRange(*value));
         }
-        let window_index = self.focused_index_or_error()?;
-        let window_id = self.windows[window_index].id;
-        let group_id = self.windows[window_index]
-            .focused_group()
-            .ok_or(WorkspaceError::NoFocusedTab)?
-            .id;
-        let group = self.windows[window_index]
-            .groups
-            .get_mut(&group_id)
-            .ok_or(WorkspaceError::NoSuchGroup(group_id))?;
-        group.layout.width_permille = permille;
+        let (window_id, group_id, group) = self.focused_split_mut()?;
+        if widths.len() != group.layout.columns.len() {
+            return Err(WorkspaceError::WidthsLength {
+                expected: group.layout.columns.len(),
+                got: widths.len(),
+            });
+        }
+        group.layout.widths = widths;
         Ok(vec![Event::LayoutChanged {
             window: window_id,
             group: group_id,
         }])
+    }
+
+    /// `split.add-column` (P2bp, Gimbal Text's rule): a new column at the right
+    /// end takes the bottom tile of the longest column (the rightmost on a
+    /// tie) when that column has two or more; when every column has one tile,
+    /// the new column gets a new tab at home, which takes the focus. Widths go
+    /// back to the default.
+    pub fn split_add_column(&mut self) -> Result<Vec<Event>, WorkspaceError> {
+        let home = self.home.clone();
+        let plan = {
+            let (_, _, group) = self.focused_split_mut()?;
+            add_column_plan(&group.layout.columns)
+        };
+        // Only a new tab takes an id, so a refused call changes nothing.
+        let new_tab_id = if plan == AddColumn::NewTab {
+            self.ids.tab()
+        } else {
+            TabId::from_raw(0)
+        };
+        let (window_id, group_id, group) = self.focused_split_mut()?;
+        let tile = match plan {
+            AddColumn::Take(tab) => tab,
+            AddColumn::NewTab => {
+                group.tabs.push(Tab::new(new_tab_id, home));
+                new_tab_id
+            }
+        };
+        let old = group.layout.columns.clone();
+        let new = add_column(&old, tile);
+        group.layout.heights = heights_after_change(&old, &group.layout.heights, &new);
+        group.layout.widths = vec![Width::Default; new.len()];
+        group.layout.columns = new;
+        reorder_tabs(group);
+
+        let window_index = self.focused_index_or_error()?;
+        let window = &mut self.windows[window_index];
+        let mut events = Vec::new();
+        if plan == AddColumn::NewTab {
+            let index = window
+                .pill_index(group_id)
+                .ok_or(WorkspaceError::NoSuchGroup(group_id))?;
+            events.push(Event::TabAdded {
+                window: window_id,
+                group: group_id,
+                tab: tile,
+                index,
+            });
+        }
+        events.push(Event::LayoutChanged {
+            window: window_id,
+            group: group_id,
+        });
+        if window.focused_tab != tile {
+            window.focused_tab = tile;
+            events.push(Event::FocusChanged {
+                window: window_id,
+                tab: tile,
+            });
+        }
+        Ok(events)
+    }
+
+    /// `split.move-tile-*`: move the focused tile one step. Left and right go
+    /// to the bottom of the next column; right at the edge makes a new
+    /// column. Up and down reorder within the column.
+    pub fn split_move_tile(&mut self, direction: FocusDir) -> Result<Vec<Event>, WorkspaceError> {
+        let (window_id, group_id, group, tab) = {
+            let window_index = self.focused_index_or_error()?;
+            let tab = self.windows[window_index].focused_tab;
+            let (window_id, group_id, group) = self.focused_split_mut()?;
+            (window_id, group_id, group, tab)
+        };
+        let columns = group.layout.columns.clone();
+        let (column, _) = locate(&columns, tab).ok_or(WorkspaceError::NoSuchTab(tab))?;
+        let new = match direction {
+            FocusDir::Left => column
+                .checked_sub(1)
+                .and_then(|target| move_to_column(&columns, tab, Some(target))),
+            FocusDir::Right if column + 1 < columns.len() => {
+                move_to_column(&columns, tab, Some(column + 1))
+            }
+            FocusDir::Right => move_to_column(&columns, tab, None),
+            FocusDir::Up => move_within_column(&columns, tab, true),
+            FocusDir::Down => move_within_column(&columns, tab, false),
+        }
+        .ok_or(WorkspaceError::DropRefused)?;
+        group.layout.heights = heights_after_change(&columns, &group.layout.heights, &new);
+        group.layout.widths =
+            widths_after_change(group.layout.widths.len(), &group.layout.widths, &new);
+        group.layout.columns = new;
+        reorder_tabs(group);
+        Ok(vec![Event::LayoutChanged {
+            window: window_id,
+            group: group_id,
+        }])
+    }
+
+    /// `split.focus-left/right/up/down`: focus the neighbouring tile.
+    pub fn split_focus(&mut self, direction: FocusDir) -> Result<Vec<Event>, WorkspaceError> {
+        let next = {
+            let window_index = self.focused_index_or_error()?;
+            let window = &self.windows[window_index];
+            let group = window.focused_group().ok_or(WorkspaceError::NoFocusedTab)?;
+            neighbour(&group.layout.columns, window.focused_tab, direction)
+                .ok_or(WorkspaceError::DropRefused)?
+        };
+        self.focus_tab(next)
+    }
+
+    /// `split.focus-previous` / `split.focus-next`: the tile before or after
+    /// the focused one in reading order (column by column), wrapping.
+    pub fn split_focus_reading(&mut self, forward: bool) -> Result<Vec<Event>, WorkspaceError> {
+        let next = {
+            let window_index = self.focused_index_or_error()?;
+            let window = &self.windows[window_index];
+            let group = window.focused_group().ok_or(WorkspaceError::NoFocusedTab)?;
+            if !group.is_split() {
+                return Err(WorkspaceError::GroupNotSplit(group.id));
+            }
+            reading_order(&group.layout.columns, window.focused_tab, forward)
+                .ok_or(WorkspaceError::DropRefused)?
+        };
+        self.focus_tab(next)
+    }
+
+    /// The focused window's focused group, which must be a split.
+    fn focused_split_mut(&mut self) -> Result<(WindowId, GroupId, &mut Group), WorkspaceError> {
+        let window_index = self.focused_index_or_error()?;
+        let window = &mut self.windows[window_index];
+        let window_id = window.id;
+        let group_id = window
+            .focused_group()
+            .ok_or(WorkspaceError::NoFocusedTab)?
+            .id;
+        let group = window
+            .groups
+            .get_mut(&group_id)
+            .ok_or(WorkspaceError::NoSuchGroup(group_id))?;
+        if !group.is_split() {
+            return Err(WorkspaceError::GroupNotSplit(group_id));
+        }
+        Ok((window_id, group_id, group))
     }
 
     /// The second-launch policy. With no paths, a new window at home; with one
@@ -2372,10 +2564,25 @@ impl Workspace {
                 if group.tabs.is_empty() {
                     return Err(broken(format!("group {group_id} has no tabs")));
                 }
-                if group.layout.width_permille > 1000 {
+                let count = group.layout.columns.len();
+                if group.layout.heights.len() != count || group.layout.widths.len() != count {
                     return Err(broken(format!(
-                        "group {group_id} width share {} is outside 0–1000",
-                        group.layout.width_permille
+                        "group {group_id} has {count} columns, {} heights and {} widths",
+                        group.layout.heights.len(),
+                        group.layout.widths.len()
+                    )));
+                }
+                if group.tabs.len() >= 2 && count < 2 {
+                    return Err(broken(format!(
+                        "group {group_id} has {} tabs in one column",
+                        group.tabs.len()
+                    )));
+                }
+                if let Some(Width::Hand(value)) = group.layout.widths.iter().find(
+                    |width| matches!(width, Width::Hand(value) if !(0..=MAX_HAND_WIDTH).contains(value)),
+                ) {
+                    return Err(broken(format!(
+                        "group {group_id} has a column {value} px wide"
                     )));
                 }
 
@@ -2407,7 +2614,7 @@ impl Workspace {
                 }
 
                 let mut column_ids: BTreeSet<TabId> = BTreeSet::new();
-                for column in 0..2 {
+                for column in 0..count {
                     if let Heights::Hand(values) = &group.layout.heights[column]
                         && values.len() != group.layout.columns[column].len()
                     {
@@ -2435,9 +2642,7 @@ impl Workspace {
                         "group {group_id}'s columns do not hold exactly its tabs"
                     )));
                 }
-                if group.tabs.len() >= 2
-                    && (group.layout.columns[0].is_empty() || group.layout.columns[1].is_empty())
-                {
+                if group.tabs.len() >= 2 && group.layout.columns.iter().any(Vec::is_empty) {
                     return Err(broken(format!(
                         "group {group_id} has {} tabs but an empty column",
                         group.tabs.len()
@@ -2515,7 +2720,7 @@ impl Workspace {
             .position(|id| *id == tab_id)
             .ok_or(WorkspaceError::NoSuchTab(tab_id))?;
         let new_columns = columns_without(&old_columns, tab_id);
-        let new_heights = heights_after_change(&old_columns, &old_heights, &new_columns);
+        let new_heights = split::heights_after_close(&old_columns, &old_heights, &new_columns);
         let new_flat = flatten(&new_columns);
         let next_focus = new_flat
             .get(removed_at)
@@ -2524,12 +2729,15 @@ impl Workspace {
             .ok_or(WorkspaceError::NoFocusedTab)?;
 
         group.tabs.retain(|tab| tab.id != tab_id);
+        group.layout.widths = widths_after_change(
+            group.layout.widths.len(),
+            &group.layout.widths,
+            &new_columns,
+        );
         group.layout.columns = new_columns;
         group.layout.heights = new_heights;
         if group.tabs.len() == 1 {
-            let only = group.tabs[0].id;
-            group.layout.columns = [vec![only], vec![]];
-            group.layout.heights = [Heights::Default, Heights::Default];
+            group.layout = SplitLayout::single(group.tabs[0].id);
         }
         reorder_tabs(group);
 
@@ -2676,7 +2884,7 @@ impl Window {
 
 /// Whether a stored column list holds every tab exactly once and leaves no
 /// column empty when there are two or more tabs.
-fn columns_match(columns: &[Vec<usize>; 2], tab_count: usize) -> bool {
+fn columns_match(columns: &[Vec<usize>], tab_count: usize) -> bool {
     if tab_count == 0 {
         return false;
     }
@@ -2693,7 +2901,7 @@ fn columns_match(columns: &[Vec<usize>; 2], tab_count: usize) -> bool {
     if seen.len() != tab_count {
         return false;
     }
-    if tab_count >= 2 && (columns[0].is_empty() || columns[1].is_empty()) {
+    if tab_count >= 2 && (columns.len() < 2 || columns.iter().any(Vec::is_empty)) {
         return false;
     }
     true
@@ -2709,11 +2917,33 @@ fn first_free_number(used: &BTreeSet<u32>) -> u32 {
 }
 
 fn flatten(columns: &Columns) -> Vec<TabId> {
-    columns[0]
-        .iter()
-        .chain(columns[1].iter())
-        .copied()
-        .collect()
+    columns.iter().flatten().copied().collect()
+}
+
+fn locate(columns: &Columns, tab: TabId) -> Option<(usize, usize)> {
+    columns.iter().enumerate().find_map(|(column, tiles)| {
+        tiles
+            .iter()
+            .position(|id| *id == tab)
+            .map(|row| (column, row))
+    })
+}
+
+/// Add `tab` to a group's layout as Gimbal Text's `add_tile` does: a single
+/// tab and the new one become a two-column split; a split takes it in its
+/// shortest column. Heights and widths follow the column changes.
+fn add_tile(layout: &mut SplitLayout, tab: TabId) {
+    let old = layout.columns.clone();
+    let existing = flatten(&old);
+    if existing.len() <= 1 {
+        let mut tabs = existing;
+        tabs.push(tab);
+        layout.columns = initial_columns(&tabs);
+    } else {
+        add_to_shorter(&mut layout.columns, tab);
+    }
+    layout.heights = heights_after_change(&old, &layout.heights, &layout.columns);
+    layout.widths = widths_after_change(layout.widths.len(), &layout.widths, &layout.columns);
 }
 
 fn reorder_tabs(group: &mut Group) {

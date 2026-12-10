@@ -42,6 +42,14 @@ pub const MAIN_BAR_W: f64 = 228.0;
 pub const MAIN_BAR_H: f64 = 20.0;
 pub const CELL_W: f64 = 97.0;
 pub const CELL_H: f64 = 144.0;
+/// The narrowest a split column may be (P2bp, Gimbal Text's `TILE_MIN_W` for
+/// Files): three grid cells. Measured in the P2bp live run, a tile's grid
+/// viewport is its width minus 148 px (the frame's borders and the grid's
+/// `GRID_MARGIN` sides), and three cells need 3 × `CELL_W` + 2 × `GAP_XL`
+/// = 355 px of viewport: 503, plus 1 px so rounding never drops the third
+/// cell. Four cells would be 632, too wide for two columns beside the
+/// preview panel on a 2560 px screen.
+pub const TILE_MIN_W: f64 = 504.0;
 pub const SIDEBAR_W: f64 = 348.0;
 pub const SIDEBAR_MIN: f64 = 300.0;
 pub const PREVIEW_W: f64 = 648.0;

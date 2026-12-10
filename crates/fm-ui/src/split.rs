@@ -21,8 +21,8 @@ use std::rc::{Rc, Weak};
 use adw::prelude::*;
 use fm_core::config::{SortBy, SortOrder, SortRule};
 use fm_core::workspace::{
-    Columns, Drop, Group, Heights, SplitLayout, TabId, Window, WindowId, apply_drop,
-    heights_after_change,
+    Columns, Drop, FocusDir, Group, Heights, SplitLayout, TabId, Width, Window, WindowId,
+    apply_drop, heights_after_change,
 };
 use gtk::gdk;
 use gtk::glib;
@@ -52,41 +52,57 @@ impl Rect {
     }
 }
 
-/// The split view's margins and the space the two columns share.
+/// The split view's margins and the space its columns share.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
-    /// `gap-2xl` from the sides and the bottom; the top is flush.
+    /// The pane gap from the sides and the bottom; the top is flush.
     pub inset: i32,
-    /// `gap-l` between the columns and between stacked tiles.
+    /// The pane gap between columns and between stacked tiles.
     pub gutter: i32,
     pub inner_w: i32,
     pub inner_h: i32,
 }
 
-pub fn frame(view_w: i32, view_h: i32, scale: f64) -> Frame {
-    let inset = scaled(GAP_2XL, scale);
+/// The frame for a view at `scale` with a pane gap of `gap` design px (P2bp:
+/// Gimbal Text's `split_gap`, one value for the gutter and the margin; it
+/// replaces 0.2.2's fixed `GAP_L` gutter and `GAP_2XL` margin).
+pub fn frame(view_w: i32, view_h: i32, scale: f64, gap: u32) -> Frame {
+    let gap = scaled(f64::from(gap), scale);
     Frame {
-        inset,
-        gutter: scaled(GAP_L, scale),
-        inner_w: (view_w - 2 * inset).max(1),
-        inner_h: (view_h - inset).max(1),
+        inset: gap,
+        gutter: gap,
+        inner_w: (view_w - 2 * gap).max(1),
+        inner_h: (view_h - gap).max(1),
     }
 }
 
-/// The viewport size and scale the layout is computed for.
+/// The viewport size, scale and pane gap the layout is computed for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
     pub w: i32,
     pub h: i32,
     pub scale: f64,
+    /// The pane gap in design px.
+    pub gap: u32,
 }
 
-/// The parts of a group's `SplitLayout` plus the viewport and scroll offset.
-#[derive(Clone)]
+impl Viewport {
+    pub fn frame(self) -> Frame {
+        frame(self.w, self.h, self.scale, self.gap)
+    }
+
+    /// The pane gap in drawn px.
+    pub fn gap_px(self) -> i32 {
+        scaled(f64::from(self.gap), self.scale)
+    }
+}
+
+/// The parts of a group's `SplitLayout` the split draws.
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayoutState {
     pub columns: Columns,
-    pub heights: [Heights; 2],
-    pub width_permille: u16,
+    pub heights: Vec<Heights>,
+    pub widths: Vec<Width>,
 }
 
 impl LayoutState {
@@ -94,16 +110,15 @@ impl LayoutState {
         Self {
             columns: layout.columns.clone(),
             heights: layout.heights.clone(),
-            width_permille: layout.width_permille,
+            widths: layout.widths.clone(),
         }
     }
 }
 
-/// The narrowest a column may be dragged: one grid column wide. The tile's
-/// title ellipsizes, and its content sits in a clipping scroller, so nothing
-/// draws over the gutter.
+/// The narrowest a column may be, by layout or by a border drag:
+/// `TILE_MIN_W` (P2bp, three grid cells). Past it the split scrolls sideways.
 pub fn min_column_width(scale: f64) -> i32 {
-    scaled(CELL_W, scale)
+    scaled(TILE_MIN_W, scale)
 }
 
 /// The part of a tile that isn't grid: its title bar, the rule under it and
@@ -197,98 +212,129 @@ pub fn heights_after_push(
     Pushed { stored, shown }
 }
 
-/// (left, right) column widths for a view width and the left column's share.
-pub fn column_widths(f: &Frame, share: f64, counts: [usize; 2], scale: f64) -> (i32, i32) {
-    let avail = (f.inner_w - f.gutter).max(1);
-    match (counts[0] == 0, counts[1] == 0) {
-        (true, true) => (0, 0),
-        (true, false) => (0, avail),
-        (false, true) => (avail, 0),
-        (false, false) => {
-            let min = min_column_width(scale);
-            if avail < 2 * min {
-                let left = (avail / 2).max(1);
-                return (left, (avail - left).max(1));
-            }
-            let left =
-                ((avail as f64 * share.clamp(0.0, 1.0)).round() as i32).clamp(min, avail - min);
-            (left, avail - left)
+// From gimbal-text 65131ff: crates/gt-ui/src/split/geometry.rs (`Board::new`).
+/// Every column's drawn width, left first. A hand width is kept but never
+/// below the minimum; `Default` columns share what is left equally, never
+/// below the minimum, the rightmost taking any odd pixels. When the columns
+/// don't fit, the body is wider than the view and scrolls sideways.
+pub fn column_widths(f: &Frame, widths: &[Width], count: usize, scale: f64) -> Vec<i32> {
+    let minimum = min_column_width(scale);
+    let mut out: Vec<Option<i32>> = (0..count)
+        .map(|column| match widths.get(column) {
+            Some(Width::Hand(width)) => Some(scaled(f64::from(*width), scale).max(minimum)),
+            _ => None,
+        })
+        .collect();
+    let defaults = out.iter().filter(|width| width.is_none()).count() as i32;
+    if defaults > 0 {
+        let available = f.inner_w
+            - count.saturating_sub(1) as i32 * f.gutter
+            - out.iter().flatten().sum::<i32>();
+        let available = available.max(defaults * minimum);
+        let each = available / defaults;
+        let mut remainder = available % defaults;
+        for width in out.iter_mut().rev().filter(|width| width.is_none()) {
+            let extra = i32::from(remainder > 0);
+            *width = Some(each + extra);
+            remainder -= extra;
         }
     }
+    out.into_iter()
+        .map(|width| width.unwrap_or(minimum))
+        .collect()
 }
 
-/// The left column's new share after the column border is dragged `dx` px.
-pub fn width_share_after_drag(share: f64, avail: i32, dx: i32, min_w: i32) -> f64 {
-    if avail <= 0 || avail < 2 * min_w {
-        return share.clamp(0.0, 1.0);
+/// The widths after the border on the right of `column` moves `dx` design
+/// px: that column grows or shrinks (never below `min_w`) and the columns
+/// after it move along; every other width stays. `shown` holds the drawn
+/// widths in design px when the drag started.
+pub fn widths_after_drag(shown: &[i32], column: usize, dx: i32, min_w: i32) -> Vec<i32> {
+    let mut out = shown.to_vec();
+    if let Some(width) = out.get_mut(column) {
+        *width = fm_core::workspace::push_size(*width, dx, min_w.max(1));
     }
-    let left = ((avail as f64 * share).round() as i32 + dx).clamp(min_w, avail - min_w);
-    left as f64 / avail as f64
+    out
 }
 
-/// The slot rects of both columns, left first, top to bottom.
-pub fn layout(
-    columns: &Columns,
-    heights: &[Heights; 2],
-    width_permille: u16,
-    view_w: i32,
-    view_h: i32,
-    scale: f64,
-) -> [Vec<Rect>; 2] {
-    let counts = [columns[0].len(), columns[1].len()];
-    let total = counts[0] + counts[1];
-    if total == 0 || view_w <= 0 || view_h <= 0 {
-        return [vec![], vec![]];
+/// The slot rects of every column, left first, top to bottom.
+pub fn layout(state: &LayoutState, view: Viewport) -> Vec<Vec<Rect>> {
+    let columns = &state.columns;
+    let total: usize = columns.iter().map(Vec::len).sum();
+    if total == 0 || view.w <= 0 || view.h <= 0 {
+        return vec![Vec::new(); columns.len()];
     }
-    let f = frame(view_w, view_h, scale);
-    let (left_w, right_w) = column_widths(&f, f64::from(width_permille) / 1000.0, counts, scale);
+    let scale = view.scale;
+    let f = view.frame();
+    let widths = column_widths(&f, &state.widths, columns.len(), scale);
     let gap = f.gutter;
     let half = half_floor(total, &f);
     let chrome = tile_chrome(scale);
-    [0, 1].map(|column| {
-        let n = counts[column];
-        if n == 0 {
-            return vec![];
-        }
-        let (w, x) = if column == 0 {
-            (left_w, f.inset)
-        } else {
-            (right_w, f.inset + left_w + gap)
-        };
-        let mut shown: Vec<i32> = match &heights[column] {
-            Heights::Default => {
-                let avail = (f.inner_h - (n as i32 - 1) * gap).max(1);
-                vec![(avail / n as i32).max(chrome + 1).max(half); n]
+    let mut x = f.inset;
+    columns
+        .iter()
+        .enumerate()
+        .map(|(column, tiles)| {
+            let n = tiles.len();
+            let w = widths[column];
+            let column_x = x;
+            x += w + gap;
+            if n == 0 {
+                return Vec::new();
             }
-            Heights::Hand(v) => {
-                let default = default_heights(n, f.inner_h, gap, half, scale);
-                (0..n)
-                    .map(|row| {
-                        let design = v.get(row).copied().unwrap_or(default[row]);
-                        scaled(design as f64, scale).max(chrome + 1).max(1)
-                    })
-                    .collect()
+            let heights = state.heights.get(column).cloned().unwrap_or_default();
+            let mut shown: Vec<i32> = match &heights {
+                Heights::Default => {
+                    let avail = (f.inner_h - (n as i32 - 1) * gap).max(1);
+                    vec![(avail / n as i32).max(chrome + 1).max(half); n]
+                }
+                Heights::Hand(v) => {
+                    let default = default_heights(n, f.inner_h, gap, half, scale);
+                    (0..n)
+                        .map(|row| {
+                            let design = v.get(row).copied().unwrap_or(default[row]);
+                            scaled(design as f64, scale).max(chrome + 1).max(1)
+                        })
+                        .collect()
+                }
+            };
+            let used: i32 = shown.iter().sum::<i32>() + (n as i32 - 1) * gap;
+            if used < f.inner_h
+                && let Some(last) = shown.last_mut()
+            {
+                *last += f.inner_h - used;
             }
-        };
-        let used: i32 = shown.iter().sum::<i32>() + (n as i32 - 1) * gap;
-        if used < f.inner_h
-            && let Some(last) = shown.last_mut()
-        {
-            *last += f.inner_h - used;
-        }
-        let mut y = 0;
-        let mut out = Vec::with_capacity(n);
-        for h in shown {
-            out.push(Rect { x, y, w, h });
-            y += h + gap;
-        }
-        out
-    })
+            let mut y = 0;
+            let mut out = Vec::with_capacity(n);
+            for h in shown {
+                out.push(Rect {
+                    x: column_x,
+                    y,
+                    w,
+                    h,
+                });
+                y += h + gap;
+            }
+            out
+        })
+        .collect()
+}
+
+/// The body's content size: wide enough for every column plus the margins
+/// (at least the view), tall enough for the tallest column plus the bottom
+/// margin (at least the view).
+pub fn body_size(slots: &[Vec<Rect>], view: Viewport) -> (i32, i32) {
+    let f = view.frame();
+    let right = slots.iter().flatten().map(|r| r.x + r.w).max().unwrap_or(0);
+    let bottom = slots.iter().flatten().map(|r| r.y + r.h).max().unwrap_or(0);
+    (
+        (right + f.inset).max(view.w),
+        (bottom + f.inset).max(view.h),
+    )
 }
 
 /// Whether one column's tiles fit inside the visible height.
-pub fn column_fits(slots: &[Rect], view_h: i32, scale: f64) -> bool {
-    let f = frame(1, view_h, scale);
+pub fn column_fits(slots: &[Rect], view: Viewport) -> bool {
+    let f = view.frame();
     slots
         .last()
         .map(|last| last.y + last.h <= f.inner_h + 1)
@@ -296,20 +342,17 @@ pub fn column_fits(slots: &[Rect], view_h: i32, scale: f64) -> bool {
 }
 
 /// Each column's y offset for a scroll value: a fitting column stays pinned.
-pub fn column_offsets(slots: &[Vec<Rect>; 2], view_h: i32, scale: f64, scroll: i32) -> [i32; 2] {
+pub fn column_offsets(slots: &[Vec<Rect>], view: Viewport, scroll: i32) -> Vec<i32> {
     let scroll = scroll.max(0);
-    [0, 1].map(|column| {
-        if column_fits(&slots[column], view_h, scale) {
-            scroll
-        } else {
-            0
-        }
-    })
+    slots
+        .iter()
+        .map(|column| if column_fits(column, view) { scroll } else { 0 })
+        .collect()
 }
 
 /// Move each column's slots by its scroll offset, in place.
-pub fn offset_slots(slots: &mut [Vec<Rect>; 2], view_h: i32, scale: f64, scroll: i32) {
-    let offsets = column_offsets(slots, view_h, scale, scroll);
+pub fn offset_slots(slots: &mut [Vec<Rect>], view: Viewport, scroll: i32) {
+    let offsets = column_offsets(slots, view, scroll);
     for (column, column_slots) in slots.iter_mut().enumerate() {
         for slot in column_slots {
             slot.y += offsets[column];
@@ -390,7 +433,7 @@ pub fn bar_rect(slot: Rect, scroll: i32, visible_h: i32, scale: f64) -> Rect {
 }
 
 /// The rect of every tile in `order`, from its column and row.
-pub fn rects_by_tile(order: &[TabId], columns: &Columns, slots: &[Vec<Rect>; 2]) -> Vec<Rect> {
+pub fn rects_by_tile(order: &[TabId], columns: &Columns, slots: &[Vec<Rect>]) -> Vec<Rect> {
     let mut out = vec![
         Rect {
             x: 0,
@@ -413,21 +456,32 @@ pub fn rects_by_tile(order: &[TabId], columns: &Columns, slots: &[Vec<Rect>; 2])
 }
 
 /// The per-column slot rects of a committed layout, from rects in `order`.
-pub fn slots_of(columns: &Columns, order: &[TabId], rects: &[Rect]) -> [Vec<Rect>; 2] {
-    [0, 1].map(|column| {
-        columns[column]
-            .iter()
-            .filter_map(|tile| {
-                order
-                    .iter()
-                    .position(|id| id == tile)
-                    .and_then(|index| rects.get(index).copied())
-            })
-            .collect()
-    })
+pub fn slots_of(columns: &Columns, order: &[TabId], rects: &[Rect]) -> Vec<Vec<Rect>> {
+    columns
+        .iter()
+        .map(|tiles| {
+            tiles
+                .iter()
+                .filter_map(|tile| {
+                    order
+                        .iter()
+                        .position(|id| id == tile)
+                        .and_then(|index| rects.get(index).copied())
+                })
+                .collect()
+        })
+        .collect()
 }
 
-/// The drop under the pointer. The gap band wins over the tile under it.
+/// A column's left and right edges.
+fn column_span(slots: &[Rect]) -> Option<(i32, i32)> {
+    let first = slots.first()?;
+    Some((first.x, first.x + first.w))
+}
+
+/// The drop under the pointer. Between columns, left of the first and right
+/// of the last is a new column (P2bp, Gimbal Text's M2c2); inside a column,
+/// the gap band wins over the tile under it.
 pub fn drop_at(
     columns: &Columns,
     order: &[TabId],
@@ -435,17 +489,28 @@ pub fn drop_at(
     from: TabId,
     px: i32,
     py: i32,
-    scale: f64,
+    gap: i32,
 ) -> Option<Drop> {
     let slots = slots_of(columns, order, rects);
-    let gap = scaled(GAP_L, scale);
+    let spans: Vec<(i32, i32)> = slots.iter().filter_map(|s| column_span(s)).collect();
+    if spans.len() != slots.len() || spans.is_empty() {
+        return None;
+    }
+    if px < spans[0].0 {
+        return Some(Drop::NewColumn { at: 0 });
+    }
+    for column in 1..spans.len() {
+        if px >= spans[column - 1].1 && px < spans[column].0 {
+            return Some(Drop::NewColumn { at: column });
+        }
+    }
+    if px >= spans[spans.len() - 1].1 {
+        return Some(Drop::NewColumn { at: spans.len() });
+    }
     for (column, s) in slots.iter().enumerate() {
         let n = s.len();
-        if n == 0 {
-            continue;
-        }
-        let (x, w) = (s[0].x, s[0].w);
-        if px < x || px >= x + w {
+        let (x, right) = spans[column];
+        if px < x || px >= right {
             continue;
         }
         for row in 1..=n {
@@ -460,10 +525,8 @@ pub fn drop_at(
                 return Some(Drop::Insert { column, row });
             }
         }
-    }
-    for (column, tiles) in columns.iter().enumerate() {
-        for (row, tile) in tiles.iter().enumerate() {
-            if *tile != from && slots[column][row].contains(px, py) {
+        for (row, tile) in columns[column].iter().enumerate() {
+            if *tile != from && s[row].contains(px, py) {
                 return Some(Drop::Swap(*tile));
             }
         }
@@ -471,75 +534,110 @@ pub fn drop_at(
     None
 }
 
-/// The drop line's rect: across the target column at the gap.
-pub fn drop_line(slots: &[Vec<Rect>; 2], drop: Drop, scale: f64) -> Option<Rect> {
-    let Drop::Insert { column, row } = drop else {
-        return None;
-    };
-    let s = slots.get(column)?;
-    let n = s.len();
-    if n == 0 {
-        return None;
+/// The drop line's rect: across the target column at the gap for an insert,
+/// or down the visible height at the new column's place for `NewColumn`.
+pub fn drop_line(slots: &[Vec<Rect>], drop: Drop, view: Viewport, scroll: i32) -> Option<Rect> {
+    let gap = view.gap_px();
+    let thin = scaled(LINE_THIN, view.scale).max(1);
+    match drop {
+        Drop::Insert { column, row } => {
+            let s = slots.get(column)?;
+            let n = s.len();
+            if n == 0 {
+                return None;
+            }
+            let y = if row < n {
+                s[row].y - gap / 2
+            } else {
+                s[n - 1].y + s[n - 1].h + gap / 2
+            };
+            Some(Rect {
+                x: s[0].x,
+                y: y - thin / 2,
+                w: s[0].w,
+                h: thin,
+            })
+        }
+        Drop::NewColumn { at } => {
+            let spans: Vec<(i32, i32)> = slots.iter().filter_map(|s| column_span(s)).collect();
+            let left = match at.checked_sub(1) {
+                Some(before) => spans.get(before)?.1,
+                None => spans.first()?.0 - gap,
+            };
+            let right = spans.get(at).map_or(left + gap, |span| span.0);
+            Some(Rect {
+                x: (left + right - thin) / 2,
+                y: scroll.max(0),
+                w: thin,
+                h: view.frame().inner_h,
+            })
+        }
+        Drop::Swap(_) => None,
     }
-    let gap = scaled(GAP_L, scale);
-    let thin = scaled(LINE_THIN, scale).max(1);
-    let y = if row < n {
-        s[row].y - gap / 2
-    } else {
-        s[n - 1].y + s[n - 1].h + gap / 2
-    };
-    Some(Rect {
-        x: s[0].x,
-        y: y - thin / 2,
-        w: s[0].w,
-        h: thin,
-    })
 }
 
 /// A border under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Border {
-    Columns,
-    Heights { column: usize, row: usize },
+    /// The border on the right of `column`, between it and the next.
+    Width(usize),
+    Heights {
+        column: usize,
+        row: usize,
+    },
 }
 
-/// The whole strip between two stacked tiles grabs: the gap down to the lower
-/// frame's top, which follows that frame when it is stuck.
+/// The border under the pointer: the whole gutter between two columns, or the
+/// gap between two stacked tiles down to the lower frame's top (which follows
+/// that frame when it is stuck). At a 0 px gap there is no gutter, so a
+/// `GAP_S`-wide band centred on the shared line keeps both kinds draggable
+/// (Gimbal Text's M2c3). A bar is never a border.
 pub fn border_at(
-    slots: &[Vec<Rect>; 2],
+    slots: &[Vec<Rect>],
     x: i32,
     y: i32,
     scroll: i32,
-    visible_h: i32,
-    scale: f64,
+    view: Viewport,
 ) -> Option<Border> {
-    let (left, right) = (&slots[0], &slots[1]);
-    if !left.is_empty() && !right.is_empty() {
-        let left_end = left[0].x + left[0].w;
-        let right_start = right[0].x;
-        let bottom = left
-            .iter()
-            .chain(right.iter())
-            .map(|r| r.y + r.h)
-            .max()
-            .unwrap_or(0);
-        if x >= left_end && x <= right_start && y >= 0 && y <= bottom {
-            return Some(Border::Columns);
-        }
-    }
+    let scale = view.scale;
+    let gap = view.gap_px();
+    let grab = scaled(GAP_S, scale);
     let minimum = min_frame_height(scale);
     for (column, s) in slots.iter().enumerate() {
-        if s.len() < 2 {
+        let Some((left, right)) = column_span(s) else {
             continue;
+        };
+        if let Some(next) = slots.get(column + 1)
+            && let Some((next_left, _)) = column_span(next)
+        {
+            let bottom = s
+                .iter()
+                .chain(next.iter())
+                .map(|r| r.y + r.h)
+                .max()
+                .unwrap_or(0);
+            let top = s.iter().chain(next.iter()).map(|r| r.y).min().unwrap_or(0);
+            let in_gutter = if gap == 0 {
+                x >= right - grab / 2 && x < right + grab / 2
+            } else {
+                x >= right && x < next_left
+            };
+            if in_gutter && y >= top.max(0) && y <= bottom {
+                return Some(Border::Width(column));
+            }
         }
-        let (x0, w) = (s[0].x, s[0].w);
-        if x < x0 || x >= x0 + w {
+        if x < left || x >= right {
             continue;
         }
         for row in 1..s.len() {
-            let top = s[row - 1].y + s[row - 1].h;
-            let next_frame_top = stuck_geometry(s[row], scroll, visible_h, minimum).frame.y;
-            if y >= top && y < next_frame_top {
+            let edge = s[row - 1].y + s[row - 1].h;
+            let next_frame_top = stuck_geometry(s[row], scroll, view.h, minimum).frame.y;
+            let hit = if gap == 0 {
+                y >= edge - grab / 2 && y < edge + grab / 2 && y < next_frame_top + grab / 2
+            } else {
+                y >= edge && y < next_frame_top
+            };
+            if hit {
                 return Some(Border::Heights { column, row });
             }
         }
@@ -555,6 +653,8 @@ pub struct Board<'a> {
 }
 
 /// The live drag layout: the drop under the pointer and every tile's rect.
+/// A drop that would change the column count keeps the current columns in
+/// the preview (the other tiles stay put) and shows the drop line instead.
 pub fn drag_layout(
     board: &Board<'_>,
     order: &[TabId],
@@ -578,21 +678,23 @@ pub fn drag_layout(
         from_id,
         px,
         py,
-        board.view.scale,
+        board.view.gap_px(),
     );
     if let Some(drop) = target {
         match apply_drop(&board.layout.columns, from_id, drop) {
-            Some(next) => {
-                let next_heights =
-                    heights_after_change(&board.layout.columns, &board.layout.heights, &next);
-                let mut slots = layout_grid(
-                    &next,
-                    &next_heights,
-                    board.layout.width_permille,
-                    board.view,
-                );
-                offset_slots(&mut slots, board.view.h, board.view.scale, board.scroll);
-                for (column, tiles) in next.iter().enumerate() {
+            Some(next) if next.len() == board.layout.columns.len() => {
+                let next_state = LayoutState {
+                    heights: heights_after_change(
+                        &board.layout.columns,
+                        &board.layout.heights,
+                        &next,
+                    ),
+                    widths: board.layout.widths.clone(),
+                    columns: next,
+                };
+                let mut slots = layout(&next_state, board.view);
+                offset_slots(&mut slots, board.view, board.scroll);
+                for (column, tiles) in next_state.columns.iter().enumerate() {
                     for (row, tile) in tiles.iter().enumerate() {
                         if let (Some(slot), Some(index)) = (
                             slots[column].get(row),
@@ -603,6 +705,7 @@ pub fn drag_layout(
                     }
                 }
             }
+            Some(_) => {}
             None => target = None,
         }
     }
@@ -613,15 +716,6 @@ pub fn drag_layout(
         h: rect.h,
     };
     (target, out)
-}
-
-fn layout_grid(
-    columns: &Columns,
-    heights: &[Heights; 2],
-    width_permille: u16,
-    view: Viewport,
-) -> [Vec<Rect>; 2] {
-    layout(columns, heights, width_permille, view.w, view.h, view.scale)
 }
 
 /// The title-bar hit test: which tile's drawn bar holds the point.
@@ -691,9 +785,15 @@ enum Drag {
         grab: (i32, i32),
         press: (i32, i32),
         targets: Vec<Rect>,
+        /// The scroll (x, y) when the drag started, restored on a cancel or
+        /// an invalid drop.
+        start_scroll: (f64, f64),
     },
+    /// The border on the right of `column`. `shown` is every column's drawn
+    /// width in design px when the drag started.
     Width {
-        permille: u16,
+        column: usize,
+        shown: Vec<i32>,
         press_x: i32,
     },
     Height {
@@ -725,6 +825,9 @@ struct Inner {
     window: WindowId,
     process: Weak<Process>,
     status: Rc<crate::folder::StatusLine>,
+    /// The scroller and the Add Column button beside it (P2bp, as Text).
+    root: gtk::Box,
+    add: gtk::Button,
     outer: gtk::ScrolledWindow,
     fixed: gtk::Fixed,
     line: gtk::Box,
@@ -740,6 +843,18 @@ struct Inner {
     menu_blocked: Cell<bool>,
     cursor: Cell<Cursor>,
     scroll_pending: Cell<bool>,
+    /// The pane gap in design px (`[view] split_gap`).
+    gap: Cell<u32>,
+    /// The horizontal scroll, in content px.
+    hscroll: Cell<i32>,
+    /// The pointer in viewport coordinates during a tile drag, for edge
+    /// scrolling, and whether the edge-scroll tick runs.
+    edge_pointer: Cell<Option<(f64, f64)>>,
+    edge_ticking: Cell<bool>,
+    /// The running scroll-into-view animation.
+    focus_scroll: RefCell<Option<adw::TimedAnimation>>,
+    /// The last summary line logged, so scrolling doesn't repeat it.
+    last_summary: RefCell<String>,
 }
 
 #[derive(Clone)]
@@ -763,26 +878,47 @@ impl SplitView {
 
         let outer = gtk::ScrolledWindow::new();
         outer.set_child(Some(&fixed));
-        outer.set_policy(gtk::PolicyType::External, gtk::PolicyType::Automatic);
+        // P2bp: columns past the minimum width scroll sideways.
+        outer.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
         outer.set_propagate_natural_width(false);
         outer.set_propagate_natural_height(false);
         outer.set_vexpand(true);
         outer.set_hexpand(true);
+
+        // From gimbal-text 65131ff: crates/gt-ui/src/split.rs. The Add Column
+        // button sits in its own strip right of the scroller, so it stays at
+        // the visible right edge and never covers a tile.
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, scaled(GAP_S, scale));
+        root.add_css_class("gl-split");
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+        root.append(&outer);
+        let add = gtk::Button::new();
+        add.add_css_class("gl-icon-button");
+        add.add_css_class("gl-split-add");
+        add.set_valign(gtk::Align::Start);
+        add.set_tooltip_text(Some("Add Column"));
+        add.update_property(&[gtk::accessible::Property::Label("Add Column")]);
+        add.set_child(Some(&gtk::Image::from_icon_name("list-add-symbolic")));
+        root.append(&add);
+        let gap = process.split_gap();
 
         let this = Self {
             inner: Rc::new(Inner {
                 window,
                 process: Rc::downgrade(process),
                 status,
+                root,
+                add,
                 outer,
                 fixed,
                 line,
                 tiles: RefCell::new(Vec::new()),
                 slots: RefCell::new(HashMap::new()),
                 model: RefCell::new(LayoutState {
-                    columns: [Vec::new(), Vec::new()],
-                    heights: [Heights::Default, Heights::Default],
-                    width_permille: 500,
+                    columns: Vec::new(),
+                    heights: Vec::new(),
+                    widths: Vec::new(),
                 }),
                 preview: RefCell::new(None),
                 view: Cell::new((1200, 1280)),
@@ -793,14 +929,31 @@ impl SplitView {
                 menu_blocked: Cell::new(false),
                 cursor: Cell::new(Cursor::None),
                 scroll_pending: Cell::new(false),
+                gap: Cell::new(gap),
+                hscroll: Cell::new(0),
+                edge_pointer: Cell::new(None),
+                edge_ticking: Cell::new(false),
+                focus_scroll: RefCell::new(None),
+                last_summary: RefCell::new(String::new()),
             }),
         };
         this.wire();
         this
     }
 
-    pub fn widget(&self) -> &gtk::ScrolledWindow {
-        &self.inner.outer
+    pub fn widget(&self) -> &gtk::Box {
+        &self.inner.root
+    }
+
+    /// The pane gap changed (`view.split-gap-*`): relay out with motion,
+    /// keeping hand widths and heights.
+    pub fn set_gap(&self, gap: u32) {
+        if self.inner.gap.replace(gap) == gap {
+            return;
+        }
+        crate::log!("split", "pane gap {gap} px");
+        self.inner.refresh_joins();
+        self.inner.relayout(true);
     }
 
     pub fn show(&self, window: &Window, group: &Group, restore: bool) {
@@ -968,6 +1121,30 @@ impl SplitView {
                     }
                 }
             });
+        // Sideways scrolling moves nothing in content coordinates; it is only
+        // remembered for the log.
+        let weak = Rc::downgrade(&self.inner);
+        self.inner
+            .outer
+            .hadjustment()
+            .connect_value_changed(move |adj| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.hscroll.set(adj.value().round() as i32);
+                }
+            });
+
+        let weak = Rc::downgrade(&self.inner);
+        self.inner.add.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade()
+                && let Some(process) = inner.process.upgrade()
+            {
+                process.dispatch_for_window(
+                    inner.window,
+                    fm_core::command::Caller::Ui,
+                    fm_core::command::Invocation::new("split.add-column", Vec::new()),
+                );
+            }
+        });
 
         let drag = gtk::GestureDrag::new();
         let weak = Rc::downgrade(&self.inner);
@@ -1058,6 +1235,11 @@ fn default_rule() -> SortRule {
     }
 }
 
+/// The pure `layout`, under a name no local variable shadows.
+fn split_layout(state: &LayoutState, view: Viewport) -> Vec<Vec<Rect>> {
+    layout(state, view)
+}
+
 fn flatten(columns: &Columns) -> Vec<TabId> {
     columns.iter().flatten().copied().collect()
 }
@@ -1069,6 +1251,7 @@ impl Inner {
             w,
             h,
             scale: self.scale.get(),
+            gap: self.gap.get(),
         }
     }
 
@@ -1083,15 +1266,16 @@ impl Inner {
         let layout = self.current_layout();
         let order = flatten(&layout.columns);
         let view = self.viewport();
-        let mut slots = layout_grid(
-            &layout.columns,
-            &layout.heights,
-            layout.width_permille,
-            view,
-        );
-        offset_slots(&mut slots, view.h, view.scale, self.scroll.get());
+        let mut slots = split_layout(&layout, view);
+        offset_slots(&mut slots, view, self.scroll.get());
         let rects = rects_by_tile(&order, &layout.columns, &slots);
         (order, rects)
+    }
+
+    /// The committed (or previewed) layout's slots before the pinned-column
+    /// offsets, for the body size.
+    fn base_slots(&self) -> Vec<Vec<Rect>> {
+        split_layout(&self.current_layout(), self.viewport())
     }
 
     fn view_of(&self, id: TabId) -> Option<Rc<FolderView>> {
@@ -1103,17 +1287,155 @@ impl Inner {
     }
 
     fn show(self: &Rc<Self>, window: &Window, group: &Group, restore: bool) {
+        let old_columns = self.model.borrow().columns.len();
         *self.model.borrow_mut() = LayoutState::from_layout(&group.layout);
         let order = flatten(&group.layout.columns);
         self.sync_tiles(&order, window, group, restore);
-        self.focused.set(Some(window.focused_tab));
+        let previous = self.focused.replace(Some(window.focused_tab));
         self.update_gates(window.focused_tab);
         let (order, rects) = self.rects();
         if rects.iter().any(|rect| rect.w > 0 && rect.h > 0) {
             self.place_all(&order, &rects, true);
         }
         self.refresh_classes(window.focused_tab);
+        self.refresh_joins();
         self.log_layout();
+        // P2bp, as Text: the focused tile scrolls into view when the focus
+        // moves to it, or when a column comes or goes around it.
+        if previous != Some(window.focused_tab) || old_columns != group.layout.columns.len() {
+            self.schedule_focus_scroll(window.focused_tab);
+        }
+    }
+
+    /// At a 0 px gap the tiles touch: each frame drops the border it shares
+    /// with the next tile and squares the corners that meet, so one line is
+    /// drawn instead of two (Gimbal Text's M2c3 join classes).
+    fn refresh_joins(&self) {
+        let joined = self.gap.get() == 0;
+        let columns = self.model.borrow().columns.clone();
+        let count = columns.len();
+        for tile in self.tiles.borrow().iter() {
+            let place = columns.iter().enumerate().find_map(|(column, tiles)| {
+                tiles
+                    .iter()
+                    .position(|id| *id == tile.id)
+                    .map(|row| (column, row, tiles.len()))
+            });
+            let (left, right, top, bottom) = match place {
+                Some((column, row, rows)) if joined => {
+                    (column > 0, column + 1 < count, row > 0, row + 1 < rows)
+                }
+                _ => (false, false, false, false),
+            };
+            for (class, on) in [
+                ("join-left", left),
+                ("join-right", right),
+                ("join-top", top),
+                ("join-bottom", bottom),
+            ] {
+                if on {
+                    tile.frame.add_css_class(class);
+                } else {
+                    tile.frame.remove_css_class(class);
+                }
+            }
+        }
+    }
+
+    /// Scroll `id` into view once GTK has the new layout's adjustments.
+    fn schedule_focus_scroll(self: &Rc<Self>, id: TabId) {
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(inner) = weak.upgrade()
+                && inner.drag.borrow().is_none()
+                && inner.focused.get() == Some(id)
+            {
+                inner.scroll_into_view(id, true);
+            }
+        });
+    }
+
+    /// Bring the tile into view on both axes with the shared motion, keeping
+    /// a pane gap of margin where the body allows it.
+    fn scroll_into_view(self: &Rc<Self>, id: TabId, wait_for_range: bool) {
+        let (order, rects) = self.rects();
+        let Some(rect) = order
+            .iter()
+            .position(|candidate| *candidate == id)
+            .and_then(|index| rects.get(index).copied())
+        else {
+            return;
+        };
+        let hadj = self.outer.hadjustment();
+        let vadj = self.outer.vadjustment();
+        let view = self.viewport();
+        let margin = view.gap_px();
+        // Clamp to the body this layout asks for, not the adjustment's upper:
+        // right after Add Column GTK hasn't grown the range yet, and the
+        // animation's later frames land once it has.
+        let (body_w, body_h) = body_size(&self.base_slots(), view);
+        let target = |adj: &gtk::Adjustment, start: i32, end: i32, body: i32| -> f64 {
+            let value = adj.value();
+            let page = adj.page_size();
+            let (start, end) = (f64::from(start - margin), f64::from(end + margin));
+            let wanted = if start < value {
+                start
+            } else if end > value + page {
+                (end - page).min(start)
+            } else {
+                value
+            };
+            wanted.clamp(0.0, (f64::from(body) - page).max(0.0))
+        };
+        let x = target(&hadj, rect.x, rect.x + rect.w, body_w);
+        // A stuck or pinned tile is already at the view's top; only a tile
+        // below the view, or a tall column's tile above it, moves the view.
+        let y = target(
+            &vadj,
+            rect.y,
+            rect.y + rect.h.min(vadj.page_size() as i32),
+            body_h,
+        );
+        let (from_x, from_y) = (hadj.value(), vadj.value());
+        if (x - from_x).abs() < 0.5 && (y - from_y).abs() < 0.5 {
+            return;
+        }
+        // Right after Add Column the adjustment still has the old range, and
+        // every animation frame would clamp to it. Wait once for GTK to grow
+        // the range, then scroll.
+        let short = |adj: &gtk::Adjustment, value: f64| value + adj.page_size() > adj.upper() + 0.5;
+        if wait_for_range && (short(&hadj, x) || short(&vadj, y)) {
+            let adj = if short(&hadj, x) { hadj } else { vadj };
+            let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
+            let weak = Rc::downgrade(self);
+            let handler_in = handler.clone();
+            let id_handler = adj.connect_notify_local(Some("upper"), move |adj, _| {
+                if let Some(handler) = handler_in.borrow_mut().take() {
+                    adj.disconnect(handler);
+                }
+                if let Some(inner) = weak.upgrade()
+                    && inner.focused.get() == Some(id)
+                {
+                    inner.scroll_into_view(id, false);
+                }
+            });
+            *handler.borrow_mut() = Some(id_handler);
+            return;
+        }
+        crate::log!(
+            "split",
+            "scroll to tile {id}: x {from_x:.0} -> {x:.0}, y {from_y:.0} -> {y:.0}"
+        );
+        if let Some(old) = self.focus_scroll.borrow_mut().take() {
+            old.skip();
+        }
+        let target = adw::CallbackAnimationTarget::new(move |v| {
+            hadj.set_value(from_x + (x - from_x) * v);
+            vadj.set_value(from_y + (y - from_y) * v);
+        });
+        let animation = adw::TimedAnimation::new(&self.outer, 0.0, 1.0, motion::ms(200), target);
+        *self.focus_scroll.borrow_mut() = Some(animation.clone());
+        animation.play();
     }
 
     fn sync_tiles(self: &Rc<Self>, order: &[TabId], window: &Window, group: &Group, restore: bool) {
@@ -1284,6 +1606,10 @@ impl Inner {
     }
 
     fn place_all(self: &Rc<Self>, order: &[TabId], rects: &[Rect], animate: bool) {
+        // The body's size sets both scroll ranges: wider than the view once
+        // the columns pass their minimum width (P2bp).
+        let (body_w, body_h) = body_size(&self.base_slots(), self.viewport());
+        self.fixed.set_size_request(body_w, body_h);
         for (index, id) in order.iter().enumerate() {
             let Some(rect) = rects.get(index).copied() else {
                 continue;
@@ -1363,11 +1689,30 @@ impl Inner {
             .collect();
         crate::log_verbose!(
             "split",
-            "layout columns {:?} heights {:?} share {} at scale {scale:.2}; rects {rects:?}; bars {bars:?}; actual {actual:?}; bar sizes {bar_actual:?}",
+            "layout columns {:?} heights {:?} widths {:?} at scale {scale:.2}; rects {rects:?}; bars {bars:?}; actual {actual:?}; bar sizes {bar_actual:?}",
             layout.columns,
             layout.heights,
-            layout.width_permille
+            layout.widths
         );
+        // One line per distinct layout (P2bp): the drawn column widths, the
+        // body against the view, and the horizontal scroll.
+        let slots = self.base_slots();
+        let widths: Vec<i32> = slots
+            .iter()
+            .filter_map(|column| column.first().map(|rect| rect.w))
+            .collect();
+        let (body_w, _) = body_size(&slots, view);
+        let summary = format!(
+            "{} columns, widths {widths:?}, gap {} px, body {body_w} of {}, scroll x={}",
+            layout.columns.len(),
+            view.gap,
+            view.w,
+            self.hscroll.get()
+        );
+        if *self.last_summary.borrow() != summary {
+            crate::log!("split", "{summary}");
+            *self.last_summary.borrow_mut() = summary;
+        }
     }
 
     fn schedule_scroll(self: &Rc<Self>) {
@@ -1524,7 +1869,7 @@ impl Inner {
             .map(|(x, y)| (x.round() as i32, y.round() as i32))
             .unwrap_or((sx.round() as i32, sy.round() as i32));
         let slots = slots_of(&self.current_layout().columns, &order, &rects);
-        let border = border_at(&slots, px, py, scroll, view.h, scale);
+        let border = border_at(&slots, px, py, scroll, view);
         crate::log!("split", "border press at ({px}, {py}) hit {border:?}");
         if let Some(id) = bar_at(&order, &rects, px, py, scroll, view.h, scale) {
             let Some(index) = order.iter().position(|candidate| *candidate == id) else {
@@ -1541,18 +1886,33 @@ impl Inner {
         };
         let layout = self.current_layout();
         match border {
-            Border::Columns => {
-                let current = self.current_layout();
-                *self.preview.borrow_mut() = Some(current);
+            Border::Width(column) => {
+                // Text's M2c2: capture every drawn width in design px, so the
+                // drag changes only the column on the border's left and
+                // pushes the ones after it.
+                let shown: Vec<i32> = slots
+                    .iter()
+                    .map(|column| {
+                        column
+                            .first()
+                            .map(|rect| (f64::from(rect.w) / scale).round() as i32)
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                *self.preview.borrow_mut() = Some(layout);
                 *self.drag.borrow_mut() = Some(Drag::Width {
-                    permille: layout.width_permille,
+                    column,
+                    shown,
                     press_x: px,
                 });
-                crate::log!("split", "resizing the column border from x {px}");
+                crate::log!(
+                    "split",
+                    "resizing the border right of column {column} from x {px}"
+                );
             }
             Border::Heights { column, row } => {
-                let f = frame(view.w, view.h, scale);
-                let total = layout.columns[0].len() + layout.columns[1].len();
+                let f = view.frame();
+                let total: usize = layout.columns.iter().map(Vec::len).sum();
                 let heights = match &layout.heights[column] {
                     Heights::Default => slots[column]
                         .iter()
@@ -1597,6 +1957,10 @@ impl Inner {
             grab: (px - rect.x, py - rect.y),
             press: (px, py),
             targets: rects,
+            start_scroll: (
+                self.outer.hadjustment().value(),
+                self.outer.vadjustment().value(),
+            ),
         });
         let current = self.current_layout();
         *self.preview.borrow_mut() = Some(current);
@@ -1623,28 +1987,32 @@ impl Inner {
                 grab,
                 press,
                 targets,
+                ..
             } => {
                 let (px, py) = pointer_in_fixed(&self.fixed, gesture.current_event().as_ref())
                     .map(|(x, y)| (x.round() as i32, y.round() as i32))
                     .unwrap_or((press.0 + dx.round() as i32, press.1 + dy.round() as i32));
+                // The pointer against the visible area, for edge scrolling.
+                let vx = f64::from(px) - self.outer.hadjustment().value();
+                let vy = f64::from(py) - self.outer.vadjustment().value();
+                self.edge_pointer.set(Some((vx, vy)));
+                self.ensure_edge_tick();
                 self.update_tile_drag(from, from_index, grab, press, targets, px, py);
             }
-            Drag::Width { permille, press_x } => {
+            Drag::Width {
+                column,
+                shown,
+                press_x,
+            } => {
                 let view = self.viewport();
-                let f = frame(view.w, view.h, view.scale);
-                let avail = (f.inner_w - f.gutter).max(1);
                 let (px, _) = pointer_in_fixed(&self.fixed, gesture.current_event().as_ref())
                     .map(|(x, _)| (x.round() as i32, 0))
                     .unwrap_or((press_x + dx.round() as i32, 0));
-                let share = width_share_after_drag(
-                    f64::from(permille) / 1000.0,
-                    avail,
-                    px - press_x,
-                    min_column_width(view.scale),
-                );
-                let next = (share * 1000.0).round().clamp(0.0, 1000.0) as u16;
+                let design_dx = (f64::from(px - press_x) / view.scale).round() as i32;
+                let widths = widths_after_drag(&shown, column, design_dx, TILE_MIN_W as i32);
+                crate::log!("split", "border drag dx {} widths {widths:?}", px - press_x);
                 if let Some(preview) = self.preview.borrow_mut().as_mut() {
-                    preview.width_permille = next;
+                    preview.widths = widths.into_iter().map(Width::Hand).collect();
                 }
                 self.relayout(false);
             }
@@ -1659,7 +2027,7 @@ impl Inner {
                     .map(|(_, y)| (0, y.round() as i32))
                     .unwrap_or((0, press_y + dy.round() as i32));
                 let dragged = py - press_y;
-                let f = frame(view.w, view.h, view.scale);
+                let f = view.frame();
                 let design_dy = (dragged as f64 / view.scale).round() as i32;
                 let visible = (f.inner_h as f64 / view.scale).round() as i32;
                 let gap = (f.gutter as f64 / view.scale).round() as i32;
@@ -1683,6 +2051,86 @@ impl Inner {
                 self.relayout(false);
             }
         }
+    }
+
+    /// Scroll the body while a dragged tile is held near an edge of the
+    /// visible area, on both axes (Gimbal Text's M2c2). One tick per frame
+    /// time; it stops itself when the tile drag ends.
+    fn ensure_edge_tick(self: &Rc<Self>) {
+        if self.edge_ticking.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if inner.edge_tick() {
+                glib::ControlFlow::Continue
+            } else {
+                inner.edge_ticking.set(false);
+                inner.edge_pointer.set(None);
+                glib::ControlFlow::Break
+            }
+        });
+    }
+
+    /// One edge-scroll step. Returns whether a tile drag is still running.
+    fn edge_tick(self: &Rc<Self>) -> bool {
+        let Some(Drag::Tile {
+            from,
+            from_index,
+            grab,
+            press,
+            targets,
+            ..
+        }) = self.drag.borrow().clone()
+        else {
+            return false;
+        };
+        let Some((vx, vy)) = self.edge_pointer.get() else {
+            return true;
+        };
+        let scale = self.scale.get();
+        let band = f64::from(scaled(GAP_2XL * 2.0, scale));
+        let fastest = f64::from(scaled(GAP_L, scale));
+        let speed = |position: f64, page: f64| -> f64 {
+            if position < band {
+                -fastest * ((band - position) / band).clamp(0.0, 1.0)
+            } else if position > page - band {
+                fastest * ((position - (page - band)) / band).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let mut moved = false;
+        for (adj, position) in [
+            (self.outer.hadjustment(), vx),
+            (self.outer.vadjustment(), vy),
+        ] {
+            let step = speed(position, adj.page_size());
+            if step.abs() < 0.5 {
+                continue;
+            }
+            let max = (adj.upper() - adj.page_size()).max(adj.lower());
+            let next = (adj.value() + step).clamp(adj.lower(), max);
+            if (next - adj.value()).abs() >= 0.5 {
+                adj.set_value(next);
+                moved = true;
+            }
+        }
+        if moved {
+            let px = (vx + self.outer.hadjustment().value()).round() as i32;
+            let py = (vy + self.outer.vadjustment().value()).round() as i32;
+            self.update_tile_drag(from, from_index, grab, press, targets, px, py);
+        }
+        true
+    }
+
+    /// Put the scroll back where a cancelled or refused tile drag began.
+    fn restore_scroll(&self, start: (f64, f64)) {
+        self.outer.hadjustment().set_value(start.0);
+        self.outer.vadjustment().set_value(start.1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1734,12 +2182,20 @@ impl Inner {
             }
         }
         self.show_drop_line(drop);
+        let start_scroll = match &*self.drag.borrow() {
+            Some(Drag::Tile { start_scroll, .. }) => *start_scroll,
+            _ => (
+                self.outer.hadjustment().value(),
+                self.outer.vadjustment().value(),
+            ),
+        };
         *self.drag.borrow_mut() = Some(Drag::Tile {
             from,
             from_index,
             grab,
             press,
             targets: preview,
+            start_scroll,
         });
     }
 
@@ -1755,7 +2211,7 @@ impl Inner {
                     .unwrap_or((press.0 + dx.round() as i32, press.1 + dy.round() as i32));
                 self.finish_tile_drag(px, py);
             }
-            Drag::Width { permille, .. } => self.commit_width(permille),
+            Drag::Width { shown, .. } => self.commit_widths(shown),
             Drag::Height {
                 column, heights, ..
             } => self.commit_heights(column, heights),
@@ -1763,20 +2219,24 @@ impl Inner {
     }
 
     fn finish_tile_drag(self: &Rc<Self>, px: i32, py: i32) {
-        let Some(Drag::Tile { from, .. }) = self.drag.borrow().clone() else {
+        let Some(Drag::Tile {
+            from, start_scroll, ..
+        }) = self.drag.borrow().clone()
+        else {
             return;
         };
         self.set_bar_tooltips(true);
         let layout = self.current_layout();
         let view = self.viewport();
         let (order, rects) = self.rects();
-        let drop = drop_at(&layout.columns, &order, &rects, from, px, py, view.scale);
+        let drop = drop_at(&layout.columns, &order, &rects, from, px, py, view.gap_px());
         let accepted =
             drop.and_then(|d| apply_drop(&layout.columns, from, d).map(|next| (d, next)));
         let Some((drop, _next)) = accepted else {
             *self.drag.borrow_mut() = None;
             *self.preview.borrow_mut() = None;
             self.hide_drop_line();
+            self.restore_scroll(start_scroll);
             self.restore_tiles();
             crate::log!("split", "drag ended with no drop; sliding everything back");
             return;
@@ -1806,9 +2266,10 @@ impl Inner {
             return false;
         };
         match drag {
-            Drag::Tile { .. } => {
+            Drag::Tile { start_scroll, .. } => {
                 *self.preview.borrow_mut() = None;
                 self.set_bar_tooltips(true);
+                self.restore_scroll(start_scroll);
                 self.restore_tiles();
                 self.menu_blocked.set(true);
                 // The same right press must not open the context menu.
@@ -1816,8 +2277,10 @@ impl Inner {
                 glib::idle_add_local_once(move || weak.set(false));
                 crate::log!("split", "tile drag cancelled; sliding everything back");
             }
-            Drag::Width { permille, .. } => {
-                self.commit_width(permille);
+            Drag::Width { shown, .. } => {
+                // `take` already cleared the drag; the preview holds the
+                // sizes so far.
+                self.commit_widths(shown);
                 crate::log!("split", "border drag cancelled; its sizes stay");
             }
             Drag::Height {
@@ -1830,17 +2293,21 @@ impl Inner {
         true
     }
 
-    fn commit_width(self: &Rc<Self>, permille: u16) {
-        let permille = self
+    /// Write the dragged widths once, when the border drag ends. `shown` is
+    /// the fallback when the preview never changed.
+    fn commit_widths(self: &Rc<Self>, shown: Vec<i32>) {
+        let widths = self
             .preview
             .borrow()
             .as_ref()
-            .map(|preview| preview.width_permille)
-            .unwrap_or(permille);
+            .map(|preview| preview.widths.clone())
+            .filter(|widths| widths.iter().all(|width| matches!(width, Width::Hand(_))))
+            .unwrap_or_else(|| shown.into_iter().map(Width::Hand).collect());
         *self.drag.borrow_mut() = None;
         *self.preview.borrow_mut() = None;
+        crate::log!("split", "column widths {widths:?}");
         if let Some(process) = self.process.upgrade() {
-            process.set_width_share(self.window, permille);
+            process.set_column_widths(self.window, widths);
         }
     }
 
@@ -1849,9 +2316,9 @@ impl Inner {
             .preview
             .borrow()
             .as_ref()
-            .and_then(|preview| match &preview.heights[column] {
-                Heights::Hand(values) => Some(values.clone()),
-                Heights::Default => None,
+            .and_then(|preview| match preview.heights.get(column) {
+                Some(Heights::Hand(values)) => Some(values.clone()),
+                _ => None,
             })
             .unwrap_or(heights);
         *self.drag.borrow_mut() = None;
@@ -1866,19 +2333,13 @@ impl Inner {
         let view = self.viewport();
         let scroll = self.scroll.get();
         let slots = slots_of(&self.current_layout().columns, &order, &rects);
-        match border_at(
-            &slots,
-            x.round() as i32,
-            y.round() as i32,
-            scroll,
-            view.h,
-            view.scale,
-        ) {
-            Some(Border::Columns) => {
+        match border_at(&slots, x.round() as i32, y.round() as i32, scroll, view) {
+            Some(Border::Width(_)) => {
+                let count = self.current_layout().columns.len();
                 if let Some(process) = self.process.upgrade() {
-                    process.set_width_share(self.window, 500);
+                    process.set_column_widths(self.window, vec![Width::Default; count]);
                 }
-                crate::log!("split", "reset the column border to equal shares");
+                crate::log!("split", "reset every column width to equal shares");
             }
             Some(Border::Heights { column, .. }) => {
                 if let Some(process) = self.process.upgrade() {
@@ -1895,15 +2356,8 @@ impl Inner {
         let view = self.viewport();
         let scroll = self.scroll.get();
         let slots = slots_of(&self.current_layout().columns, &order, &rects);
-        let cursor = match border_at(
-            &slots,
-            x.round() as i32,
-            y.round() as i32,
-            scroll,
-            view.h,
-            view.scale,
-        ) {
-            Some(Border::Columns) => Cursor::Width,
+        let cursor = match border_at(&slots, x.round() as i32, y.round() as i32, scroll, view) {
+            Some(Border::Width(_)) => Cursor::Width,
             Some(Border::Heights { .. }) => Cursor::Height,
             None => Cursor::None,
         };
@@ -1921,8 +2375,9 @@ impl Inner {
     fn show_drop_line(&self, drop: Option<Drop>) {
         let (order, rects) = self.rects();
         let slots = slots_of(&self.current_layout().columns, &order, &rects);
-        let scale = self.scale.get();
-        match drop.and_then(|d| drop_line(&slots, d, scale)) {
+        let view = self.viewport();
+        let scroll = self.scroll.get();
+        match drop.and_then(|d| drop_line(&slots, d, view, scroll)) {
             Some(rect) => {
                 let last = self.fixed.last_child();
                 self.line.insert_after(&self.fixed, last.as_ref());
@@ -1989,6 +2444,74 @@ impl Inner {
                     inner.window,
                     id,
                     fm_core::command::Invocation::new("tab.open-in-own-tab", Vec::new()),
+                );
+            }
+        });
+        // P2bp, Text's tile menu: moves that can't apply are shown dimmed.
+        let columns = self.model.borrow().columns.clone();
+        let column = columns.iter().position(|tiles| tiles.contains(&id));
+        let at_right_edge = column.is_some_and(|column| column + 1 == columns.len());
+        let can = |direction: FocusDir| -> bool {
+            let Some(column) = column else {
+                return false;
+            };
+            match direction {
+                FocusDir::Left => column
+                    .checked_sub(1)
+                    .and_then(|target| {
+                        fm_core::workspace::move_to_column(&columns, id, Some(target))
+                    })
+                    .is_some(),
+                FocusDir::Right => fm_core::workspace::move_to_column(
+                    &columns,
+                    id,
+                    (column + 1 < columns.len()).then_some(column + 1),
+                )
+                .is_some(),
+                FocusDir::Up => {
+                    fm_core::workspace::move_within_column(&columns, id, true).is_some()
+                }
+                FocusDir::Down => {
+                    fm_core::workspace::move_within_column(&columns, id, false).is_some()
+                }
+            }
+        };
+        for (label, command, direction) in [
+            ("Move Left", "split.move-tile-left", FocusDir::Left),
+            (
+                if at_right_edge {
+                    "Move to New Column"
+                } else {
+                    "Move Right"
+                },
+                "split.move-tile-right",
+                FocusDir::Right,
+            ),
+            ("Move Up", "split.move-tile-up", FocusDir::Up),
+            ("Move Down", "split.move-tile-down", FocusDir::Down),
+        ] {
+            let weak = Rc::downgrade(self);
+            menu_item_enabled(&popover, &menu, label, can(direction), move || {
+                if let Some(inner) = weak.upgrade()
+                    && let Some(process) = inner.process.upgrade()
+                {
+                    process.focus_tab_and_dispatch(
+                        inner.window,
+                        id,
+                        fm_core::command::Invocation::new(command, Vec::new()),
+                    );
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        menu_item(&popover, &menu, "Add Column", move || {
+            if let Some(inner) = weak.upgrade()
+                && let Some(process) = inner.process.upgrade()
+            {
+                process.focus_tab_and_dispatch(
+                    inner.window,
+                    id,
+                    fm_core::command::Invocation::new("split.add-column", Vec::new()),
                 );
             }
         });
@@ -2185,7 +2708,19 @@ fn close_tab(weak: &Weak<Inner>, id: TabId) {
 }
 
 fn menu_item(popover: &gtk::Popover, menu: &gtk::Box, text: &str, action: impl Fn() + 'static) {
+    menu_item_enabled(popover, menu, text, true, action);
+}
+
+/// A menu row that is shown but dimmed when it can't apply.
+fn menu_item_enabled(
+    popover: &gtk::Popover,
+    menu: &gtk::Box,
+    text: &str,
+    enabled: bool,
+    action: impl Fn() + 'static,
+) {
     let item = gtk::Button::new();
+    item.set_sensitive(enabled);
     item.add_css_class("gl-menu-item");
     item.set_child(Some(
         &gtk::Label::builder()
@@ -2213,6 +2748,38 @@ mod tests {
     };
 
     const VIEW: (i32, i32) = (1200, 1400);
+    /// The pane gap these tests use: 0.2.2's 24 px gutter. P2bp made the
+    /// margin the same value (it was `GAP_2XL`).
+    const GAP: u32 = 24;
+
+    fn gap() -> i32 {
+        GAP as i32
+    }
+
+    fn view() -> Viewport {
+        view_at(VIEW.0, VIEW.1, 1.0)
+    }
+
+    fn view_at(w: i32, h: i32, scale: f64) -> Viewport {
+        Viewport {
+            w,
+            h,
+            scale,
+            gap: GAP,
+        }
+    }
+
+    fn view_h(h: i32) -> Viewport {
+        view_at(VIEW.0, h, 1.0)
+    }
+
+    fn with(columns: &Columns, heights: &[Heights]) -> LayoutState {
+        LayoutState {
+            columns: columns.clone(),
+            heights: heights.to_vec(),
+            widths: vec![Width::Default; columns.len()],
+        }
+    }
 
     fn tab(raw: u64) -> TabId {
         TabId::from_raw(raw)
@@ -2222,16 +2789,13 @@ mod tests {
         ids.iter().map(|raw| tab(*raw)).collect()
     }
 
-    fn defaults() -> [Heights; 2] {
-        [Heights::Default, Heights::Default]
+    fn defaults() -> Vec<Heights> {
+        vec![Heights::Default, Heights::Default]
     }
 
     fn state(columns: Columns) -> LayoutState {
-        LayoutState {
-            columns,
-            heights: defaults(),
-            width_permille: 500,
-        }
+        let heights = vec![Heights::Default; columns.len()];
+        with(&columns, &heights)
     }
 
     fn order_of(columns: &Columns) -> Vec<TabId> {
@@ -2240,8 +2804,8 @@ mod tests {
         order
     }
 
-    fn slots(columns: &Columns, heights: &[Heights; 2]) -> [Vec<Rect>; 2] {
-        layout(columns, heights, 500, VIEW.0, VIEW.1, 1.0)
+    fn slots(columns: &Columns, heights: &[Heights]) -> Vec<Vec<Rect>> {
+        layout(&with(columns, heights), view())
     }
 
     fn rects_for(columns: &Columns) -> Vec<Rect> {
@@ -2255,26 +2819,30 @@ mod tests {
         let columns = initial_columns(&tabs(&[0, 1]));
         let s = slots(&columns, &defaults());
         assert_eq!(s[0][0].y, 0);
-        assert_eq!(s[0][0].h, VIEW.1 - scaled(GAP_2XL, 1.0));
-        assert_eq!(s[0][0].x, scaled(GAP_2XL, 1.0));
+        assert_eq!(s[0][0].h, VIEW.1 - gap());
+        assert_eq!(s[0][0].x, gap());
         assert_eq!(s[0][0].w, s[1][0].w);
-        assert_eq!(s[1][0].x, s[0][0].x + s[0][0].w + scaled(GAP_L, 1.0));
-        assert!(layout(&initial_columns(&tabs(&[])), &defaults(), 500, 0, 800, 1.0)[0].is_empty());
+        assert_eq!(s[1][0].x, s[0][0].x + s[0][0].w + gap());
+        assert!(
+            layout(&state(initial_columns(&tabs(&[]))), view_at(0, 800, 1.0))
+                .iter()
+                .all(Vec::is_empty)
+        );
     }
 
     #[test]
     fn uneven_columns_make_their_tiles_taller() {
         let three = rects_for(&initial_columns(&tabs(&[0, 1, 2])));
-        let avail = VIEW.1 - scaled(GAP_2XL, 1.0) - scaled(GAP_L, 1.0);
+        let avail = VIEW.1 - gap() - gap();
         assert_eq!(three[0].h, avail / 2);
-        assert_eq!(three[1].h, VIEW.1 - scaled(GAP_2XL, 1.0));
-        assert_eq!(three[2].y, three[0].h + scaled(GAP_L, 1.0));
-        assert!(three[2].y + three[2].h >= VIEW.1 - scaled(GAP_2XL, 1.0) - 1);
+        assert_eq!(three[1].h, VIEW.1 - gap());
+        assert_eq!(three[2].y, three[0].h + gap());
+        assert!(three[2].y + three[2].h >= VIEW.1 - gap() - 1);
         let four = rects_for(&initial_columns(&tabs(&[0, 1, 2, 3])));
         assert_eq!((four[0].h, four[1].h), (four[2].h, four[3].h));
         assert_eq!(four[2].y, four[3].y);
         let six = rects_for(&initial_columns(&tabs(&[0, 1, 2, 3, 4, 5])));
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+        let f = frame(VIEW.0, VIEW.1, 1.0, GAP);
         let half = (f.inner_h - f.gutter) / 2;
         assert_eq!(six[4].h, half);
         assert!(six[4].y + six[4].h > VIEW.1);
@@ -2289,7 +2857,7 @@ mod tests {
         let left_closed = columns_without(&four, tab(2));
         assert_eq!((left_closed[0].len(), left_closed[1].len()), (1, 2));
         let r = rects_for(&left_closed);
-        assert_eq!(r[0].x, scaled(GAP_2XL, 1.0));
+        assert_eq!(r[0].x, gap());
         assert!(r[0].h > r[1].h);
         let right_closed = columns_without(&four, tab(3));
         assert_eq!((right_closed[0].len(), right_closed[1].len()), (2, 1));
@@ -2314,7 +2882,7 @@ mod tests {
 
     #[test]
     fn a_hand_made_layout_survives_a_close_that_leaves_one_gap() {
-        let hand = [tabs(&[0, 1, 2]), tabs(&[3])];
+        let hand = vec![tabs(&[0, 1, 2]), tabs(&[3])];
         let after = columns_without(&hand, tab(2));
         assert_eq!(after, [tabs(&[0, 1]), tabs(&[3])]);
         assert_eq!((after[0].len(), after[1].len()), (2, 1));
@@ -2322,7 +2890,7 @@ mod tests {
 
     #[test]
     fn closing_the_lone_tile_rebalances() {
-        let hand = [tabs(&[0, 1, 2]), tabs(&[3])];
+        let hand = vec![tabs(&[0, 1, 2]), tabs(&[3])];
         let after = columns_without(&hand, tab(3));
         assert_eq!((after[0].len(), after[1].len()), (2, 1));
         assert_eq!(after, [tabs(&[0, 1]), tabs(&[2])]);
@@ -2367,15 +2935,15 @@ mod tests {
 
     #[test]
     fn a_drop_never_empties_a_column() {
-        let hand = [tabs(&[0, 1, 2]), tabs(&[3])];
+        let hand = vec![tabs(&[0, 1, 2]), tabs(&[3])];
         assert_eq!(columns_after_insert(&hand, tab(3), 0, 1), None);
         assert_eq!(
             apply_drop(&hand, tab(3), Drop::Insert { column: 0, row: 2 }),
             None
         );
-        let two = [tabs(&[0, 1]), tabs(&[2])];
+        let two = vec![tabs(&[0, 1]), tabs(&[2])];
         assert!(columns_after_insert(&two, tab(0), 1, 1).is_some());
-        let one = [tabs(&[0]), vec![]];
+        let one = vec![tabs(&[0]), vec![]];
         assert!(columns_after_insert(&one, tab(0), 0, 1).is_none());
     }
 
@@ -2385,7 +2953,6 @@ mod tests {
         let rects = rects_for(&four);
         let order = order_of(&four);
         let s = slots_of(&four, &order, &rects);
-        let gap = scaled(GAP_L, 1.0);
         let band = s[0][0].h / 5;
         let other = s[1][0];
         assert_eq!(
@@ -2396,11 +2963,11 @@ mod tests {
                 tab(0),
                 other.x + 10,
                 other.y + other.h / 2,
-                1.0
+                gap()
             ),
             Some(Drop::Swap(tab(1)))
         );
-        let gap_y = s[0][1].y - gap / 2;
+        let gap_y = s[0][1].y - gap() / 2;
         assert_eq!(
             drop_at(
                 &four,
@@ -2409,7 +2976,7 @@ mod tests {
                 tab(0),
                 s[0][0].x + 10,
                 gap_y - band + 1,
-                1.0
+                gap()
             ),
             Some(Drop::Insert { column: 0, row: 1 })
         );
@@ -2421,7 +2988,7 @@ mod tests {
                 tab(0),
                 s[0][0].x + 10,
                 gap_y - band - 1,
-                1.0
+                gap()
             ),
             None
         );
@@ -2434,7 +3001,7 @@ mod tests {
                 tab(0),
                 last.x + 10,
                 last.y + last.h + 2,
-                1.0
+                gap()
             ),
             Some(Drop::Insert { column: 0, row: 2 })
         );
@@ -2447,14 +3014,25 @@ mod tests {
                 tab(0),
                 lower.x + 10,
                 lower.y + lower.h / 2,
-                1.0
+                gap()
             ),
             Some(Drop::Swap(tab(2)))
         );
-        let gutter = s[0][0].x + s[0][0].w + gap / 2;
+        // P2bp: a gutter, the left margin and past the last column are new
+        // columns.
+        let gutter = s[0][0].x + s[0][0].w + gap() / 2;
         assert_eq!(
-            drop_at(&four, &order, &rects, tab(0), gutter, 300, 1.0),
-            None
+            drop_at(&four, &order, &rects, tab(0), gutter, 300, gap()),
+            Some(Drop::NewColumn { at: 1 })
+        );
+        assert_eq!(
+            drop_at(&four, &order, &rects, tab(0), s[0][0].x - 2, 300, gap()),
+            Some(Drop::NewColumn { at: 0 })
+        );
+        let right = s[1][0].x + s[1][0].w;
+        assert_eq!(
+            drop_at(&four, &order, &rects, tab(0), right + 2, 300, gap()),
+            Some(Drop::NewColumn { at: 2 })
         );
     }
 
@@ -2464,13 +3042,22 @@ mod tests {
         let rects = rects_for(&four);
         let order = order_of(&four);
         let s = slots_of(&four, &order, &rects);
-        let line = drop_line(&s, Drop::Insert { column: 0, row: 1 }, 1.0).unwrap();
+        let line = drop_line(&s, Drop::Insert { column: 0, row: 1 }, view(), 0).unwrap();
         assert_eq!(line.x, s[0][0].x);
         assert_eq!(line.w, s[0][0].w);
         assert_eq!(line.h, scaled(LINE_THIN, 1.0));
         assert!(line.y + line.h / 2 < s[0][1].y);
-        assert!(line.y > s[0][0].y + s[0][0].h - scaled(GAP_L, 1.0));
-        assert_eq!(drop_line(&s, Drop::Swap(tab(1)), 1.0), None);
+        assert!(line.y > s[0][0].y + s[0][0].h - gap());
+        assert_eq!(drop_line(&s, Drop::Swap(tab(1)), view(), 0), None);
+        // A new column's line runs down the gutter, from the scroll down the
+        // visible height.
+        let column = drop_line(&s, Drop::NewColumn { at: 1 }, view(), 300).unwrap();
+        assert_eq!(column.w, scaled(LINE_THIN, 1.0));
+        assert!(column.x > s[0][0].x + s[0][0].w && column.x < s[1][0].x);
+        assert_eq!(column.y, 300);
+        assert_eq!(column.h, view().frame().inner_h);
+        let edge = drop_line(&s, Drop::NewColumn { at: 2 }, view(), 0).unwrap();
+        assert!(edge.x > s[1][0].x + s[1][0].w);
     }
 
     #[test]
@@ -2479,7 +3066,7 @@ mod tests {
         let before = slots(&columns, &defaults());
         let above = before[0][0].h;
         let below = before[0][1].h;
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+        let f = frame(VIEW.0, VIEW.1, 1.0, GAP);
         let pushed = heights_after_push(
             &[above, below],
             1,
@@ -2498,9 +3085,9 @@ mod tests {
 
     #[test]
     fn dragging_up_shrinks_to_the_minimum_and_moves_the_rest_up() {
-        let columns = [tabs(&[0, 1, 2]), tabs(&[3])];
+        let columns = vec![tabs(&[0, 1, 2]), tabs(&[3])];
         let before = slots(&columns, &defaults());
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+        let f = frame(VIEW.0, VIEW.1, 1.0, GAP);
         let heights = default_heights(3, f.inner_h, f.gutter, 0, 1.0);
         let pushed = heights_after_push(
             &heights,
@@ -2523,10 +3110,10 @@ mod tests {
 
     #[test]
     fn the_last_tile_fills_a_column_shorter_than_the_view() {
-        let columns = [tabs(&[0, 1]), tabs(&[2])];
-        let heights = [Heights::Hand(vec![300, 300]), Heights::Default];
+        let columns = vec![tabs(&[0, 1]), tabs(&[2])];
+        let heights = vec![Heights::Hand(vec![300, 300]), Heights::Default];
         let s = slots(&columns, &heights);
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+        let f = frame(VIEW.0, VIEW.1, 1.0, GAP);
         assert_eq!(s[0][0].h, 300);
         assert_eq!(s[0][1].h, f.inner_h - f.gutter - 300);
         assert_eq!(s[0][1].y + s[0][1].h, f.inner_h);
@@ -2539,9 +3126,11 @@ mod tests {
 
     #[test]
     fn hand_heights_keep_their_design_px_through_resizes_and_scale_changes() {
-        let columns = [tabs(&[0, 1, 2]), tabs(&[3])];
-        let heights = [Heights::Hand(vec![500, 300, 200]), Heights::Default];
-        let at = |view_h: i32, scale: f64| layout(&columns, &heights, 500, 1200, view_h, scale);
+        let columns = vec![tabs(&[0, 1, 2]), tabs(&[3])];
+        let heights = vec![Heights::Hand(vec![500, 300, 200]), Heights::Default];
+        let at = |view_h: i32, scale: f64| {
+            layout(&with(&columns, &heights), view_at(1200, view_h, scale))
+        };
         let short = at(800, 1.0);
         let tall = at(1200, 1.0);
         for s in [&short, &tall] {
@@ -2549,17 +3138,17 @@ mod tests {
         }
         let half = at(800, 0.5);
         assert_eq!((half[0][0].h, half[0][1].h), (250, 150));
-        let f = frame(1200, 800, 0.5);
+        let f = frame(1200, 800, 0.5, GAP);
         assert_eq!(half[0][2].h, f.inner_h - 2 * f.gutter - 250 - 150);
     }
 
     #[test]
     fn a_reset_returns_to_the_equal_default() {
-        let columns = [tabs(&[0, 1]), tabs(&[2, 3])];
-        let hand = [Heights::Hand(vec![700, 200]), Heights::Default];
-        let dragged = layout(&columns, &hand, 500, VIEW.0, VIEW.1, 1.0);
+        let columns = vec![tabs(&[0, 1]), tabs(&[2, 3])];
+        let hand = vec![Heights::Hand(vec![700, 200]), Heights::Default];
+        let dragged = layout(&with(&columns, &hand), view());
         assert_ne!(dragged[0][0].h, dragged[0][1].h);
-        let reset = layout(&columns, &defaults(), 500, VIEW.0, VIEW.1, 1.0);
+        let reset = layout(&with(&columns, &defaults()), view());
         assert_eq!(reset[0][0].h, reset[0][1].h);
         let four = initial_columns(&tabs(&[0, 1, 2, 3]));
         let swapped = columns_after_swap(&four, tab(0), tab(1)).unwrap();
@@ -2574,34 +3163,139 @@ mod tests {
     fn a_column_that_grows_past_the_view_stops_being_pinned() {
         let columns = initial_columns(&tabs(&[0, 1, 2, 3]));
         let before = slots(&columns, &defaults());
-        assert!(column_fits(&before[0], VIEW.1, 1.0));
-        assert!(column_fits(&before[1], VIEW.1, 1.0));
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+        assert!(column_fits(&before[0], view_h(VIEW.1)));
+        assert!(column_fits(&before[1], view_h(VIEW.1)));
+        let f = frame(VIEW.0, VIEW.1, 1.0, GAP);
         let heights = default_heights(2, f.inner_h, f.gutter, 0, 1.0);
         let pushed =
             heights_after_push(&heights, 1, 800, min_slot_height(1.0), f.inner_h, f.gutter);
         let after = slots(&columns, &[Heights::Hand(pushed.stored), Heights::Default]);
-        assert!(!column_fits(&after[0], VIEW.1, 1.0));
-        assert!(column_fits(&after[1], VIEW.1, 1.0));
-        assert_eq!(column_offsets(&after, VIEW.1, 1.0, 90), [0, 90]);
+        assert!(!column_fits(&after[0], view_h(VIEW.1)));
+        assert!(column_fits(&after[1], view_h(VIEW.1)));
+        assert_eq!(column_offsets(&after, view_h(VIEW.1), 90), [0, 90]);
     }
 
     #[test]
-    fn the_column_border_still_trades_width() {
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+    fn a_column_border_drag_changes_its_left_column_and_pushes_the_rest() {
         let min_w = min_column_width(1.0);
-        let avail_w = f.inner_w - f.gutter;
-        assert_eq!(min_w, scaled(CELL_W, 1.0));
+        assert_eq!(min_w, scaled(TILE_MIN_W, 1.0));
+        let shown = vec![500, 600, 700];
+        assert_eq!(widths_after_drag(&shown, 1, 120, 392), vec![500, 720, 700]);
         assert_eq!(
-            (avail_w as f64 * width_share_after_drag(0.5, avail_w, -9999, min_w)).round() as i32,
-            min_w
+            widths_after_drag(&shown, 0, -9999, 392),
+            vec![392, 600, 700]
         );
-        assert_eq!(
-            (avail_w as f64 * width_share_after_drag(0.5, avail_w, 9999, min_w)).round() as i32,
-            avail_w - min_w
+        assert_eq!(widths_after_drag(&shown, 5, 50, 392), shown);
+        // Drawn: hand widths are kept and push the columns after them right.
+        let columns = vec![tabs(&[0]), tabs(&[1]), tabs(&[2])];
+        let mut state = state(columns);
+        state.widths = vec![Width::Hand(720), Width::Hand(600), Width::Hand(700)];
+        let s = layout(&state, view_at(3000, 900, 1.0));
+        assert_eq!(s[0][0].w, 720);
+        assert_eq!(s[1][0].x, gap() + 720 + gap());
+        assert_eq!(s[2][0].x, s[1][0].x + 600 + gap());
+    }
+
+    #[test]
+    fn default_columns_share_the_width_until_the_minimum_then_scroll() {
+        // From gimbal-text 65131ff `default_columns_share_if_they_fit...`.
+        let three = state(vec![tabs(&[0]), tabs(&[1]), tabs(&[2])]);
+        let wide = view_at(2000, 1000, 1.0);
+        let s = layout(&three, wide);
+        assert_eq!(s[2][0].x + s[2][0].w, 2000 - gap());
+        assert_eq!(body_size(&s, wide).0, 2000);
+        let each: Vec<i32> = s.iter().map(|column| column[0].w).collect();
+        assert!(each.iter().all(|w| (w - each[0]).abs() <= 1), "{each:?}");
+        let narrow = view_at(1000, 800, 1.0);
+        let s = layout(&three, narrow);
+        assert!(
+            s.iter()
+                .all(|column| column[0].w == scaled(TILE_MIN_W, 1.0))
         );
-        let dragged = width_share_after_drag(0.5, 1000, 120, min_w);
-        assert!((dragged - 0.62).abs() < 0.001);
+        let body = body_size(&s, narrow).0;
+        assert_eq!(body, 3 * scaled(TILE_MIN_W, 1.0) + 4 * gap());
+        assert!(body > 1000);
+        // A hand width keeps its value; defaults share the rest.
+        let mut hand = three.clone();
+        hand.widths[0] = Width::Hand(800);
+        let s = layout(&hand, wide);
+        assert_eq!(s[0][0].w, 800);
+        assert_eq!(s[1][0].w + s[2][0].w, 2000 - 4 * gap() - 800);
+        // A hand width below the minimum draws at the minimum.
+        hand.widths[0] = Width::Hand(10);
+        assert_eq!(layout(&hand, wide)[0][0].w, scaled(TILE_MIN_W, 1.0));
+    }
+
+    #[test]
+    fn five_columns_pin_and_scroll_each_column_on_its_own() {
+        let columns = vec![
+            tabs(&[0, 1, 2]),
+            tabs(&[3]),
+            tabs(&[4, 5, 6, 7]),
+            tabs(&[8, 9]),
+            tabs(&[10]),
+        ];
+        let s = slots(&columns, &vec![Heights::Default; 5]);
+        assert_eq!(s.len(), 5);
+        let fits: Vec<bool> = s.iter().map(|column| column_fits(column, view())).collect();
+        assert_eq!(fits, vec![false, true, false, true, true]);
+        assert_eq!(column_offsets(&s, view(), 250), vec![0, 250, 0, 250, 250]);
+    }
+
+    #[test]
+    fn the_pane_gap_sets_the_gutter_and_the_margin() {
+        let columns = initial_columns(&tabs(&[0, 1, 2, 3]));
+        for gap in [0u32, 16, 48] {
+            let view = Viewport { gap, ..view() };
+            let s = layout(&state(columns.clone()), view);
+            let g = gap as i32;
+            assert_eq!(s[0][0].x, g, "gap {gap}");
+            assert_eq!(s[1][0].x - (s[0][0].x + s[0][0].w), g, "gap {gap}");
+            assert_eq!(s[0][1].y - (s[0][0].y + s[0][0].h), g, "gap {gap}");
+            assert_eq!(s[1][1].y + s[1][1].h, VIEW.1 - g, "gap {gap}");
+            assert_eq!(s[1][0].x + s[1][0].w, VIEW.0 - g, "gap {gap}");
+        }
+    }
+
+    #[test]
+    fn at_a_zero_gap_both_borders_have_a_grab_band_on_the_shared_line() {
+        let columns = initial_columns(&tabs(&[0, 1, 2, 3]));
+        let view = Viewport { gap: 0, ..view() };
+        let s = layout(&state(columns), view);
+        let line_x = s[0][0].x + s[0][0].w;
+        assert_eq!(line_x, s[1][0].x);
+        let band = scaled(GAP_S, 1.0);
+        for x in line_x - band / 2..line_x + band / 2 {
+            assert_eq!(
+                border_at(&s, x, 200, 0, view),
+                Some(Border::Width(0)),
+                "x {x}"
+            );
+        }
+        assert_eq!(border_at(&s, line_x - band, 200, 0, view), None);
+        let line_y = s[0][0].y + s[0][0].h;
+        assert_eq!(line_y, s[0][1].y);
+        let x = s[0][0].x + 20;
+        for y in line_y - band / 2..line_y + band / 2 {
+            assert_eq!(
+                border_at(&s, x, y, 0, view),
+                Some(Border::Heights { column: 0, row: 1 }),
+                "y {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_column_border_is_found_by_its_left_column() {
+        let columns = vec![tabs(&[0]), tabs(&[1]), tabs(&[2])];
+        let wide = view_at(2400, 900, 1.0);
+        let s = layout(&state(columns), wide);
+        for column in 0..2 {
+            let x = s[column][0].x + s[column][0].w + gap() / 2;
+            assert_eq!(border_at(&s, x, 100, 0, wide), Some(Border::Width(column)));
+        }
+        let past = s[2][0].x + s[2][0].w + gap() / 2;
+        assert_eq!(border_at(&s, past, 100, 0, wide), None);
     }
 
     #[test]
@@ -2663,16 +3357,16 @@ mod tests {
         assert!(s[1][0].contains(900, 100));
         assert!(s[0][1].contains(100, 900));
         assert!(s[1][1].contains(900, 900));
-        let gutter = s[0][0].x + s[0][0].w + scaled(GAP_L, 1.0) / 2;
+        let gutter = s[0][0].x + s[0][0].w + gap() / 2;
         assert!(!s[0][0].contains(gutter, 100));
         assert!(!s[1][0].contains(gutter, 100));
         assert_eq!(
-            drop_at(&columns, &order, &rects, tab(0), gutter, 100, 1.0),
-            None
+            drop_at(&columns, &order, &rects, tab(0), gutter, 100, gap()),
+            Some(Drop::NewColumn { at: 1 })
         );
         assert_eq!(
-            drop_at(&columns, &order, &rects, tab(0), -5, 100, 1.0),
-            None
+            drop_at(&columns, &order, &rects, tab(0), -5, 100, gap()),
+            Some(Drop::NewColumn { at: 0 })
         );
     }
 
@@ -2691,7 +3385,7 @@ mod tests {
             tile_at(&order, &rects, right.x + 10, right.y + right.h / 2),
             Some(tab(1))
         );
-        let gutter = left.x + left.w + scaled(GAP_L, 1.0) / 2;
+        let gutter = left.x + left.w + gap() / 2;
         assert_eq!(tile_at(&order, &rects, gutter, left.y + 10), None);
     }
 
@@ -2701,16 +3395,16 @@ mod tests {
         let rects = rects_for(&columns);
         let order = order_of(&columns);
         let s = slots_of(&columns, &order, &rects);
-        let gap = scaled(GAP_L, 1.0);
+        let gap = gap();
         let x = s[0][0].x + s[0][0].w + gap / 2;
-        assert_eq!(border_at(&s, x, 40, 0, VIEW.1, 1.0), Some(Border::Columns));
+        assert_eq!(border_at(&s, x, 40, 0, view()), Some(Border::Width(0)));
         let edge = s[0][0].x + 5;
         let top = s[0][0].y + s[0][0].h;
         let bottom = s[0][1].y;
         assert_eq!(bottom - top, gap);
         for y in top..bottom {
             assert_eq!(
-                border_at(&s, edge, y, 0, VIEW.1, 1.0),
+                border_at(&s, edge, y, 0, view()),
                 Some(Border::Heights { column: 0, row: 1 }),
                 "y {y} in the strip"
             );
@@ -2720,55 +3414,52 @@ mod tests {
         let bar = bar_rect(lower, 0, VIEW.1, 1.0);
         assert_eq!(bar.y, lower.y);
         for y in bar.y..bar.y + bar.h {
-            assert_eq!(border_at(&s, edge, y, 0, VIEW.1, 1.0), None, "bar y {y}");
-            assert_eq!(
-                border_at(&s, lower.x + lower.w / 2, y, 0, VIEW.1, 1.0),
-                None
-            );
+            assert_eq!(border_at(&s, edge, y, 0, view()), None, "bar y {y}");
+            assert_eq!(border_at(&s, lower.x + lower.w / 2, y, 0, view()), None);
         }
         assert_eq!(
-            border_at(&s, lower.x + lower.w / 2, top + 1, 0, VIEW.1, 1.0),
+            border_at(&s, lower.x + lower.w / 2, top + 1, 0, view()),
             Some(Border::Heights { column: 0, row: 1 })
         );
-        assert_eq!(border_at(&s, edge, 100, 0, VIEW.1, 1.0), None);
+        assert_eq!(border_at(&s, edge, 100, 0, view()), None);
         let top = s[1][0].y + s[1][0].h;
         let bottom = s[1][1].y;
         for y in top..bottom {
             assert_eq!(
-                border_at(&s, s[1][0].x + 5, y, 0, VIEW.1, 1.0),
+                border_at(&s, s[1][0].x + 5, y, 0, view()),
                 Some(Border::Heights { column: 1, row: 1 }),
                 "right y {y}"
             );
         }
-        assert_eq!(border_at(&s, s[1][0].x + 5, bottom, 0, VIEW.1, 1.0), None);
+        assert_eq!(border_at(&s, s[1][0].x + 5, bottom, 0, view()), None);
     }
 
     #[test]
     fn a_short_column_is_pinned_and_a_tall_one_scrolls() {
-        let four_one = [tabs(&[0, 1, 2, 3]), tabs(&[4])];
-        let s = layout(&four_one, &defaults(), 500, VIEW.0, VIEW.1, 1.0);
-        assert_eq!(column_offsets(&s, VIEW.1, 1.0, 90), [0, 90]);
-        assert!(!column_fits(&s[0], VIEW.1, 1.0));
-        assert!(column_fits(&s[1], VIEW.1, 1.0));
+        let four_one = vec![tabs(&[0, 1, 2, 3]), tabs(&[4])];
+        let s = layout(&with(&four_one, &defaults()), view());
+        assert_eq!(column_offsets(&s, view_h(VIEW.1), 90), [0, 90]);
+        assert!(!column_fits(&s[0], view_h(VIEW.1)));
+        assert!(column_fits(&s[1], view_h(VIEW.1)));
         let three_three = initial_columns(&tabs(&[0, 1, 2, 3, 4, 5]));
-        let s = layout(&three_three, &defaults(), 500, VIEW.0, VIEW.1, 1.0);
-        assert_eq!(column_offsets(&s, VIEW.1, 1.0, 90), [0, 0]);
-        let two_one = [tabs(&[0, 1]), tabs(&[2])];
-        let s = layout(&two_one, &defaults(), 500, VIEW.0, VIEW.1, 1.0);
-        assert_eq!(column_offsets(&s, VIEW.1, 1.0, 0), [0, 0]);
+        let s = layout(&with(&three_three, &defaults()), view());
+        assert_eq!(column_offsets(&s, view_h(VIEW.1), 90), [0, 0]);
+        let two_one = vec![tabs(&[0, 1]), tabs(&[2])];
+        let s = layout(&with(&two_one, &defaults()), view());
+        assert_eq!(column_offsets(&s, view_h(VIEW.1), 0), [0, 0]);
         let four = initial_columns(&tabs(&[0, 1, 2, 3]));
-        let tall = layout(&four, &defaults(), 500, VIEW.0, 1400, 1.0);
-        let short = layout(&four, &defaults(), 500, VIEW.0, 100, 1.0);
-        assert!(column_fits(&tall[0], 1400, 1.0));
-        assert!(!column_fits(&short[0], 100, 1.0));
-        assert_eq!(column_offsets(&short, 100, 1.0, 30), [0, 0]);
+        let tall = layout(&with(&four, &defaults()), view_h(1400));
+        let short = layout(&with(&four, &defaults()), view_h(100));
+        assert!(column_fits(&tall[0], view_h(1400)));
+        assert!(!column_fits(&short[0], view_h(100)));
+        assert_eq!(column_offsets(&short, view_h(100), 30), [0, 0]);
     }
 
     #[test]
     fn a_hand_drag_reaches_the_minimum_below_the_half_floor() {
-        let four_one = [tabs(&[0, 1, 2, 3]), tabs(&[4])];
+        let four_one = vec![tabs(&[0, 1, 2, 3]), tabs(&[4])];
         let s = slots(&four_one, &defaults());
-        let f = frame(VIEW.0, VIEW.1, 1.0);
+        let f = frame(VIEW.0, VIEW.1, 1.0, GAP);
         let half = half_floor(5, &f);
         assert_eq!(s[0][0].h, half);
         let min = min_slot_height(1.0);
@@ -2804,13 +3495,13 @@ mod tests {
         // The lower tile is stuck: its frame top (and bar) hold y 900.
         for y in 800..900 {
             assert_eq!(
-                border_at(&s, 45, y, 900, VIEW.1, 1.0),
+                border_at(&s, 45, y, 900, view()),
                 Some(Border::Heights { column: 0, row: 1 }),
                 "y {y} in the stuck strip"
             );
         }
-        assert_eq!(border_at(&s, 45, 900, 900, VIEW.1, 1.0), None);
-        assert_eq!(border_at(&s, 200, 920, 900, VIEW.1, 1.0), None);
+        assert_eq!(border_at(&s, 45, 900, 900, view()), None);
+        assert_eq!(border_at(&s, 200, 920, 900, view()), None);
     }
 
     #[test]
@@ -2921,9 +3612,9 @@ mod tests {
 
     #[test]
     fn a_pinned_column_never_moves_its_bars() {
-        let columns = [tabs(&[0, 1, 2, 3]), tabs(&[4])];
-        let mut slots = layout(&columns, &defaults(), 500, VIEW.0, VIEW.1, 1.0);
-        offset_slots(&mut slots, VIEW.1, 1.0, 300);
+        let columns = vec![tabs(&[0, 1, 2, 3]), tabs(&[4])];
+        let mut slots = layout(&with(&columns, &defaults()), view());
+        offset_slots(&mut slots, view_h(VIEW.1), 300);
         let pinned = slots[1][0];
         let g = stuck_geometry(pinned, 300, VIEW.1, min_frame_height(1.0));
         assert_eq!(g.frame, pinned);
@@ -2940,11 +3631,7 @@ mod tests {
         let order = order_of(&columns);
         let s = slots_of(&columns, &order, &rects);
         let other = s[1][0];
-        let view = Viewport {
-            w: VIEW.0,
-            h: VIEW.1,
-            scale: 1.0,
-        };
+        let view = view();
         let index = order.iter().position(|id| *id == tab(0)).unwrap();
         let board = Board {
             layout: &state,
@@ -2975,9 +3662,11 @@ mod tests {
             let i = order.iter().position(|candidate| *candidate == id).unwrap();
             assert_eq!(preview[i], final_rects[id.raw() as usize], "tile {id}");
         }
-        let gutter = s[0][0].x + s[0][0].w + scaled(GAP_L, 1.0) / 2;
+        // A gutter is a new column now; the other tiles stay where they are
+        // while it is only previewed by the drop line.
+        let gutter = s[0][0].x + s[0][0].w + gap() / 2;
         let (drop, preview) = drag_layout(&board, &order, &rects, index, gutter, 40, (0, 0));
-        assert_eq!(drop, None);
+        assert_eq!(drop, Some(Drop::NewColumn { at: 1 }));
         for index in 0..rects.len() {
             if order[index] != tab(0) {
                 assert_eq!(preview[index], rects[index]);
@@ -2991,11 +3680,7 @@ mod tests {
         let state = state(columns.clone());
         let rects = rects_for(&columns);
         let order = order_of(&columns);
-        let view = Viewport {
-            w: VIEW.0,
-            h: VIEW.1,
-            scale: 1.0,
-        };
+        let view = view();
         let index = order.iter().position(|id| *id == tab(0)).unwrap();
         let board = Board {
             layout: &state,
@@ -3015,40 +3700,37 @@ mod tests {
 
     #[test]
     fn the_model_layout_converts_to_tile_rects_at_scale() {
-        let layout = SplitLayout {
-            columns: [tabs(&[0, 2]), tabs(&[1, 3])],
-            heights: [Heights::Hand(vec![800, 600]), Heights::Default],
-            width_permille: 620,
+        let model = SplitLayout {
+            columns: vec![tabs(&[0, 2]), tabs(&[1, 3])],
+            heights: vec![Heights::Hand(vec![800, 600]), Heights::Default],
+            widths: vec![Width::Hand(900), Width::Default],
         };
-        let state = LayoutState::from_layout(&layout);
-        let view = Viewport {
-            w: 1600,
-            h: 1000,
-            scale: 0.75,
-        };
-        let mut slots = layout_grid(&state.columns, &state.heights, state.width_permille, view);
-        offset_slots(&mut slots, view.h, view.scale, 0);
+        let state = LayoutState::from_layout(&model);
+        let view = view_at(1600, 1000, 0.75);
+        let mut slots = layout(&state, view);
+        offset_slots(&mut slots, view, 0);
         let order = order_of(&state.columns);
         let rects = rects_by_tile(&order, &state.columns, &slots);
-        let f = frame(view.w, view.h, view.scale);
-        let (left, _right) = column_widths(&f, 0.62, [2, 2], view.scale);
+        let f = view.frame();
+        let left = scaled(900.0, 0.75);
         assert_eq!(rects[0].x, f.inset);
         assert_eq!(rects[1].x, f.inset + left + f.gutter);
         assert_eq!(rects[0].w, left);
+        assert_eq!(rects[1].w, f.inner_w - f.gutter - left);
         assert_eq!(rects[0].h, scaled(800.0, 0.75));
         assert_eq!(rects[2].h, scaled(600.0, 0.75).max(tile_chrome(0.75) + 1));
         assert_eq!(rects[1].h, rects[3].h);
     }
 
     #[test]
-    fn the_state_keeps_the_model_permille() {
-        let layout = SplitLayout {
-            columns: [tabs(&[0]), tabs(&[1])],
-            heights: defaults(),
-            width_permille: 700,
+    fn the_state_keeps_the_model_widths() {
+        let model = SplitLayout {
+            columns: vec![tabs(&[0]), tabs(&[1]), tabs(&[2])],
+            heights: vec![Heights::Default; 3],
+            widths: vec![Width::Hand(700), Width::Default, Width::Hand(500)],
         };
-        let state = LayoutState::from_layout(&layout);
-        assert_eq!(state.width_permille, 700);
-        assert_eq!(state.columns[0].len(), 1);
+        let state = LayoutState::from_layout(&model);
+        assert_eq!(state.widths, model.widths);
+        assert_eq!(state.columns.len(), 3);
     }
 }

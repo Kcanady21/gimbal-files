@@ -328,6 +328,11 @@ impl Content {
         self.split.cancel_drag()
     }
 
+    /// The split view's pane gap changed (P2bp).
+    pub fn set_split_gap(&self, gap: u32) {
+        self.split.set_gap(gap);
+    }
+
     pub fn apply_scale(&self, scale: f64) {
         self.folder.apply_scale(scale);
         self.split.set_scale(scale);

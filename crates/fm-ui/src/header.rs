@@ -259,6 +259,11 @@ struct FileChooserWidgets {
     syncing: Rc<Cell<bool>>,
 }
 
+/// The Pane Gap row's value text, for example "16 px".
+fn split_gap_text(gap: u32) -> String {
+    format!("{gap} px")
+}
+
 struct HiddenWidgets {
     switch: gtk::Switch,
     syncing: Rc<Cell<bool>>,
@@ -331,6 +336,8 @@ pub struct Header {
     file_chooser_widgets: RefCell<Option<FileChooserWidgets>>,
     /// The Settings menu's Show hidden files switch, while the menu is open.
     hidden_widgets: RefCell<Option<HiddenWidgets>>,
+    /// The Settings menu's Pane Gap value, while the menu is open (P2bp).
+    split_gap_value: RefCell<Option<gtk::Button>>,
     /// The open Settings menu's Sort rows. The header owns them while the menu
     /// is open; the rows' click handlers hold only weak references.
     sort_rows: RefCell<Option<Rc<SortRows>>>,
@@ -486,6 +493,7 @@ impl Header {
             filemanager1_widgets: RefCell::new(None),
             file_chooser_widgets: RefCell::new(None),
             hidden_widgets: RefCell::new(None),
+            split_gap_value: RefCell::new(None),
             sort_rows: RefCell::new(None),
             ui: RefCell::new(Weak::new()),
         });
@@ -631,6 +639,14 @@ impl Header {
     /// Sync the open Settings menu's Show hidden files switch after a change
     /// from anywhere else: the Ctrl+H hotkey, the empty-space menu, another
     /// window, the CLI or the agent.
+    /// Sync the open Settings menu's Pane Gap value after any change: its own
+    /// buttons, a hotkey or another window.
+    pub fn refresh_split_gap(&self, gap: u32) {
+        if let Some(value) = self.split_gap_value.borrow().as_ref() {
+            value.set_label(&split_gap_text(gap));
+        }
+    }
+
     pub fn refresh_show_hidden_switch(&self, show: bool) {
         let widgets = self
             .hidden_widgets
@@ -1868,6 +1884,19 @@ impl Header {
         );
 
         if pill.is_group {
+            // P2bp: a split group's pill can add a column, as Text's does.
+            let ui_column = ui.clone();
+            menu_item_extra(
+                &popover,
+                &menu,
+                "Add Column",
+                true,
+                accordion.clone(),
+                move || {
+                    ui_column
+                        .focus_and_dispatch(index, Invocation::new("split.add-column", Vec::new()));
+                },
+            );
             let header_rename = self.clone();
             let ui_rename = ui.clone();
             let anchor_rename = anchor.clone();
@@ -2567,6 +2596,54 @@ fn open_settings_menu(ui: &Rc<WindowUi>, anchor: &gtk::Button) {
         .build();
     hidden_explanation.add_css_class("dim-label");
     menu.append(&hidden_explanation);
+
+    // P2bp: Gimbal Text's Pane Gap row. − and + step by 4 px, the value
+    // resets to 16, and the menu stays open while you step.
+    let gap_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    gap_row.add_css_class("gl-menu-item");
+    let gap_label = gtk::Label::builder()
+        .label("Pane gap")
+        .halign(gtk::Align::Start)
+        .hexpand(true)
+        .build();
+    gap_row.append(&gap_label);
+    let gap = ui
+        .process_upgrade()
+        .map(|process| process.split_gap())
+        .unwrap_or(fm_core::config::DEFAULT_SPLIT_GAP);
+    let gap_value = gtk::Button::with_label(&split_gap_text(gap));
+    gap_value.add_css_class("flat");
+    gap_value.set_tooltip_text(Some("Reset the gap between split panes"));
+    for (text, tooltip, command) in [
+        (
+            "−",
+            "Narrower gap between split panes",
+            "view.split-gap-smaller",
+        ),
+        ("", "", "view.split-gap-reset"),
+        (
+            "+",
+            "Wider gap between split panes",
+            "view.split-gap-larger",
+        ),
+    ] {
+        let button = if command == "view.split-gap-reset" {
+            gap_value.clone()
+        } else {
+            let button = gtk::Button::with_label(text);
+            button.add_css_class("flat");
+            button.set_tooltip_text(Some(tooltip));
+            button.update_property(&[gtk::accessible::Property::Label(tooltip)]);
+            button
+        };
+        let ui_gap = ui.clone();
+        button.connect_clicked(move |_| {
+            ui_gap.dispatch(Caller::Ui, Invocation::new(command, Vec::new()));
+        });
+        gap_row.append(&button);
+    }
+    menu.append(&gap_row);
+    *ui.header().split_gap_value.borrow_mut() = Some(gap_value);
 
     // P2bb: the title-bar choice. Only a compositor that offers KDE's
     // server-decoration protocol can draw a bar, so everywhere else this

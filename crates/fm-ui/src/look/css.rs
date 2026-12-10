@@ -228,6 +228,12 @@ gridview > child {{ padding: 0; }}
 .gl-tile.admin .gl-tile-bar label {{ color: @error_fg_color; }}
 .gl-tile.admin .gl-tile-close {{ color: @error_fg_color; border-color: @error_fg_color; }}
 .gl-tile.admin .gl-tile-bar-rule {{ background-color: @error_bg_color; }}
+.gl-tile.join-right {{ border-right-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }}
+.gl-tile.join-bottom {{ border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }}
+.gl-tile.join-left {{ border-top-left-radius: 0; border-bottom-left-radius: 0; }}
+.gl-tile.join-top {{ border-top-left-radius: 0; border-top-right-radius: 0; }}
+.gl-tile.join-top .gl-tile-bar {{ border-top-left-radius: 0; border-top-right-radius: 0; }}
+.gl-split-add {{ margin-top: {gs}px; margin-right: {gs}px; }}
 .gl-admin-banner > revealer > widget, .gl-admin-banner > revealer > widget:backdrop {{ background-color: @error_bg_color; color: @error_fg_color; }}
 .gl-admin-banner > revealer > widget > label, .gl-admin-banner > revealer > widget:backdrop > label {{ color: @error_fg_color; filter: none; }}
 .gl-admin-banner > revealer > widget > button, .gl-admin-banner > revealer > widget:backdrop > button {{ background-color: alpha(@error_fg_color, 0.18); color: @error_fg_color; filter: none; }}
@@ -535,6 +541,25 @@ mod tests {
         assert!(!plain.contains(".gl-pill.tile"));
         let half = css(0.5, None, PLAIN);
         assert!(half.contains(".gl-tile-bar { min-height: 14px; padding: 2px 8px;"));
+    }
+
+    #[test]
+    fn tiles_at_a_zero_gap_share_one_line() {
+        // P2bp, Gimbal Text's M2c3 join classes.
+        let plain = css(1.0, None, PLAIN);
+        assert!(plain.contains(
+            ".gl-tile.join-right { border-right-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }"
+        ));
+        assert!(plain.contains(
+            ".gl-tile.join-bottom { border-bottom-width: 0; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }"
+        ));
+        assert!(plain.contains(
+            ".gl-tile.join-left { border-top-left-radius: 0; border-bottom-left-radius: 0; }"
+        ));
+        assert!(plain.contains(
+            ".gl-tile.join-top { border-top-left-radius: 0; border-top-right-radius: 0; }"
+        ));
+        assert!(plain.contains(".gl-split-add { margin-top: 8px; margin-right: 8px; }"));
     }
 
     #[test]
