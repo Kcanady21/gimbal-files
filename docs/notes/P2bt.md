@@ -140,3 +140,12 @@ root-owned scratch folder (`sudo mkdir /mnt/WD-Blue-SSD/test && sudo touch …`)
 - The pkexec prompt names `/nix/store/…/gimbal-files-cli`. A gimbal-nix polkit action for the
   helper (with `org.freedesktop.policykit.exec.path` and a plain message) would make it read
   "Gimbal Files needs your password to …".
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.2** on Dec 10, 2026 (Kyle: "Release 0.3.2"): tag
+`v0.3.2` at b5ee22c (`scripts/check.sh` passed on it, 1484 tests), gimbal-nix main = stable =
+b5205cd (CHANGELOG section added, plus the missing "Gimbal OS 412865d." / "465151d." lines),
+Kyle's whole system built from it without switching (`gimbal-files-0.3.2` in the closure with
+`gimbal-files-cli` beside it), package cache refreshed (gimbal-cache bf46b9a, `nix store verify`
+passed). Not on any ISO. The hand checks above are still open.
