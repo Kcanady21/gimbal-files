@@ -13,7 +13,7 @@
 //! SATA SSD down and would break the per-file resume journal (P2bn).
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -22,7 +22,10 @@ use std::time::Duration;
 /// How often a running walk or delete reports.
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
 
-/// How many failures a [`DeleteOutcome`] keeps word for word.
+/// How much of one file a copy moves between progress reports.
+const COPY_PIECE: u64 = 64 << 20;
+
+/// How many failures a [`TreeOutcome`] keeps word for word.
 pub const KEEP_FAILURES: usize = 20;
 
 /// Half the cores, at least one: the most threads a large file job uses.
@@ -54,23 +57,24 @@ impl Listing {
     }
 }
 
-/// What a [`delete_tree`] did.
+/// What a [`delete_tree`], [`own_tree`] or [`copy_tree_owned`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DeleteOutcome {
-    pub deleted: u64,
+pub struct TreeOutcome {
+    /// Entries deleted or changed, or bytes copied.
+    pub done: u64,
     pub failed: u64,
     /// The first [`KEEP_FAILURES`] failures, as sentences naming the path.
     pub failures: Vec<String>,
     pub cancelled: bool,
 }
 
-/// One report from a running [`delete_tree`].
+/// One report from a running tree job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeleteProgress {
+pub enum TreeProgress {
     /// Still listing: this many entries found so far.
     Counting(u64),
-    /// Deleting: `deleted` of `total` entries gone.
-    Deleting { deleted: u64, total: u64 },
+    /// Working: `done` of `total` (entries, or bytes for a copy).
+    Working { done: u64, total: u64 },
 }
 
 /// Something that says whether to stop, from any thread.
@@ -272,9 +276,9 @@ pub fn delete_tree(
     threads: usize,
     one_drive: bool,
     stop: Stop<'_>,
-    progress: &mut dyn FnMut(DeleteProgress),
-) -> DeleteOutcome {
-    let mut outcome = DeleteOutcome::default();
+    progress: &mut dyn FnMut(TreeProgress),
+) -> TreeOutcome {
+    let mut outcome = TreeOutcome::default();
     let threads = threads.max(1);
 
     // 1. List, reporting the count as it grows.
@@ -283,7 +287,7 @@ pub fn delete_tree(
         let walk = scope.spawn(|| list_tree(root, threads, one_drive, stop, &found));
         while !walk.is_finished() {
             std::thread::sleep(REPORT_EVERY);
-            progress(DeleteProgress::Counting(found.load(Ordering::Relaxed)));
+            progress(TreeProgress::Counting(found.load(Ordering::Relaxed)));
         }
         walk.join().unwrap_or(None)
     });
@@ -381,22 +385,367 @@ pub fn delete_tree(
             }
             while running.load(Ordering::Relaxed) > 0 {
                 std::thread::sleep(REPORT_EVERY.min(Duration::from_millis(20)));
-                progress(DeleteProgress::Deleting {
-                    deleted: deleted.load(Ordering::Relaxed),
+                progress(TreeProgress::Working {
+                    done: deleted.load(Ordering::Relaxed),
                     total,
                 });
             }
         });
     }
-    progress(DeleteProgress::Deleting {
-        deleted: deleted.load(Ordering::Relaxed),
+    progress(TreeProgress::Working {
+        done: deleted.load(Ordering::Relaxed),
         total,
     });
-    outcome.deleted = deleted.load(Ordering::Relaxed);
+    outcome.done = deleted.load(Ordering::Relaxed);
     outcome.failed = failed.load(Ordering::Relaxed);
     outcome.failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
     outcome.cancelled = cancelled.load(Ordering::Relaxed);
     outcome
+}
+
+/// List `root` on `threads` threads while reporting the count.
+fn list_reporting(
+    root: &Path,
+    threads: usize,
+    one_drive: bool,
+    stop: Stop<'_>,
+    progress: &mut dyn FnMut(TreeProgress),
+) -> Option<Listing> {
+    let found = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        let walk = scope.spawn(|| list_tree(root, threads, one_drive, stop, &found));
+        while !walk.is_finished() {
+            std::thread::sleep(REPORT_EVERY);
+            progress(TreeProgress::Counting(found.load(Ordering::Relaxed)));
+        }
+        walk.join().unwrap_or(None)
+    })
+}
+
+/// Collects failures from any thread: a count, and the first
+/// [`KEEP_FAILURES`] word for word.
+#[derive(Default)]
+struct Failures {
+    count: AtomicU64,
+    kept: Mutex<Vec<String>>,
+}
+
+impl Failures {
+    fn add(&self, message: String) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() < KEEP_FAILURES {
+            kept.push(message);
+        }
+    }
+
+    fn add_listing(&self, listing: &Listing) {
+        for folder in &listing.other_drive {
+            self.add(format!(
+                "{} is on another drive, so it was left alone",
+                folder.display()
+            ));
+        }
+        for (folder, error) in &listing.unreadable {
+            self.add(format!("couldn't open {}: {error}", folder.display()));
+        }
+    }
+
+    fn into_outcome(self, done: u64, cancelled: bool) -> TreeOutcome {
+        TreeOutcome {
+            done,
+            failed: self.count.load(Ordering::Relaxed),
+            failures: self.kept.into_inner().unwrap_or_else(|e| e.into_inner()),
+            cancelled,
+        }
+    }
+}
+
+/// Make Mine (P2bt): give every entry of `root` to `uid`:`gid` and add the
+/// owner's read and write (and search on folders) to its mode, on `threads`
+/// threads. A link's own owner changes; its target never does. With
+/// `one_drive`, nothing on another drive is entered or changed.
+pub fn own_tree(
+    root: &Path,
+    uid: u32,
+    gid: u32,
+    threads: usize,
+    one_drive: bool,
+    stop: Stop<'_>,
+    progress: &mut dyn FnMut(TreeProgress),
+) -> TreeOutcome {
+    let threads = threads.max(1);
+    let Some(listing) = list_reporting(root, threads, one_drive, stop, progress) else {
+        return Failures::default().into_outcome(0, true);
+    };
+    let failures = Failures::default();
+    failures.add_listing(&listing);
+    let entries: Vec<&Path> = listing
+        .folders
+        .iter()
+        .map(|(_, path)| path.as_path())
+        .chain(listing.files.iter().map(PathBuf::as_path))
+        .collect();
+    let total = entries.len() as u64;
+    let done = AtomicU64::new(0);
+    let cancelled = AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let running = AtomicUsize::new(threads);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    if stop() {
+                        cancelled.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let Some(path) = entries.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    match own_one(path, uid, gid) {
+                        Ok(()) => {
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => failures.add(error),
+                    }
+                }
+                running.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+        while running.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+            progress(TreeProgress::Working {
+                done: done.load(Ordering::Relaxed),
+                total,
+            });
+        }
+    });
+    let done = done.load(Ordering::Relaxed);
+    progress(TreeProgress::Working { done, total });
+    failures.into_outcome(done, cancelled.load(Ordering::Relaxed))
+}
+
+fn own_one(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
+    let failed = |error: std::io::Error| {
+        format!(
+            "couldn't change the owner of {}: {}",
+            path.display(),
+            plain_error(&error)
+        )
+    };
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(failed)?;
+    let meta = fs::symlink_metadata(path).map_err(failed)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mode = meta.mode() & 0o7777;
+    let wanted = super::access::with_owner_bits(mode, meta.is_dir());
+    if wanted != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(wanted)).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Copy as Administrator (P2bt): copy `source` to `target` (which must not
+/// exist yet) as this process, then give every copy to `uid`:`gid` with the
+/// owner's read and write added, keeping the other mode bits and the
+/// modification times. Links are copied as links. Devices, pipes and sockets
+/// are left out and named. One file at a time: a copy is limited by the
+/// drive, not the processor. `done` counts bytes. On stop, the half-written
+/// file is removed; what was copied before stays.
+pub fn copy_tree_owned(
+    source: &Path,
+    target: &Path,
+    uid: u32,
+    gid: u32,
+    stop: Stop<'_>,
+    progress: &mut dyn FnMut(TreeProgress),
+) -> TreeOutcome {
+    let failures = Failures::default();
+    if fs::symlink_metadata(target).is_ok() {
+        failures.add(format!("{} already exists", target.display()));
+        return failures.into_outcome(0, false);
+    }
+    let Some(listing) = list_reporting(source, worker_threads(), false, stop, progress) else {
+        return failures.into_outcome(0, true);
+    };
+    failures.add_listing(&listing);
+    let to_target = |path: &Path| -> PathBuf {
+        match path.strip_prefix(source) {
+            Ok(rest) if rest.as_os_str().is_empty() => target.to_path_buf(),
+            Ok(rest) => target.join(rest),
+            Err(_) => target.to_path_buf(),
+        }
+    };
+    let total: u64 = listing
+        .files
+        .iter()
+        .filter_map(|path| fs::symlink_metadata(path).ok())
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .sum();
+    let mut copied = 0u64;
+    let mut last_report = std::time::Instant::now();
+    let mut report = |copied: u64, force: bool, progress: &mut dyn FnMut(TreeProgress)| {
+        if force || last_report.elapsed() >= REPORT_EVERY {
+            last_report = std::time::Instant::now();
+            progress(TreeProgress::Working {
+                done: copied,
+                total,
+            });
+        }
+    };
+
+    // Folders first, shallowest first, so every file has somewhere to go.
+    let mut folders = listing.folders.clone();
+    folders.sort_by_key(|(depth, _)| *depth);
+    let mut made = Vec::new();
+    for (_, folder) in &folders {
+        if stop() {
+            return failures.into_outcome(copied, true);
+        }
+        let to = to_target(folder);
+        match fs::create_dir(&to) {
+            Ok(()) => made.push((folder.clone(), to)),
+            Err(error) => failures.add(format!(
+                "couldn't create {}: {}",
+                to.display(),
+                plain_error(&error)
+            )),
+        }
+    }
+
+    for file in &listing.files {
+        if stop() {
+            return failures.into_outcome(copied, true);
+        }
+        let to = to_target(file);
+        let Ok(meta) = fs::symlink_metadata(file) else {
+            failures.add(format!("{} is gone", file.display()));
+            continue;
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            let result = fs::read_link(file)
+                .and_then(|link| std::os::unix::fs::symlink(link, &to))
+                .and_then(|()| std::os::unix::fs::lchown(&to, Some(uid), Some(gid)));
+            if let Err(error) = result {
+                failures.add(format!(
+                    "couldn't copy the link {}: {}",
+                    file.display(),
+                    plain_error(&error)
+                ));
+            }
+            continue;
+        }
+        if !kind.is_file() {
+            failures.add(format!(
+                "{} is a device, pipe or socket, so it wasn't copied",
+                file.display()
+            ));
+            continue;
+        }
+        match copy_file_owned(file, &to, &meta, uid, gid, stop, &mut |bytes| {
+            copied += bytes;
+            report(copied, false, progress);
+        }) {
+            Ok(()) => {}
+            Err(None) => {
+                let _ = fs::remove_file(&to);
+                return failures.into_outcome(copied, true);
+            }
+            Err(Some(error)) => {
+                let _ = fs::remove_file(&to);
+                failures.add(format!(
+                    "couldn't copy {}: {}",
+                    file.display(),
+                    plain_error(&error)
+                ));
+            }
+        }
+    }
+
+    // Folder owners, modes and times last, deepest first, so filling a
+    // folder doesn't change its time again.
+    for (folder, to) in made.iter().rev() {
+        let Ok(meta) = fs::symlink_metadata(folder) else {
+            continue;
+        };
+        let result = std::os::unix::fs::lchown(to, Some(uid), Some(gid))
+            .and_then(|()| {
+                fs::set_permissions(
+                    to,
+                    fs::Permissions::from_mode(super::access::with_owner_bits(
+                        meta.mode() & 0o7777,
+                        true,
+                    )),
+                )
+            })
+            .and_then(|()| match meta.modified() {
+                Ok(time) => fs::File::open(to)?.set_times(fs::FileTimes::new().set_modified(time)),
+                Err(_) => Ok(()),
+            });
+        if let Err(error) = result {
+            failures.add(format!(
+                "couldn't finish {}: {}",
+                to.display(),
+                plain_error(&error)
+            ));
+        }
+    }
+    report(copied, true, progress);
+    failures.into_outcome(copied, false)
+}
+
+/// Copy one regular file to a new `to`, then give it to `uid`:`gid` with the
+/// owner bits added and the source's modification time. `Err(None)` when
+/// `stop` said so part-way.
+fn copy_file_owned(
+    from: &Path,
+    to: &Path,
+    meta: &fs::Metadata,
+    uid: u32,
+    gid: u32,
+    stop: Stop<'_>,
+    copied: &mut dyn FnMut(u64),
+) -> Result<(), Option<std::io::Error>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let input = fs::File::open(from).map_err(Some)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)
+        .map_err(Some)?;
+    // `io::copy` between files uses the kernel's copy (`copy_file_range`,
+    // which btrfs and XFS can turn into a shared-extent clone), in pieces so
+    // a big file still moves the bar and can stop part-way.
+    loop {
+        if stop() {
+            return Err(None);
+        }
+        let piece = std::io::copy(&mut (&input).take(COPY_PIECE), &mut output).map_err(Some)?;
+        if piece == 0 {
+            break;
+        }
+        copied(piece);
+    }
+    std::os::unix::fs::fchown(&output, Some(uid), Some(gid)).map_err(Some)?;
+    output
+        .set_permissions(fs::Permissions::from_mode(super::access::with_owner_bits(
+            meta.mode() & 0o7777,
+            false,
+        )))
+        .map_err(Some)?;
+    if let Ok(time) = meta.modified() {
+        output
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .map_err(Some)?;
+    }
+    // No fsync per file: Files flushes the whole drive once per copied item
+    // (P2bn's `durable::flush`), which is far faster for many small files.
+    Ok(())
 }
 
 /// "Permission denied" rather than "Permission denied (os error 13)".
@@ -411,7 +760,7 @@ fn plain_error(error: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     struct Scratch(PathBuf);
 
@@ -521,24 +870,24 @@ mod tests {
         let outcome = delete_tree(&tree, 4, true, NEVER, &mut |p| reports.push(p));
         assert_eq!(
             outcome,
-            DeleteOutcome {
-                deleted: 208,
-                ..DeleteOutcome::default()
+            TreeOutcome {
+                done: 208,
+                ..TreeOutcome::default()
             }
         );
         assert!(!tree.exists());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
         assert_eq!(
             reports.last(),
-            Some(&DeleteProgress::Deleting {
-                deleted: 208,
+            Some(&TreeProgress::Working {
+                done: 208,
                 total: 208
             })
         );
         // A single file or link is deleted as itself.
         let file = scratch.0.join("lone.txt");
         fs::write(&file, "x").unwrap();
-        assert_eq!(delete_tree(&file, 2, true, NEVER, &mut |_| {}).deleted, 1);
+        assert_eq!(delete_tree(&file, 2, true, NEVER, &mut |_| {}).done, 1);
         assert!(!file.exists());
     }
 
@@ -560,13 +909,103 @@ mod tests {
         assert!(tree.join("a/b/three.txt").exists());
     }
 
+    /// This test process's user and group, as a new file gets them.
+    fn me() -> (u32, u32) {
+        let probe = std::env::temp_dir().join(format!("gimbal-p2bt-me-{}", std::process::id()));
+        fs::write(&probe, "x").unwrap();
+        let meta = fs::metadata(&probe).unwrap();
+        let _ = fs::remove_file(&probe);
+        (meta.uid(), meta.gid())
+    }
+
+    #[test]
+    fn make_mine_adds_owner_bits_everywhere_and_leaves_link_targets() {
+        let scratch = Scratch::new("own");
+        let (tree, outside) = tree(&scratch);
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(tree.join("a/two.txt"), fs::Permissions::from_mode(0o044)).unwrap();
+        fs::set_permissions(tree.join("a/b"), fs::Permissions::from_mode(0o055)).unwrap();
+        let (uid, gid) = me();
+        // a/b can't be listed by the walk (this test isn't root), so its
+        // file stays as it is and is named.
+        let outcome = own_tree(&tree, uid, gid, 4, true, NEVER, &mut |_| {});
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&tree.join("a/two.txt")), 0o644);
+        assert_eq!(mode(&tree.join("a/b")), 0o755);
+        assert_eq!(mode(&outside), 0o400, "the link's target is never changed");
+        assert_eq!(outcome.failed, 1, "{:?}", outcome.failures);
+        assert!(outcome.failures[0].starts_with("couldn't open"));
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        let again = own_tree(&tree, uid, gid, 4, true, NEVER, &mut |_| {});
+        assert_eq!((again.failed, again.done), (0, 208));
+    }
+
+    #[test]
+    fn copy_as_admin_copies_everything_as_the_user_with_times_and_links() {
+        let scratch = Scratch::new("copy");
+        let (tree, outside) = tree(&scratch);
+        fs::write(tree.join("big.bin"), vec![7u8; 9 << 20]).unwrap();
+        fs::set_permissions(tree.join("a/two.txt"), fs::Permissions::from_mode(0o440)).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(tree.join("one.txt"))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let (uid, gid) = me();
+        let target = scratch.0.join("copy");
+        let mut reports = Vec::new();
+        let outcome = copy_tree_owned(&tree, &target, uid, gid, NEVER, &mut |p| reports.push(p));
+        assert_eq!(outcome.failed, 0, "{:?}", outcome.failures);
+        let bytes = (9 << 20) + 3 + 200;
+        assert_eq!(outcome.done, bytes);
+        assert_eq!(
+            reports.last(),
+            Some(&TreeProgress::Working {
+                done: bytes,
+                total: bytes
+            })
+        );
+        assert_eq!(fs::read(target.join("big.bin")).unwrap().len(), 9 << 20);
+        assert_eq!(
+            fs::read_to_string(target.join("a/b/three.txt")).unwrap(),
+            "3"
+        );
+        assert_eq!(fs::read_link(target.join("a/link")).unwrap(), outside);
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&target.join("a/two.txt")), 0o640, "owner bits added");
+        assert_eq!(
+            fs::metadata(target.join("one.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old
+        );
+        assert!(tree.join("a/two.txt").exists(), "the original stays");
+
+        // An existing target is refused; a stopped copy says so.
+        let again = copy_tree_owned(&tree, &target, uid, gid, NEVER, &mut |_| {});
+        assert_eq!(again.failed, 1);
+        assert!(again.failures[0].ends_with("already exists"));
+        let stopped = copy_tree_owned(
+            &tree,
+            &scratch.0.join("copy2"),
+            uid,
+            gid,
+            &|| true,
+            &mut |_| {},
+        );
+        assert!(stopped.cancelled);
+    }
+
     #[test]
     fn a_stopped_delete_says_so_and_stops_between_entries() {
         let scratch = Scratch::new("delete-stop");
         let (tree, _) = tree(&scratch);
         let outcome = delete_tree(&tree, 2, true, &|| true, &mut |_| {});
         assert!(outcome.cancelled);
-        assert_eq!(outcome.deleted, 0);
+        assert_eq!(outcome.done, 0);
         assert!(tree.join("a/b/three.txt").exists());
     }
 }

@@ -1064,6 +1064,7 @@ fn a_queued_agent_job_behind_ui_work_is_dropped_by_off() {
             target_scope: fm_core::admin::Scope::User,
             paths: vec![ui_src],
             to: ui_dest.clone(),
+            helper: false,
         },
         false,
         None,

@@ -782,6 +782,7 @@ mod tests {
                     target_scope: fm_core::admin::Scope::User,
                     paths: vec![source],
                     to: dest.clone(),
+                    helper: false,
                 },
                 cancellable: gio::Cancellable::new(),
                 dry_run: false,
@@ -983,6 +984,7 @@ mod tests {
                     target_scope: fm_core::admin::Scope::User,
                     paths: vec![source.clone()],
                     to: dest.clone(),
+                    helper: false,
                 },
                 cancellable: gio::Cancellable::new(),
                 dry_run: false,
@@ -1080,6 +1082,7 @@ mod tests {
                     target_scope: fm_core::admin::Scope::User,
                     paths: vec![source],
                     to: dest.clone(),
+                    helper: false,
                 },
                 cancellable: gio::Cancellable::new(),
                 dry_run: false,
@@ -1124,6 +1127,7 @@ mod tests {
             target_scope: fm_core::admin::Scope::User,
             paths: vec![std::path::PathBuf::from("/tmp/gimbal-agent-test/a")],
             to: std::path::PathBuf::from("/tmp/gimbal-agent-test/dest"),
+            helper: false,
         }
     }
 

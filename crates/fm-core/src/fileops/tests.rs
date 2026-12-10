@@ -534,6 +534,7 @@ fn no_confirmation_means_no_deletion() {
         target_scope: Scope::User,
         paths: vec![scratch.join("a.txt")],
         to: scratch.join("dst"),
+        helper: false,
     });
     let token = EmptyConfirmation::for_plan(&wrong).unwrap();
     assert_eq!(
@@ -1170,6 +1171,7 @@ fn every_files_command_maps_to_its_request() {
             target_scope: Scope::User,
             paths: vec![PathBuf::from("/tmp/a")],
             to: PathBuf::from("/tmp/b"),
+            helper: false
         }
     );
     assert_eq!(
@@ -2441,6 +2443,7 @@ fn a_copy_with_a_conflict_lists_the_target() {
         target_scope: Scope::User,
         paths: vec![source.clone()],
         to: scratch.join("dst"),
+        helper: false,
     });
 
     assert_eq!(plan.steps().len(), 1);
@@ -2461,6 +2464,7 @@ fn missing_sources_are_refused_for_their_item() {
         target_scope: Scope::User,
         paths: vec![scratch.join("gone.txt")],
         to: scratch.join("dst"),
+        helper: false,
     });
 
     assert_eq!(plan.steps()[0].conflict, Some(Conflict::MissingSource));
@@ -2673,6 +2677,7 @@ fn a_folder_into_itself_is_refused() {
         target_scope: Scope::User,
         paths: vec![folder.clone()],
         to: folder.clone(),
+        helper: false,
     });
     assert_eq!(plan.steps()[0].conflict, Some(Conflict::FolderIntoItself));
 
@@ -2721,6 +2726,7 @@ fn a_dry_run_changes_nothing_on_disk() {
         target_scope: Scope::User,
         paths: vec![source],
         to: scratch.join("dst"),
+        helper: false,
     });
     let after = snapshot(&scratch.path);
 
@@ -2750,6 +2756,7 @@ fn a_folder_tree_with_a_symlink_is_copied_faithfully() {
             target_scope: Scope::User,
             paths: vec![tree],
             to: scratch.join("dst"),
+            helper: false,
         },
         &Decisions::new(Vec::new()),
         &cancellable,
@@ -2789,6 +2796,7 @@ fn copying_into_its_own_folder_uses_copy_and_copy_2() {
         target_scope: Scope::User,
         paths: vec![file.clone()],
         to: scratch.path.clone(),
+        helper: false,
     });
     assert_eq!(first.steps()[0].conflict, None);
     assert!(first.steps()[0].keep_both);
@@ -2802,6 +2810,7 @@ fn copying_into_its_own_folder_uses_copy_and_copy_2() {
         target_scope: Scope::User,
         paths: vec![file.clone()],
         to: scratch.path.clone(),
+        helper: false,
     });
     let report = operations
         .execute(&second, &Decisions::new(Vec::new()), &cancellable, |_| {})
@@ -2834,6 +2843,7 @@ fn skip_and_keep_both_are_applied_per_item() {
         target_scope: Scope::User,
         paths: vec![a.clone(), b.clone()],
         to: destination.clone(),
+        helper: false,
     });
     assert_eq!(plan.decisions().count(), 2);
 
@@ -2867,6 +2877,7 @@ fn unanswered_conflicts_refuse_the_whole_operation_and_name_the_items() {
         target_scope: Scope::User,
         paths: vec![source.clone()],
         to: destination.clone(),
+        helper: false,
     });
     let error = operations
         .execute(&plan, &Decisions::new(Vec::new()), &cancellable, |_| {})
@@ -2896,6 +2907,7 @@ fn a_cancel_decision_runs_nothing() {
         target_scope: Scope::User,
         paths: vec![source.clone()],
         to: destination.clone(),
+        helper: false,
     });
     let mut decisions = Decisions::from_plan(&plan);
     decisions.answer(key(&source), Decision::Cancel, false);
@@ -2929,6 +2941,7 @@ fn a_cancel_partway_still_runs_nothing() {
         target_scope: Scope::User,
         paths: vec![a.clone(), b.clone()],
         to: destination.clone(),
+        helper: false,
     });
     let mut decisions = Decisions::from_plan(&plan);
     decisions.answer(key(&a), Decision::Skip, false);
@@ -2970,6 +2983,7 @@ fn cancelling_stops_after_the_current_item() {
         target_scope: Scope::User,
         paths,
         to: destination.clone(),
+        helper: false,
     });
     let trigger = cancellable.clone();
     let report = operations
@@ -3016,6 +3030,7 @@ fn a_failed_item_does_not_stop_the_others() {
             target_scope: Scope::User,
             paths: vec![good, bad.clone()],
             to: destination.clone(),
+            helper: false,
         },
         &Decisions::new(Vec::new()),
         &cancellable,
@@ -3638,6 +3653,7 @@ fn every_native_operation_keeps_both_sides_scopes_and_undo_remembers_them() {
             to: folder.clone(),
             scope: admin,
             target_scope: user,
+            helper: false,
         },
         Request::Move {
             paths: vec![source.clone()],
@@ -4277,72 +4293,65 @@ fn a_tree_delete_stops_on_cancel_and_names_a_failure() {
     );
 }
 
+/// A fake administrator helper: `script` runs under `sh` after reading
+/// each order line it answers.
+fn fake_helper(script: &str) -> admin_helper::Session {
+    let mut command = std::process::Command::new("sh");
+    command.arg("-c").arg(script);
+    admin_helper::Session::start_with(command).unwrap()
+}
+
+fn run_on(
+    session: &mut admin_helper::Session,
+    order: &admin_helper::Order,
+) -> (Result<(), String>, Option<Progress>) {
+    let cancellable = gio::Cancellable::new();
+    with_reporter(|reporter| session.run(order, reporter, &cancellable))
+}
+
 #[test]
 fn the_admin_helpers_lines_drive_the_bar_and_its_answer() {
-    let run = |script: &str| {
-        let mut command = std::process::Command::new("sh");
-        command
-            .arg("-c")
-            .arg(script)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let cancellable = gio::Cancellable::new();
-        with_reporter(|reporter| admin_delete::run_helper(command, reporter, &cancellable))
-    };
-    let (result, last) = run(
-        "echo counting 400; echo deleting 10 500; echo deleting 500 500; echo finished 500 0 0",
+    let order = admin_helper::Order::Delete(PathBuf::from("/mnt/x"));
+    let mut session = fake_helper(
+        "read order; echo counting 400; echo progress 10 500; echo progress 500 500; \
+         echo finished 500 0 0; \
+         read order; echo progress 1 3; echo \"failure couldn't delete /x: Permission denied\"; \
+         echo finished 1 2 0; \
+         read order; echo \"refused Gimbal won't change /etc as administrator.\"; \
+         echo finished 0 0 0; \
+         read order; echo finished 3 0 1",
     );
+    let (result, last) = run_on(&mut session, &order);
     assert_eq!(result, Ok(()));
     let last = last.unwrap();
     assert_eq!(
         (last.bytes_done, last.bytes_total, last.counted),
         (500, Some(500), None)
     );
-
-    let (result, _) = run(
-        "echo deleting 1 3; echo \"failure couldn't delete /x: Permission denied\"; echo finished 1 2 0",
-    );
+    // The same helper answers the job's next orders: one password prompt.
     assert_eq!(
-        result,
+        run_on(&mut session, &order).0,
         Err("couldn't delete /x: Permission denied (and 1 more)".to_string())
     );
-    let (result, _) = run("echo \"refused Gimbal won't change /etc as administrator.\"; exit 2");
     assert_eq!(
-        result,
+        run_on(&mut session, &order).0,
         Err("Gimbal won't change /etc as administrator.".to_string())
     );
-    let (result, _) = run("exit 126");
-    assert_eq!(
-        result,
-        Err("the administrator password wasn't given, so nothing was deleted".to_string())
-    );
-    let (result, _) = run("echo finished 3 0 1");
-    assert_eq!(result, Err("cancelled".to_string()));
+    assert_eq!(run_on(&mut session, &order).0, Err("cancelled".to_string()));
 }
 
 #[test]
-fn taking_ownership_goes_top_down_adds_owner_bits_and_leaves_link_targets() {
-    let scratch = Scratch::new("p2bs-own");
-    let (tree, outside) = p2bs_tree(&scratch);
-    set_mode(&outside, 0o400);
-    set_mode(&tree.join("a/two.txt"), 0o044);
-    // A folder the user can't even list: the walk opens it before visiting
-    // its children.
-    set_mode(&tree.join("a/b"), 0o055);
-    let cancellable = gio::Cancellable::new();
-    let (result, last) =
-        with_reporter(|reporter| take_ownership_tree(&tree, Scope::User, reporter, &cancellable));
-    assert_eq!(result, Ok(()));
-    let mode = mode_of;
-    assert_eq!(mode(&tree.join("a/two.txt")), 0o644);
-    assert_eq!(mode(&tree.join("a/b")), 0o755);
-    assert_eq!(mode(&outside), 0o400, "the link's target is never changed");
-    // The count couldn't see inside `a/b` (one entry there), so the bar's
-    // total is short by its file; the walk still visited all seven.
-    let last = last.unwrap();
-    assert_eq!((last.bytes_done, last.bytes_total), (7, Some(6)));
-    set_mode(&outside, 0o600);
+fn a_dismissed_password_prompt_changes_nothing_and_isnt_asked_again() {
+    let order = admin_helper::Order::Own(PathBuf::from("/mnt/x"));
+    let mut session = fake_helper("exit 126");
+    let refused = "the administrator password wasn't given, so nothing was changed".to_string();
+    assert_eq!(run_on(&mut session, &order).0, Err(refused.clone()));
+    assert_eq!(run_on(&mut session, &order).0, Err(refused));
+    let mut broken = fake_helper("read order; echo oops >&2; exit 3");
+    assert_eq!(
+        run_on(&mut broken, &order).0,
+        Err("the administrator helper stopped early: oops".to_string())
+    );
 }
 
 #[test]
@@ -4390,6 +4399,7 @@ fn a_copy_of_an_unreadable_file_names_it() {
         to: to.clone(),
         scope: Scope::User,
         target_scope: Scope::User,
+        helper: false,
     };
     let report = run(
         &mut operations,

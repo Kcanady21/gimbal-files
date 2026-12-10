@@ -285,6 +285,7 @@ fn child_replace_copy_and_undo() {
         target_scope: fm_core::admin::Scope::User,
         paths: vec![source.clone()],
         to: scratch.join("dst"),
+        helper: false,
     };
     let plan = operations.plan(&request);
     assert_eq!(plan.steps()[0].conflict, Some(Conflict::TargetExists));
@@ -333,6 +334,7 @@ fn child_mixed_decisions() {
         target_scope: fm_core::admin::Scope::User,
         paths: paths.clone(),
         to: destination.clone(),
+        helper: false,
     });
     assert_eq!(plan.decisions().count(), 3);
     print_lines("mixed dry run", &plan.lines());

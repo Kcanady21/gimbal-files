@@ -334,6 +334,7 @@ mod tests {
             target_scope: fm_core::admin::Scope::User,
             paths: vec![roots.config_file.clone()],
             to: scratch.root.join("dest"),
+            helper: false,
         };
         assert!(check_request(&request, &resolved).is_err());
 
@@ -342,6 +343,7 @@ mod tests {
             target_scope: fm_core::admin::Scope::User,
             paths: vec![scratch.root.join("plain")],
             to: roots.runtime_dir.clone(),
+            helper: false,
         };
         assert!(check_request(&request, &resolved).is_err());
 
@@ -378,6 +380,7 @@ mod tests {
             target_scope: fm_core::admin::Scope::User,
             paths: vec![scratch.root.join("plain")],
             to: scratch.root.join("x/../config/gimbal-files"),
+            helper: false,
         };
         assert!(check_request(&request, &resolved).is_err());
 
@@ -403,6 +406,7 @@ mod tests {
             target_scope: fm_core::admin::Scope::User,
             paths: vec![scratch.root.join("src/a.txt")],
             to: scratch.root.join("dest"),
+            helper: false,
         };
         assert!(check_request(&request, &resolved).is_ok());
     }

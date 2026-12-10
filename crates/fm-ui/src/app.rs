@@ -1951,6 +1951,7 @@ impl Process {
                     to,
                     scope: fm_core::admin::Scope::User,
                     target_scope: fm_core::admin::Scope::User,
+                    helper: false,
                 },
                 dnd::DropAction::Copy,
             ),
@@ -2671,8 +2672,8 @@ impl Process {
     /// desktop's polkit prompt and does the I/O as root.
     /// P2bs: `file.delete-as-admin`, `file.take-ownership` and
     /// `file.copy-as-admin`, from the blocked-job dialog only. The guard
-    /// rails are checked first; the administrator location is mounted (the
-    /// desktop's polkit prompt, once per login) before the job is queued.
+    /// rails are checked first; since P2bt the job runs through the
+    /// administrator helper, which asks for the password once.
     fn admin_file_command(
         self: &Rc<Self>,
         window: WindowId,
@@ -2715,6 +2716,7 @@ impl Process {
                         to,
                         scope: Scope::Admin,
                         target_scope: Scope::User,
+                        helper: true,
                     },
                     None,
                 )
@@ -2748,48 +2750,19 @@ impl Process {
             }
         };
         crate::log!("admin", "{name}: {}", request.summary());
-        // P2bt: Delete as Administrator asks for the password once, through
-        // pkexec when its job runs; no `admin://` mount (a second prompt).
-        if matches!(request, Request::DeletePermanent { helper: true, .. }) {
-            if let Some(fileops) = self.fileops() {
-                fileops.submit(window, request, false, None);
+        // P2bt: all three run through the administrator helper, which asks
+        // for the password once, through pkexec, when the job reaches its
+        // first administrator step. No `admin://` mount (a second prompt).
+        if let Some(fileops) = self.fileops() {
+            match then {
+                Some(then) => {
+                    fileops.submit_then(window, request, then);
+                }
+                None => {
+                    fileops.submit(window, request, false, None);
+                }
             }
-            return Outcome::Done;
         }
-        let mount_at = dialogs::request_paths(&request)
-            .first()
-            .cloned()
-            .or_else(|| match &request {
-                Request::TakeOwnership { paths, .. } => paths.first().cloned(),
-                _ => None,
-            })
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let weak = Rc::downgrade(self);
-        self.ensure_admin_mount(window, &mount_at, move |result| {
-            let Some(process) = weak.upgrade() else {
-                return;
-            };
-            match result {
-                Ok(()) => {
-                    if let Some(fileops) = process.fileops() {
-                        match then {
-                            Some(then) => {
-                                fileops.submit_then(window, request, then);
-                            }
-                            None => {
-                                fileops.submit(window, request, false, None);
-                            }
-                        }
-                    }
-                }
-                Err(message) => {
-                    crate::log!("admin", "{message}; nothing was changed");
-                    if let Some(ui) = process.window(window) {
-                        ui.show_summary(&format!("{message} Nothing was changed."), None);
-                    }
-                }
-            }
-        });
         Outcome::Done
     }
 
@@ -6127,6 +6100,7 @@ impl Process {
                         to: folder.clone(),
                         scope: source_scope,
                         target_scope: scope,
+                        helper: false,
                     },
                 };
                 let mode = payload.mode;
@@ -6616,6 +6590,7 @@ impl Process {
                             to,
                             scope: Scope::User,
                             target_scope: Scope::User,
+                            helper: false,
                         },
                         false,
                         None,

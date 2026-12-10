@@ -216,6 +216,7 @@ mod tests {
                 to: PathBuf::from("/d"),
                 scope: Scope::User,
                 target_scope: Scope::User,
+                helper: false,
             },
             steps,
             undo: None,

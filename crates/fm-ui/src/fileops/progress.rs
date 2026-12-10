@@ -795,6 +795,7 @@ mod tests {
             target_scope: fm_core::admin::Scope::User,
             paths: Vec::new(),
             to: std::path::PathBuf::from("/tmp/dst"),
+            helper: false,
         };
         let outcomes = [
             ItemOutcome::Done,

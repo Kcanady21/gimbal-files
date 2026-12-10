@@ -1727,6 +1727,7 @@ mod tests {
                 to: PathBuf::from("/home/kyle/Backup"),
                 scope: fm_core::admin::Scope::User,
                 target_scope: fm_core::admin::Scope::User,
+                helper: false,
             },
             JobKind::Move => fm_core::fileops::Request::Move {
                 paths: vec![item.clone()],

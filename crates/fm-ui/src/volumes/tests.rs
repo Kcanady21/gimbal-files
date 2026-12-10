@@ -1881,6 +1881,7 @@ fn a_running_file_operation_refuses_unmount_before_the_backend() {
                 target_scope: fm_core::admin::Scope::User,
                 paths: vec![PathBuf::from("/run/media/kyle/USB/file.txt")],
                 to: PathBuf::from("/run/media/kyle/USB/destination"),
+                helper: false,
             },
             false,
             None,

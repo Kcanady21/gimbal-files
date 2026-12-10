@@ -1,4 +1,4 @@
-# P2bt: Delete as Administrator in one step, counting shown, half the cores
+# P2bt: the administrator choices in one step, counting shown, half the cores
 
 Built by Claude on 2026-12-10 from `b785820` (0.3.1 notes), from Kyle's report the same day.
 
@@ -86,11 +86,57 @@ and for large file jobs to use at most half the CPU.
 2. Cancel one part-way (on another scratch folder): it stops within a moment.
 3. An administrator tab's Delete still works as before.
 
+## Part 2: Make Mine and Copy as Administrator (Kyle: "apply the same fix … first")
+
+Built the same day, before any release, so the first commit's `admin-delete` never shipped.
+
+- **One helper session per job** (`fileops/admin_helper.rs`, renamed from `admin_delete.rs`):
+  `pkexec gimbal-files-cli admin-session` starts at the job's first administrator step (the one
+  password prompt) and takes `Order`s on stdin, one per line: `delete HEX`, `own HEX`,
+  `copy HEX HEX` (paths as hex bytes, so any name fits). Each order ends with `finished`. Files
+  keeps the session for the rest of the job and closes its stdin at the end. `cancel` stops the
+  running order between entries and ends the session; a closed stdin lets the orders already sent
+  finish. A dismissed prompt (pkexec 126/127) fails that order and every later one in the job
+  with "the administrator password wasn't given, so nothing was changed", without asking again.
+- **Make Mine** (`tree::own_tree`): `lchown` to the pkexec user and their primary group, owner
+  read/write (and search on folders) added, links' own owner only, on half the cores, never on
+  another drive, same guard rails as delete. `TakeOwnership` with the administrator scope only
+  comes from the dialog, so it always uses the helper; P2bs's `take_ownership_tree` is gone.
+- **Copy as Administrator** (`tree::copy_tree_owned`): `Request::Copy` gained `helper: bool`
+  (true only from the dialog; an administrator tab's copies keep GVfs). Files plans and resolves
+  conflicts as before (Replace trashes the existing target as the user, Keep Both picks a free
+  name), then the helper copies each item to its new name: folders first, files with the
+  kernel's copy (`io::copy` → `copy_file_range`, in 64 MiB pieces for progress and Cancel), links
+  as links, devices/pipes/sockets left out and named, modification times kept, every copy given
+  to the user with owner bits added. It refuses a target that exists, that isn't directly inside a
+  folder the user owns, or that is in a system folder. Files still flushes the drive once per item
+  afterwards (P2bn). The bar uses the helper's byte total (sizing the sources as the user first
+  would count unreadable folders short).
+- No `admin://` mount before these jobs any more (it was a second prompt).
+- Copies themselves stay one file at a time; the listing before them uses half the cores.
+
+Verified (part 2):
+- **[observed]** `scripts/check.sh`: 1484 tests, "all checks passed".
+- New tests: `admin_helper::tests::*` (order and line round trips with a name holding a space,
+  a new line and a non-UTF-8 byte; copy refusals; a session running own → copy → refused delete
+  of `/etc` → delete in turn; a `cancel` before anything ran), `tree::tests::make_mine_…`,
+  `tree::tests::copy_as_admin_…` (9 MiB file, link, mode `0440` → `0640`, kept mtime, existing
+  target refused, stop), `fileops::tests::the_admin_helpers_lines_drive_the_bar_and_its_answer`
+  (one fake helper answering four orders) and `a_dismissed_password_prompt_changes_nothing_and_isnt_asked_again`.
+- **[observed]** The release `gimbal-files-cli admin-session` run as Kyle's user on a scratch
+  tree of 100,000 one-byte files plus a 2 GiB file: Make Mine 0.22 s, copy 1.42 s (`cp -a`
+  1.12 s; big file byte-identical, 100,001 files), delete 0.69 s. The first version fsynced every
+  copied file and took 381 s for the same session; the per-file fsync was removed (Files flushes
+  per item).
+
+## Kyle's hand check (with his password)
+
+Delete as Administrator on the backup, as above. Make Mine and Copy as Administrator on a
+root-owned scratch folder (`sudo mkdir /mnt/WD-Blue-SSD/test && sudo touch …`): one prompt each,
+"Counting…", a moving bar, the copies yours.
+
 ## Follow-ups (not done)
 
 - The pkexec prompt names `/nix/store/…/gimbal-files-cli`. A gimbal-nix polkit action for the
   helper (with `org.freedesktop.policykit.exec.path` and a plain message) would make it read
-  "Gimbal Files needs your password to delete…".
-- Make Mine and Copy as Administrator still go entry by entry over `admin://` (they now show
-  "Counting…", but stay slow and re-prompt every 5 minutes on big folders). The same helper
-  pattern would fix them.
+  "Gimbal Files needs your password to …".

@@ -27,7 +27,7 @@ Usage: gimbal-files-cli [--help | --version]
                             <command> [key=value ...]
        gimbal-files-cli job <job-id> [--wait] [--timeout SECS]
        gimbal-files-cli bug-report [--output FILE] [--lines N] [--no-paths]
-       gimbal-files-cli admin-delete -- PATH...
+       gimbal-files-cli admin-session
 
 `commands` lists every registry command. `check` validates one as the Cli
 caller without a running app. `state`, `run` and `job` use the local socket;
@@ -38,9 +38,11 @@ The socket is only there when Gimbal is running and Settings -> Allow local
 automation is On. There is no CLI enable option and the client never starts
 the app. Replies are printed as TOML.
 
-`admin-delete` is what Gimbal Files runs through pkexec for Delete as
-Administrator: it deletes each PATH (never a system folder, a home folder or
-a drive's top folder), prints progress lines and stops when its input closes.
+`admin-session` is what Gimbal Files runs through pkexec for Delete as
+Administrator, Make Mine and Copy as Administrator: it reads one order per
+line on its input and answers with progress lines. It never deletes or takes
+over a system folder, a home folder or a drive's top folder, and copies only
+into your own folders.
 
 `bug-report` writes one text file (the last 500 lines of Gimbal's log and of
 the file chooser's by default), prints its path and sends nothing. Read it
@@ -283,28 +285,17 @@ fn parse_bug_report(args: &[String]) -> Action {
     }
 }
 
-/// `admin-delete -- PATH...`: the paths as given (they needn't be UTF-8), or
-/// `None` for any other command line.
-fn admin_delete_paths(args: &[std::ffi::OsString]) -> Option<Vec<PathBuf>> {
-    let (first, rest) = args.split_first()?;
-    if first.as_os_str() != fm_core::fileops::admin_delete::SUBCOMMAND {
-        return None;
-    }
-    let rest = match rest.split_first() {
-        Some((dashes, paths)) if dashes == "--" => paths,
-        _ => rest,
-    };
-    Some(rest.iter().map(PathBuf::from).collect())
+/// Whether the command line is the administrator helper's: `admin-session`
+/// and nothing else.
+fn is_admin_session(args: &[std::ffi::OsString]) -> bool {
+    matches!(args, [only] if only.as_os_str() == fm_core::fileops::admin_helper::SUBCOMMAND)
 }
 
 fn main() -> ExitCode {
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if let Some(paths) = admin_delete_paths(&raw) {
-        let code = fm_core::fileops::admin_delete::helper_main(
-            &paths,
-            std::io::stdin(),
-            &mut std::io::stdout(),
-        );
+    if is_admin_session(&raw) {
+        let code =
+            fm_core::fileops::admin_helper::session_main(std::io::stdin(), &mut std::io::stdout());
         return ExitCode::from(code);
     }
     let Some(args) = raw
@@ -772,23 +763,14 @@ fn request_id() -> String {
 mod tests {
 
     #[test]
-    fn admin_delete_takes_raw_paths_after_the_dashes() {
+    fn the_admin_session_takes_no_arguments() {
         let args = |list: &[&str]| -> Vec<std::ffi::OsString> {
             list.iter().map(std::ffi::OsString::from).collect()
         };
-        assert_eq!(
-            super::admin_delete_paths(&args(&["admin-delete", "--", "/mnt/a b", "--x"])),
-            Some(vec![
-                std::path::PathBuf::from("/mnt/a b"),
-                std::path::PathBuf::from("--x")
-            ])
-        );
-        assert_eq!(
-            super::admin_delete_paths(&args(&["admin-delete"])),
-            Some(Vec::new())
-        );
-        assert_eq!(super::admin_delete_paths(&args(&["state"])), None);
-        assert_eq!(super::admin_delete_paths(&[]), None);
+        assert!(super::is_admin_session(&args(&["admin-session"])));
+        assert!(!super::is_admin_session(&args(&["admin-session", "/etc"])));
+        assert!(!super::is_admin_session(&args(&["state"])));
+        assert!(!super::is_admin_session(&[]));
     }
 
     use super::{Action, action_for};

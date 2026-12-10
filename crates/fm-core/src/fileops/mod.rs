@@ -18,7 +18,7 @@
 //! decision already made and never calls back to ask.
 
 pub mod access;
-pub mod admin_delete;
+pub mod admin_helper;
 mod durable;
 mod home_trash;
 pub mod journal;
@@ -89,6 +89,11 @@ pub enum Request {
         to: PathBuf,
         scope: Scope,
         target_scope: Scope,
+        /// P2bt: Copy as Administrator from the "Can't copy" dialog: the
+        /// administrator helper ([`admin_helper`]) copies, one password
+        /// prompt, and the copies are the user's. An administrator tab's own
+        /// copies keep GVfs (`false`).
+        helper: bool,
     },
     Move {
         paths: Vec<PathBuf>,
@@ -157,7 +162,7 @@ pub enum Request {
         paths: Vec<PathBuf>,
         scope: Scope,
         /// P2bt: Delete as Administrator from the "Can't delete" dialog: one
-        /// pkexec helper for the whole job ([`admin_delete`]), with its guard
+        /// pkexec helper for the whole job ([`admin_helper`]), with its guard
         /// rails. An administrator tab's own Delete keeps GVfs (`false`).
         helper: bool,
     },
@@ -499,6 +504,7 @@ pub fn request_for(command: &CheckedCommand) -> Result<Option<Request>, RequestE
                     to,
                     scope: Scope::User,
                     target_scope: Scope::User,
+                    helper: false,
                 },
             }
         }
@@ -1847,13 +1853,14 @@ impl FileOperations {
                 to,
                 scope,
                 target_scope,
-            } => plan_copy_or_move(paths, to, false, *scope, *target_scope),
+                helper,
+            } => plan_copy_or_move(paths, to, false, *scope, *target_scope, *helper),
             Request::Move {
                 paths,
                 to,
                 scope,
                 target_scope,
-            } => plan_copy_or_move(paths, to, true, *scope, *target_scope),
+            } => plan_copy_or_move(paths, to, true, *scope, *target_scope, false),
             Request::Rename { path, name, scope } => plan_rename(path, name, *scope),
             Request::NewFolder {
                 name,
@@ -2025,12 +2032,23 @@ impl FileOperations {
 
         log_event(&format!("starting {}", plan.request.summary()));
 
+        // P2bt: one administrator helper (one password prompt) for every
+        // step of this job that needs it, started at the first such step and
+        // ended when the job ends.
+        let mut admin_session: Option<admin_helper::Session> = None;
+        let copy_helper = matches!(plan.request(), Request::Copy { helper: true, .. });
         let mut reporter = Reporter {
             progress: &mut progress,
             items_total: plan.steps.len(),
             items_done: 0,
             bytes_done: 0,
-            bytes_total: plan_bytes_total(plan),
+            // The helper reads what the user can't and reports its own total;
+            // sizing the sources as the user first would count them short.
+            bytes_total: if copy_helper {
+                None
+            } else {
+                plan_bytes_total(plan)
+            },
             no_space: false,
             counted: None,
         };
@@ -2650,7 +2668,12 @@ impl FileOperations {
                             Request::DeletePermanent { helper: true, .. }
                         ) =>
                     {
-                        admin_delete::delete_as_admin(&source, &mut reporter, cancellable)
+                        admin_helper::run_order(
+                            &mut admin_session,
+                            &admin_helper::Order::Delete(source.clone()),
+                            &mut reporter,
+                            cancellable,
+                        )
                     }
                     Scope::Admin => {
                         delete_tree_via(&source, Scope::Admin, &mut reporter, cancellable)
@@ -2681,9 +2704,14 @@ impl FileOperations {
             if step.action == Action::TakeOwnership {
                 let taken = match plan.scope {
                     Scope::User => access::add_owner_bits(&source).map(|_| ()),
-                    Scope::Admin => {
-                        take_ownership_tree(&source, Scope::Admin, &mut reporter, cancellable)
-                    }
+                    // P2bt: Make Mine through the administrator helper, one
+                    // password prompt, on half the cores.
+                    Scope::Admin => admin_helper::run_order(
+                        &mut admin_session,
+                        &admin_helper::Order::Own(source.clone()),
+                        &mut reporter,
+                        cancellable,
+                    ),
                 };
                 match taken {
                     Ok(()) => report.items.push(done_result(step, None)),
@@ -2827,7 +2855,8 @@ impl FileOperations {
                 }
             }
 
-            if !path_exists(&source, plan.scope) {
+            let source_scope = if copy_helper { Scope::User } else { plan.scope };
+            if !path_exists(&source, source_scope) {
                 report.items.push(failed_result(step, "the source is gone"));
                 reporter.item_finished();
                 continue;
@@ -2837,6 +2866,17 @@ impl FileOperations {
                 track.start(index, &target);
             }
             let outcome = match step.action {
+                // P2bt: Copy as Administrator through the helper; the copies
+                // are already the user's, owner bits added.
+                Action::Copy if copy_helper => admin_helper::run_order(
+                    &mut admin_session,
+                    &admin_helper::Order::Copy(source.clone(), target.clone()),
+                    &mut reporter,
+                    cancellable,
+                )
+                .map(|()| {
+                    builder.copies.push(target.clone());
+                }),
                 Action::Copy => copy_tree(
                     &source,
                     &target,
@@ -4156,7 +4196,7 @@ fn plan_take_ownership(paths: &[PathBuf], scope: Scope) -> Plan {
         .into_iter()
         .map(|path| Step {
             action: Action::TakeOwnership,
-            conflict: (!path_exists(&path, scope)).then_some(Conflict::MissingSource),
+            conflict: (!path_exists(&path, Scope::User)).then_some(Conflict::MissingSource),
             source: Some(path),
             target: None,
             keep_both: false,
@@ -4184,13 +4224,17 @@ fn plan_copy_or_move(
     is_move: bool,
     scope: Scope,
     target_scope: Scope,
+    helper: bool,
 ) -> Plan {
     let destination_is_folder = path_facts(to, target_scope).is_dir;
     let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut steps = Vec::new();
+    // P2bt: the helper's sources sit in folders the user can list, so they
+    // are looked at directly, not through an `admin://` request.
+    let look = if helper { Scope::User } else { scope };
 
     for source in unique_paths(paths) {
-        let facts = path_facts(&source, scope);
+        let facts = path_facts(&source, look);
         let name = source.file_name().map(OsStr::to_os_string);
         let mut target = name
             .as_deref()
@@ -4248,6 +4292,7 @@ fn plan_copy_or_move(
             to: to.to_path_buf(),
             scope,
             target_scope,
+            helper,
         }
     };
 
@@ -5459,11 +5504,11 @@ fn delete_tree_reporting(
         &|| cancellable.is_cancelled(),
         &mut |progress| {
             match progress {
-                tree::DeleteProgress::Counting(found) => reporter.counted = Some(found),
-                tree::DeleteProgress::Deleting { deleted, total } => {
+                tree::TreeProgress::Counting(found) => reporter.counted = Some(found),
+                tree::TreeProgress::Working { done, total } => {
                     reporter.counted = None;
                     reporter.bytes_total = Some(base_total + total);
-                    reporter.bytes_done = base_done + deleted;
+                    reporter.bytes_done = base_done + done;
                 }
             }
             reporter.report();
@@ -5515,58 +5560,6 @@ fn delete_tree_via(
     }
     with_entry_progress(path, scope, reporter, cancellable, &mut |path, reporter| {
         delete(path, scope, reporter, cancellable)
-    })
-}
-
-/// P2bs: make a tree the user's through `scope` (`admin://` for Make Mine;
-/// tests use the user's own files), top-down so a folder is
-/// open before its children are visited: owner and group to the user's,
-/// owner read/write (and search on folders) added to the mode. A link's own
-/// owner is changed; its target never is, and a link has no mode to set.
-fn take_ownership_tree(
-    path: &Path,
-    scope: Scope,
-    reporter: &mut Reporter<'_>,
-    cancellable: &gio::Cancellable,
-) -> Result<(), String> {
-    let ids = access::Ids::current().ok_or("couldn't read the current user and group")?;
-    let gid = ids.gids.first().copied().unwrap_or(ids.uid);
-    let mut stack = vec![path.to_path_buf()];
-    with_entry_progress(path, scope, reporter, cancellable, &mut |_, reporter| {
-        while let Some(entry) = stack.pop() {
-            if cancellable.is_cancelled() {
-                return Err("cancelled".to_string());
-            }
-            let file = gfile(&entry, scope);
-            let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
-            let info = file
-                .query_info("standard::type,unix::mode", flags, gio::Cancellable::NONE)
-                .map_err(|error| format!("couldn't read {}: {error}", entry.display()))?;
-            let kind = info.file_type();
-            let change = |attribute: &str, value: u32| {
-                file.set_attribute_uint32(attribute, value, flags, gio::Cancellable::NONE)
-                    .map_err(|error| {
-                        format!("couldn't change the owner of {}: {error}", entry.display())
-                    })
-            };
-            change("unix::uid", ids.uid)?;
-            change("unix::gid", gid)?;
-            if kind != gio::FileType::SymbolicLink {
-                let mode = info.attribute_uint32("unix::mode") & 0o7777;
-                let wanted = access::with_owner_bits(mode, kind == gio::FileType::Directory);
-                if wanted != mode {
-                    change("unix::mode", wanted)?;
-                }
-            }
-            reporter.bytes_done += 1;
-            reporter.report();
-            if kind == gio::FileType::Directory {
-                for name in child_names(&entry, scope)? {
-                    stack.push(entry.join(name));
-                }
-            }
-        }
-        Ok(())
     })
 }
 
