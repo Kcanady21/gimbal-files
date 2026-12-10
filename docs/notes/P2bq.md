@@ -61,3 +61,10 @@ right-click → Open With → Wordcraft worked.
 
 Double-click a real .docx in Documents: it opens in Wordcraft. Right-click it: Browse Contents
 is there.
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.1** on Dec 10, 2026 with P2bq, P2br and P2bs: tag
+`v0.3.1` at a7bd08a (`scripts/check.sh` passed on it, 1467 tests), gimbal-nix main = stable =
+89e54f4 ("What's new" section added), and Kyle's whole system built from it without switching
+(`gimbal-files-0.3.1` in the closure). Not on any ISO. The hand checks above are still open.

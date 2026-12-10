@@ -150,3 +150,10 @@ for four seconds. Kyle added Delete as Administrator and take ownership to the b
 3. Copy the backup's root-owned `Downloads` to a scratch folder: Copy as Administrator… → the
    copy belongs to kyle; the original is still root's.
 4. Cancel at the password prompt: "Administrator access was not granted. Nothing was changed."
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.1** on Dec 10, 2026 with P2bq, P2br and P2bs: tag
+`v0.3.1` at a7bd08a (`scripts/check.sh` passed on it, 1467 tests), gimbal-nix main = stable =
+89e54f4 ("What's new" section added), and Kyle's whole system built from it without switching
+(`gimbal-files-0.3.1` in the closure). Not on any ISO. The hand checks above are still open.

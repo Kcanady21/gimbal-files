@@ -68,3 +68,10 @@ Built by Claude on 2026-12-10 from `c23e26d` (P2bq), from Kyle's two requests th
 
 Move a big folder between two of your drives: both bars change while it runs and right after,
 without reopening Files, and the row shows the percent climbing.
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.1** on Dec 10, 2026 with P2bq, P2br and P2bs: tag
+`v0.3.1` at a7bd08a (`scripts/check.sh` passed on it, 1467 tests), gimbal-nix main = stable =
+89e54f4 ("What's new" section added), and Kyle's whole system built from it without switching
+(`gimbal-files-0.3.1` in the closure). Not on any ISO. The hand checks above are still open.
