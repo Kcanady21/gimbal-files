@@ -209,3 +209,11 @@ Broadway problems, outside Gimbal Files (both also seen in P2bo):
 - `crates/fm-core/src/command/tests.rs`: the catalogue order test.
 - `set_column_heights` stays; `set_width_share` became `set_column_widths` (the brief suggested
   one setter for both; two kept the change small).
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.0** on Dec 10, 2026 together with the other split
+brief (P2bo + P2bp): tag `v0.3.0` at 85d36a8 (`scripts/check.sh` passed on it, 1436 tests),
+gimbal-nix main = stable = f810947 ("What's new" section added), and Kyle's whole system built
+from it without switching. Not on any ISO; the binary cache isn't refreshed (signing key
+missing). The hand-test list above is still open.

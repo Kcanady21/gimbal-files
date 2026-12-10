@@ -157,3 +157,11 @@ at the same moment.
   `folder/view.rs` needed no change.
 - Not done, by the brief: Text's Pane Gap setting (`split_gap`). Files keeps `GAP_L` between tiles
   and `GAP_2XL` at the sides.
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.0** on Dec 10, 2026 together with the other split
+brief (P2bo + P2bp): tag `v0.3.0` at 85d36a8 (`scripts/check.sh` passed on it, 1436 tests),
+gimbal-nix main = stable = f810947 ("What's new" section added), and Kyle's whole system built
+from it without switching. Not on any ISO; the binary cache isn't refreshed (signing key
+missing). The hand-test list above is still open.
