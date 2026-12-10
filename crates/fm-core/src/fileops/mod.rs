@@ -17,6 +17,7 @@
 //! user about each conflict; [`FileOperations::execute`] then runs with every
 //! decision already made and never calls back to ask.
 
+pub mod access;
 mod durable;
 mod home_trash;
 pub mod journal;
@@ -175,6 +176,16 @@ pub enum Request {
     CleanUpJob {
         journal: PathBuf,
     },
+    /// P2bs: make these trees the current user's. As administrator
+    /// (`Scope::Admin`, through GVfs's `admin://`) every entry's owner and
+    /// group become the user's and owner read/write (search on folders) is
+    /// added; as the user (`Scope::User`, the user's own files) only the
+    /// owner bits are added. Links are changed themselves, never followed.
+    /// Only the window builds it, from the blocked-job dialog.
+    TakeOwnership {
+        paths: Vec<PathBuf>,
+        scope: Scope,
+    },
 }
 
 impl Request {
@@ -249,6 +260,9 @@ impl Request {
             Request::Undo => "undo the last file operation".to_string(),
             Request::ResumeJob { .. } => "resume an interrupted job".to_string(),
             Request::CleanUpJob { .. } => "clean up after an interrupted job".to_string(),
+            Request::TakeOwnership { paths, .. } => {
+                format!("take ownership of {} item(s)", paths.len())
+            }
         }
     }
 
@@ -270,7 +284,8 @@ impl Request {
             | Request::Extract { scope, .. }
             | Request::OpenArchiveEntry { scope, .. }
             | Request::ExportArchiveEntries { scope, .. }
-            | Request::DeletePermanent { scope, .. } => *scope,
+            | Request::DeletePermanent { scope, .. }
+            | Request::TakeOwnership { scope, .. } => *scope,
             Request::Copy { scope, .. } | Request::Move { scope, .. } => *scope,
             Request::Restore { .. }
             | Request::EmptyTrash
@@ -303,7 +318,8 @@ impl Request {
             | Request::Extract { scope: source, .. }
             | Request::OpenArchiveEntry { scope: source, .. }
             | Request::ExportArchiveEntries { scope: source, .. }
-            | Request::DeletePermanent { scope: source, .. } => {
+            | Request::DeletePermanent { scope: source, .. }
+            | Request::TakeOwnership { scope: source, .. } => {
                 *source = scope;
             }
             Request::Copy {
@@ -727,6 +743,8 @@ pub enum Action {
     DeleteSelected,
     /// Permanent deletion of a native path through its tab's scope.
     PermanentDelete,
+    /// P2bs: make a tree the user's (see `Request::TakeOwnership`).
+    TakeOwnership,
 }
 
 impl Action {
@@ -746,6 +764,7 @@ impl Action {
             Action::Empty => "delete",
             Action::DeleteSelected => "delete selected",
             Action::PermanentDelete => "permanently delete",
+            Action::TakeOwnership => "take ownership of",
         }
     }
 
@@ -765,6 +784,7 @@ impl Action {
             Action::Empty => "deleted",
             Action::DeleteSelected => "deleted",
             Action::PermanentDelete => "deleted",
+            Action::TakeOwnership => "made yours",
         }
     }
 }
@@ -1896,6 +1916,7 @@ impl FileOperations {
                 )
             }
             Request::DeletePermanent { paths, scope } => plan_delete_permanent(paths, *scope),
+            Request::TakeOwnership { paths, scope } => plan_take_ownership(paths, *scope),
             Request::ResumeJob { journal } | Request::CleanUpJob { journal } => {
                 plan_interrupted(request, journal)
             }
@@ -2606,16 +2627,48 @@ impl FileOperations {
                     Scope::User => {
                         home_trash::remove_tree(&source).map_err(|error| error.to_string())
                     }
-                    Scope::Admin => gfile(&source, plan.scope)
-                        .delete(gio::Cancellable::NONE)
-                        .map_err(|error| error.to_string()),
+                    // P2bs: a whole tree, bottom-up through `admin://` (GIO's
+                    // own delete refuses a folder that isn't empty).
+                    Scope::Admin => {
+                        delete_tree_via(&source, Scope::Admin, &mut reporter, cancellable)
+                    }
                 };
                 match deleted {
                     Ok(()) => report.items.push(done_result(step, None)),
+                    Err(error) if error == "cancelled" => {
+                        report.cancelled = true;
+                        report.items.push(cancelled_result(step));
+                    }
                     Err(error) => report.items.push(failed_result(
                         step,
                         &format!("could not delete it: {error}"),
                     )),
+                }
+                reporter.item_finished();
+                log_event(
+                    &report
+                        .items
+                        .last()
+                        .map(ItemResult::line)
+                        .unwrap_or_default(),
+                );
+                continue;
+            }
+
+            if step.action == Action::TakeOwnership {
+                let taken = match plan.scope {
+                    Scope::User => access::add_owner_bits(&source).map(|_| ()),
+                    Scope::Admin => {
+                        take_ownership_tree(&source, Scope::Admin, &mut reporter, cancellable)
+                    }
+                };
+                match taken {
+                    Ok(()) => report.items.push(done_result(step, None)),
+                    Err(error) if error == "cancelled" => {
+                        report.cancelled = true;
+                        report.items.push(cancelled_result(step));
+                    }
+                    Err(error) => report.items.push(failed_result(step, &error)),
                 }
                 reporter.item_finished();
                 log_event(
@@ -2771,6 +2824,16 @@ impl FileOperations {
                 )
                 .map(|()| {
                     builder.copies.push(target.clone());
+                })
+                .and_then(|()| {
+                    // P2bs: Copy as Administrator. The copies are the user's
+                    // (written by the user); owner read/write makes sure the
+                    // user can open them. The originals are untouched.
+                    if plan.scope == Scope::Admin && plan.target_scope == Scope::User {
+                        access::add_owner_bits(&target).map(|_| ())
+                    } else {
+                        Ok(())
+                    }
                 }),
                 Action::Move => move_item(
                     &source,
@@ -2800,7 +2863,8 @@ impl FileOperations {
                 | Action::Empty
                 | Action::DeleteSelected
                 | Action::NewFile
-                | Action::PermanentDelete => {
+                | Action::PermanentDelete
+                | Action::TakeOwnership => {
                     Err("the plan has a step that cannot run here".to_string())
                 }
             };
@@ -4057,6 +4121,33 @@ fn plan_delete_permanent(paths: &[PathBuf], scope: Scope) -> Plan {
     }
 }
 
+fn plan_take_ownership(paths: &[PathBuf], scope: Scope) -> Plan {
+    let steps = unique_paths(paths)
+        .into_iter()
+        .map(|path| Step {
+            action: Action::TakeOwnership,
+            conflict: (!path_exists(&path, scope)).then_some(Conflict::MissingSource),
+            source: Some(path),
+            target: None,
+            keep_both: false,
+            trash: None,
+        })
+        .collect();
+    Plan {
+        request: Request::TakeOwnership {
+            paths: paths.to_vec(),
+            scope,
+        },
+        steps,
+        undo: None,
+        problem: None,
+        password_need: None,
+        scope,
+        target_scope: scope,
+        trash_room: None,
+    }
+}
+
 fn plan_copy_or_move(
     paths: &[PathBuf],
     to: &Path,
@@ -5246,6 +5337,151 @@ fn copy_tree(
 /// its final name with the source's size is kept, and a partial file is
 /// continued when its end matches the source.
 #[allow(clippy::too_many_arguments)]
+/// P2bs: the entries under `path` through `scope`, never following a link,
+/// asking `cancellable` between folders. A total for the progress bar, so a
+/// folder that can't be listed counts as one entry rather than failing.
+fn count_tree(path: &Path, scope: Scope, cancellable: &gio::Cancellable) -> Result<u64, String> {
+    let mut count = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(entry) = stack.pop() {
+        if cancellable.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        count += 1;
+        let facts = path_facts(&entry, scope);
+        // Only for the bar: a folder that can't be listed yet (Make Mine
+        // opens it on the way) counts as one entry.
+        if facts.is_dir
+            && !facts.is_symlink
+            && let Ok(names) = child_names(&entry, scope)
+        {
+            stack.extend(names.into_iter().map(|name| entry.join(name)));
+        }
+    }
+    Ok(count)
+}
+
+fn child_names(folder: &Path, scope: Scope) -> Result<Vec<OsString>, String> {
+    let entries = gfile(folder, scope)
+        .enumerate_children(
+            "standard::name",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )
+        .map_err(|error| format!("couldn't list {}: {error}", folder.display()))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("couldn't list {}: {error}", folder.display()))?;
+        names.push(entry.name().into_os_string());
+    }
+    Ok(names)
+}
+
+/// P2bs: count the entries (shown as the bar's units through the byte
+/// fields, since one item may hold thousands), then run `visit` on each.
+fn with_entry_progress(
+    path: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+    visit: &mut dyn FnMut(&Path, &mut Reporter<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let total = count_tree(path, scope, cancellable)?;
+    reporter.bytes_total = Some(reporter.bytes_total.unwrap_or(0) + total);
+    reporter.report();
+    visit(path, reporter)
+}
+
+/// P2bs: delete a tree through `scope` (`admin://` for Delete as
+/// Administrator; tests use the user's own files), bottom-up: files and links
+/// first (a link is removed, never followed), each folder once it is empty.
+/// Cancel stops between entries; what is gone stays gone.
+fn delete_tree_via(
+    path: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+) -> Result<(), String> {
+    fn delete(
+        path: &Path,
+        scope: Scope,
+        reporter: &mut Reporter<'_>,
+        cancellable: &gio::Cancellable,
+    ) -> Result<(), String> {
+        if cancellable.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let facts = path_facts(path, scope);
+        if facts.is_dir && !facts.is_symlink {
+            for name in child_names(path, scope)? {
+                delete(&path.join(name), scope, reporter, cancellable)?;
+            }
+        }
+        gfile(path, scope)
+            .delete(gio::Cancellable::NONE)
+            .map_err(|error| format!("couldn't delete {}: {error}", path.display()))?;
+        reporter.bytes_done += 1;
+        reporter.report();
+        Ok(())
+    }
+    with_entry_progress(path, scope, reporter, cancellable, &mut |path, reporter| {
+        delete(path, scope, reporter, cancellable)
+    })
+}
+
+/// P2bs: make a tree the user's through `scope` (`admin://` for Make Mine;
+/// tests use the user's own files), top-down so a folder is
+/// open before its children are visited: owner and group to the user's,
+/// owner read/write (and search on folders) added to the mode. A link's own
+/// owner is changed; its target never is, and a link has no mode to set.
+fn take_ownership_tree(
+    path: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+) -> Result<(), String> {
+    let ids = access::Ids::current().ok_or("couldn't read the current user and group")?;
+    let gid = ids.gids.first().copied().unwrap_or(ids.uid);
+    let mut stack = vec![path.to_path_buf()];
+    with_entry_progress(path, scope, reporter, cancellable, &mut |_, reporter| {
+        while let Some(entry) = stack.pop() {
+            if cancellable.is_cancelled() {
+                return Err("cancelled".to_string());
+            }
+            let file = gfile(&entry, scope);
+            let flags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
+            let info = file
+                .query_info("standard::type,unix::mode", flags, gio::Cancellable::NONE)
+                .map_err(|error| format!("couldn't read {}: {error}", entry.display()))?;
+            let kind = info.file_type();
+            let change = |attribute: &str, value: u32| {
+                file.set_attribute_uint32(attribute, value, flags, gio::Cancellable::NONE)
+                    .map_err(|error| {
+                        format!("couldn't change the owner of {}: {error}", entry.display())
+                    })
+            };
+            change("unix::uid", ids.uid)?;
+            change("unix::gid", gid)?;
+            if kind != gio::FileType::SymbolicLink {
+                let mode = info.attribute_uint32("unix::mode") & 0o7777;
+                let wanted = access::with_owner_bits(mode, kind == gio::FileType::Directory);
+                if wanted != mode {
+                    change("unix::mode", wanted)?;
+                }
+            }
+            reporter.bytes_done += 1;
+            reporter.report();
+            if kind == gio::FileType::Directory {
+                for name in child_names(&entry, scope)? {
+                    stack.push(entry.join(name));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn copy_tree_with(
     src: &Path,
     dst: &Path,
@@ -5293,7 +5529,8 @@ fn copy_tree_with(
         // Only regular files: anything else (a pipe, a device) goes through
         // GIO below, which refuses what it can't copy, as before.
         if fs::symlink_metadata(src).is_ok_and(|m| m.is_file()) {
-            return durable::copy_file(src, dst, reporter, cancellable, resume);
+            return durable::copy_file(src, dst, reporter, cancellable, resume)
+                .map_err(|error| access::name_denied(src, true, &error));
         }
     }
 
@@ -5327,7 +5564,7 @@ fn copy_tree_with(
             Some(&mut report_progress),
         );
 
-        result.map_err(|error| error.to_string())?;
+        result.map_err(|error| access::name_denied(src, true, &error.to_string()))?;
         let size = gfile(src, scope)
             .query_info(
                 "standard::size",
@@ -5352,9 +5589,9 @@ fn copy_tree_with(
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
             gio::Cancellable::NONE,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| access::name_denied(src, true, &error.to_string()))?;
     for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
+        let entry = entry.map_err(|error| access::name_denied(src, true, &error.to_string()))?;
         let name = entry.name();
         copy_tree_with(
             &src.join(&name),

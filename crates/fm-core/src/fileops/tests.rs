@@ -4191,3 +4191,171 @@ fn child_one_trash() {
     assert!(report.all_succeeded(), "{:?}", report.lines());
     assert!(!huge.exists() && !gone.exists());
 }
+
+// P2bs: the administrator tree routines run the same GIO calls through the
+// user's own files here (`Scope::User`); `Scope::Admin` only changes the URI.
+
+fn mode_of(path: &Path) -> u32 {
+    std::os::unix::fs::MetadataExt::mode(&fs::symlink_metadata(path).unwrap()) & 0o7777
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Run `body` with a reporter whose last progress is returned.
+fn with_reporter<T>(body: impl FnOnce(&mut Reporter<'_>) -> T) -> (T, Option<Progress>) {
+    let mut last = None;
+    let result = {
+        let mut progress = |update: Progress| last = Some(update);
+        let mut reporter = Reporter {
+            progress: &mut progress,
+            items_total: 1,
+            items_done: 0,
+            bytes_done: 0,
+            bytes_total: None,
+            no_space: false,
+        };
+        body(&mut reporter)
+    };
+    (result, last)
+}
+
+fn p2bs_tree(scratch: &Scratch) -> (PathBuf, PathBuf) {
+    let tree = scratch.join("tree");
+    fs::create_dir_all(tree.join("a/b")).unwrap();
+    write(&tree.join("one.txt"), "1");
+    write(&tree.join("a/two.txt"), "2");
+    write(&tree.join("a/b/three.txt"), "3");
+    let outside = scratch.join("outside.txt");
+    write(&outside, "keep");
+    symlink(&outside, &tree.join("a/link"));
+    (tree, outside)
+}
+
+#[test]
+fn a_tree_delete_goes_bottom_up_and_never_follows_a_link() {
+    let scratch = Scratch::new("p2bs-delete");
+    let (tree, outside) = p2bs_tree(&scratch);
+    let cancellable = gio::Cancellable::new();
+    let (result, last) =
+        with_reporter(|reporter| delete_tree_via(&tree, Scope::User, reporter, &cancellable));
+    assert_eq!(result, Ok(()));
+    assert!(!tree.exists());
+    assert_eq!(read(&outside), "keep", "the link's target stays");
+    // Seven entries: the tree, a, a/b, three files and the link.
+    let last = last.unwrap();
+    assert_eq!((last.bytes_done, last.bytes_total), (7, Some(7)));
+}
+
+#[test]
+fn a_tree_delete_stops_on_cancel_and_names_a_failure() {
+    let scratch = Scratch::new("p2bs-delete-stop");
+    let (tree, _) = p2bs_tree(&scratch);
+    let cancelled = gio::Cancellable::new();
+    cancelled.cancel();
+    let (result, _) =
+        with_reporter(|reporter| delete_tree_via(&tree, Scope::User, reporter, &cancelled));
+    assert_eq!(result, Err("cancelled".to_string()));
+    assert!(tree.join("a/b/three.txt").exists());
+
+    set_mode(&tree.join("a/b"), 0o555);
+    let cancellable = gio::Cancellable::new();
+    let (result, _) =
+        with_reporter(|reporter| delete_tree_via(&tree, Scope::User, reporter, &cancellable));
+    set_mode(&tree.join("a/b"), 0o755);
+    let error = result.unwrap_err();
+    assert!(
+        error.contains(&tree.join("a/b/three.txt").display().to_string()),
+        "{error}"
+    );
+}
+
+#[test]
+fn taking_ownership_goes_top_down_adds_owner_bits_and_leaves_link_targets() {
+    let scratch = Scratch::new("p2bs-own");
+    let (tree, outside) = p2bs_tree(&scratch);
+    set_mode(&outside, 0o400);
+    set_mode(&tree.join("a/two.txt"), 0o044);
+    // A folder the user can't even list: the walk opens it before visiting
+    // its children.
+    set_mode(&tree.join("a/b"), 0o055);
+    let cancellable = gio::Cancellable::new();
+    let (result, last) =
+        with_reporter(|reporter| take_ownership_tree(&tree, Scope::User, reporter, &cancellable));
+    assert_eq!(result, Ok(()));
+    let mode = mode_of;
+    assert_eq!(mode(&tree.join("a/two.txt")), 0o644);
+    assert_eq!(mode(&tree.join("a/b")), 0o755);
+    assert_eq!(mode(&outside), 0o400, "the link's target is never changed");
+    // The count couldn't see inside `a/b` (one entry there), so the bar's
+    // total is short by its file; the walk still visited all seven.
+    let last = last.unwrap();
+    assert_eq!((last.bytes_done, last.bytes_total), (7, Some(6)));
+    set_mode(&outside, 0o600);
+}
+
+#[test]
+fn take_ownership_as_the_user_only_adds_owner_bits() {
+    let scratch = Scratch::new("p2bs-own-user");
+    let (tree, _) = p2bs_tree(&scratch);
+    set_mode(&tree.join("one.txt"), 0o000);
+    let mut operations = FileOperations::new();
+    let request = Request::TakeOwnership {
+        paths: vec![tree.clone()],
+        scope: Scope::User,
+    };
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::default(),
+        &gio::Cancellable::new(),
+    );
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| item.outcome == ItemOutcome::Done),
+        "{:?}",
+        report.items
+    );
+    assert_eq!(mode_of(&tree.join("one.txt")), 0o600);
+}
+
+#[test]
+fn a_copy_of_an_unreadable_file_names_it() {
+    if crate::admin::current_uid() == Ok(0) {
+        return;
+    }
+    let scratch = Scratch::new("p2bs-named");
+    let source = scratch.join("src");
+    fs::create_dir_all(&source).unwrap();
+    write(&source.join("secret.txt"), "x");
+    set_mode(&source.join("secret.txt"), 0o000);
+    let to = scratch.join("to");
+    fs::create_dir_all(&to).unwrap();
+    let mut operations = FileOperations::new();
+    let request = Request::Copy {
+        paths: vec![source.clone()],
+        to: to.clone(),
+        scope: Scope::User,
+        target_scope: Scope::User,
+    };
+    let report = run(
+        &mut operations,
+        &request,
+        &Decisions::default(),
+        &gio::Cancellable::new(),
+    );
+    set_mode(&source.join("secret.txt"), 0o600);
+    let ItemOutcome::Failed(error) = &report.items[0].outcome else {
+        panic!("{:?}", report.items);
+    };
+    assert!(
+        error.starts_with(&format!(
+            "couldn't read {}: you aren't allowed to",
+            source.join("secret.txt").display()
+        )),
+        "{error}"
+    );
+}

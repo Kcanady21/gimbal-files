@@ -336,7 +336,14 @@ pub const UI_ONLY_SETTINGS_COMMANDS: &[&str] = &[
 /// Commands that only an explicitly clicked menu entry may call. `file.new-file`
 /// is here because a hotkey, CLI or agent must never invent a file name and
 /// create it. The UI's background menu is its only caller.
-pub const UI_ONLY_MENU_COMMANDS: &[&str] = &["file.new-file"];
+/// P2bs adds the blocked-job dialog's three administrator commands: only a
+/// click in the window runs them, never a shortcut, the agent or the CLI.
+pub const UI_ONLY_MENU_COMMANDS: &[&str] = &[
+    "file.new-file",
+    "file.delete-as-admin",
+    "file.take-ownership",
+    "file.copy-as-admin",
+];
 
 /// Whether this caller may run this command at all. The two approved permanent
 /// deletions are explicitly clicked UI operations; the preview commands may

@@ -88,6 +88,13 @@ pub enum WorkerEvent {
         plan: Plan,
         report: Report,
     },
+    /// P2bs: the job can't finish as asked (files the user can't read or
+    /// remove) and is big enough that it didn't start. Nothing was written;
+    /// the window asks what to do and starts any new job itself.
+    AccessBlocked {
+        id: u64,
+        blocked: Box<fm_core::fileops::access::Blocked>,
+    },
     Refused {
         id: u64,
         request: Request,
@@ -341,6 +348,20 @@ fn run(
 
                 if decisions.is_cancelled() || cancellable.is_cancelled() {
                     finish_cancelled(id, request, plan, &events);
+                    continue;
+                }
+                // P2bs: a big job that can't finish (files the user can't read
+                // or remove) stops here, before anything is written. The
+                // window's own jobs only: an agent's or the CLI's runs and
+                // reports each failure by name.
+                if authorization.is_none()
+                    && let Some(blocked) =
+                        fm_core::fileops::access::check(&plan, &|| cancellable.is_cancelled())
+                {
+                    let _ = events.send(WorkerEvent::AccessBlocked {
+                        id,
+                        blocked: Box::new(blocked),
+                    });
                     continue;
                 }
                 // P2bl: a copy or move the target drive can't hold asks first

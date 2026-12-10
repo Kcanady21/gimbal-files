@@ -103,7 +103,11 @@ pub fn check_request(
     resolved: &ResolvedRoots,
 ) -> Result<(), ProtectedPathError> {
     match request {
-        Request::Trash { paths, .. } | Request::DeletePermanent { paths, .. } => {
+        // P2bs: take ownership is only built by the window, but its paths are
+        // checked like a delete's all the same.
+        Request::Trash { paths, .. }
+        | Request::DeletePermanent { paths, .. }
+        | Request::TakeOwnership { paths, .. } => {
             for path in paths {
                 check_source(path, resolved)?;
             }

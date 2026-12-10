@@ -2669,6 +2669,121 @@ impl Process {
     /// Open one file the user does not own through the default application's
     /// administrator backend. No root process starts: GVfs or KIO shows the
     /// desktop's polkit prompt and does the I/O as root.
+    /// P2bs: `file.delete-as-admin`, `file.take-ownership` and
+    /// `file.copy-as-admin`, from the blocked-job dialog only. The guard
+    /// rails are checked first; the administrator location is mounted (the
+    /// desktop's polkit prompt, once per login) before the job is queued.
+    fn admin_file_command(
+        self: &Rc<Self>,
+        window: WindowId,
+        caller: Caller,
+        command: &CheckedCommand,
+    ) -> Outcome {
+        use fm_core::admin::Scope;
+        let name = command.name();
+        if caller != Caller::Ui {
+            return Outcome::Failed(format!("{name} is available only from the window"));
+        }
+        let Some(paths) = argument_paths(command, "paths").filter(|paths| !paths.is_empty()) else {
+            return Outcome::Failed(format!("{name} needs paths"));
+        };
+        if name != "file.copy-as-admin"
+            && let Some(refusal) = fm_core::fileops::access::admin_refusals(&paths)
+        {
+            if let Some(ui) = self.window(window) {
+                ui.show_summary(&refusal, None);
+            }
+            return Outcome::Failed(refusal);
+        }
+        let destination = argument_path(command, "to");
+        let (request, then) = match name {
+            "file.delete-as-admin" => (
+                Request::DeletePermanent {
+                    paths,
+                    scope: Scope::Admin,
+                },
+                None,
+            ),
+            "file.copy-as-admin" => {
+                let Some(to) = destination else {
+                    return Outcome::Failed("file.copy-as-admin needs a destination".to_string());
+                };
+                (
+                    Request::Copy {
+                        paths,
+                        to,
+                        scope: Scope::Admin,
+                        target_scope: Scope::User,
+                    },
+                    None,
+                )
+            }
+            _ => {
+                let then = match (argument_text(command, "then").as_deref(), destination) {
+                    (Some("trash"), _) => Some(Request::Trash {
+                        paths: paths.clone(),
+                        scope: Scope::User,
+                    }),
+                    (Some("move"), Some(to)) => Some(Request::Move {
+                        paths: paths.clone(),
+                        to,
+                        scope: Scope::User,
+                        target_scope: Scope::User,
+                    }),
+                    (None | Some("none"), _) => None,
+                    (Some(other), _) => {
+                        return Outcome::Failed(format!(
+                            "file.take-ownership can't continue with \u{201c}{other}\u{201d}"
+                        ));
+                    }
+                };
+                (
+                    Request::TakeOwnership {
+                        paths,
+                        scope: Scope::Admin,
+                    },
+                    then,
+                )
+            }
+        };
+        crate::log!("admin", "{name}: {}", request.summary());
+        let mount_at = dialogs::request_paths(&request)
+            .first()
+            .cloned()
+            .or_else(|| match &request {
+                Request::TakeOwnership { paths, .. } => paths.first().cloned(),
+                _ => None,
+            })
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let weak = Rc::downgrade(self);
+        self.ensure_admin_mount(window, &mount_at, move |result| {
+            let Some(process) = weak.upgrade() else {
+                return;
+            };
+            match result {
+                Ok(()) => {
+                    if let Some(fileops) = process.fileops() {
+                        match then {
+                            Some(then) => {
+                                fileops.submit_then(window, request, then);
+                            }
+                            None => {
+                                fileops.submit(window, request, false, None);
+                            }
+                        }
+                    }
+                }
+                Err(message) => {
+                    crate::log!("admin", "{message}; nothing was changed");
+                    if let Some(ui) = process.window(window) {
+                        ui.show_summary(&format!("{message} Nothing was changed."), None);
+                    }
+                }
+            }
+        });
+        Outcome::Done
+    }
+
     fn launch_file_as_admin(self: &Rc<Self>, window: WindowId, path: &Path) -> Result<(), String> {
         let content_type = gio::File::for_path(path)
             .query_info(
@@ -4881,6 +4996,12 @@ impl Process {
                 }
             };
         }
+        if matches!(
+            command.name(),
+            "file.delete-as-admin" | "file.take-ownership" | "file.copy-as-admin"
+        ) {
+            return self.admin_file_command(window, caller, command);
+        }
         match command.effect() {
             Effect::Settings => return self.settings_change(window, command),
             Effect::View => {}
@@ -5974,6 +6095,16 @@ impl Process {
                     paths.iter().map(|path| source_access(path)),
                     cut,
                 );
+                // P2bs: only while the administrator location is already open
+                // (an administrator tab this session). Otherwise planning
+                // through an unmounted `admin://` called the file "missing";
+                // as the user, a small job names the file it can't read and a
+                // big one asks, offering Copy as Administrator.
+                let source_scope = if process.admin_mounted.get() {
+                    source_scope
+                } else {
+                    fm_core::admin::Scope::User
+                };
                 let request = match payload.mode {
                     clipboard::ClipboardMode::Cut => Request::Move {
                         paths,
@@ -6386,6 +6517,189 @@ impl Process {
         }
     }
 
+    /// P2bs: a job that didn't start because of files the user can't read
+    /// or remove. Ask what to do; every way on is a new job or a command.
+    pub fn fileop_access_blocked(
+        self: &Rc<Self>,
+        window: WindowId,
+        id: u64,
+        blocked: fm_core::fileops::access::Blocked,
+    ) {
+        crate::agent::job_waiting(self, id);
+        let Some(ui) = self.window(window) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let blocked = Rc::new(blocked);
+        let answer_blocked = blocked.clone();
+        dialogs::ask_access(
+            &ui,
+            &blocked,
+            Rc::new(move |answer| {
+                if let Some(process) = weak.upgrade() {
+                    process.answer_access(window, &answer_blocked, answer);
+                }
+            }),
+        );
+    }
+
+    fn answer_access(
+        self: &Rc<Self>,
+        window: WindowId,
+        blocked: &Rc<fm_core::fileops::access::Blocked>,
+        answer: dialogs::AccessAnswer,
+    ) {
+        use fm_core::admin::Scope;
+        use fm_core::fileops::access::Choice;
+        crate::log!("fileops", "blocked job: {answer:?}");
+        let Some(fileops) = self.fileops() else {
+            return;
+        };
+        let all = dialogs::request_paths(&blocked.request);
+        let blocked_paths = blocked.blocked_paths();
+        let destination = match &blocked.request {
+            Request::Copy { to, .. } | Request::Move { to, .. } => Some(to.clone()),
+            _ => None,
+        };
+        let choice = match answer {
+            dialogs::AccessAnswer::Cancel => {
+                if let Some(ui) = self.window(window) {
+                    ui.show_summary("Nothing was changed", None);
+                }
+                return;
+            }
+            dialogs::AccessAnswer::ShowFile => {
+                if let Some(path) = blocked.first_path()
+                    && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
+                {
+                    self.nav_go_select(window, folder.to_path_buf(), &[name.to_os_string()]);
+                }
+                return;
+            }
+            dialogs::AccessAnswer::Choice(choice) => choice,
+        };
+        match choice {
+            Choice::SkipThose => {
+                fileops.submit(
+                    window,
+                    with_request_paths(&blocked.request, blocked.clean.clone()),
+                    false,
+                    None,
+                );
+            }
+            Choice::LetMeOpen => {
+                fileops.submit_then(
+                    window,
+                    Request::TakeOwnership {
+                        paths: blocked_paths,
+                        scope: Scope::User,
+                    },
+                    blocked.request.clone(),
+                );
+            }
+            Choice::CopyInstead => {
+                if let Some(to) = destination {
+                    fileops.submit(
+                        window,
+                        Request::Copy {
+                            paths: all,
+                            to,
+                            scope: Scope::User,
+                            target_scope: Scope::User,
+                        },
+                        false,
+                        None,
+                    );
+                }
+            }
+            Choice::MakeMine | Choice::CopyAsAdmin | Choice::DeleteAsAdmin => {
+                let Some(ui) = self.window(window) else {
+                    return;
+                };
+                let me = fm_core::admin::current_uid()
+                    .map(fm_core::fileops::access::owner_words)
+                    .unwrap_or_else(|_| "you".to_string());
+                let Some(text) = dialogs::confirm_text(
+                    choice,
+                    blocked,
+                    &me,
+                    &fm_core::fileops::access::owner_words,
+                ) else {
+                    return;
+                };
+                let weak = Rc::downgrade(self);
+                let blocked = blocked.clone();
+                dialogs::confirm_access(
+                    &ui,
+                    text,
+                    choice == Choice::DeleteAsAdmin,
+                    Rc::new(move |go| {
+                        let Some(process) = weak.upgrade() else {
+                            return;
+                        };
+                        if !go {
+                            if let Some(ui) = process.window(window) {
+                                ui.show_summary("Nothing was changed", None);
+                            }
+                            return;
+                        }
+                        process.run_access_choice(window, &blocked, choice);
+                    }),
+                );
+            }
+        }
+    }
+
+    /// The confirmed administrator choices, as their UI-only commands.
+    fn run_access_choice(
+        self: &Rc<Self>,
+        window: WindowId,
+        blocked: &fm_core::fileops::access::Blocked,
+        choice: fm_core::fileops::access::Choice,
+    ) {
+        use fm_core::fileops::access::Choice;
+        let paths_args = |paths: &[PathBuf]| -> Vec<(String, String)> {
+            paths
+                .iter()
+                .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let all = dialogs::request_paths(&blocked.request);
+        let invocation = match (choice, &blocked.request) {
+            (Choice::DeleteAsAdmin, _) => Invocation::new("file.delete-as-admin", paths_args(&all)),
+            (Choice::CopyAsAdmin, Request::Copy { to, .. }) => {
+                let mut arguments = paths_args(&all);
+                arguments.push(("to".to_string(), to.to_string_lossy().into_owned()));
+                Invocation::new("file.copy-as-admin", arguments)
+            }
+            (Choice::MakeMine, request) => {
+                // The items without a problem go now, as asked; the others
+                // after they are the user's.
+                if !blocked.clean.is_empty()
+                    && let Some(fileops) = self.fileops()
+                {
+                    fileops.submit(
+                        window,
+                        with_request_paths(request, blocked.clean.clone()),
+                        false,
+                        None,
+                    );
+                }
+                let mut arguments = paths_args(&blocked.blocked_paths());
+                match request {
+                    Request::Move { to, .. } => {
+                        arguments.push(("then".to_string(), "move".to_string()));
+                        arguments.push(("to".to_string(), to.to_string_lossy().into_owned()));
+                    }
+                    _ => arguments.push(("then".to_string(), "trash".to_string())),
+                }
+                Invocation::new("file.take-ownership", arguments)
+            }
+            _ => return,
+        };
+        self.dispatch_for_window(window, Caller::Ui, invocation);
+    }
+
     /// Open the Trash page in a window.
     pub fn open_trash(&self, window: WindowId) {
         if let Some(ui) = self.window(window) {
@@ -6664,6 +6978,20 @@ fn source_access(path: &Path) -> fm_core::admin::SourceAccess {
 
 fn kio_admin_installed() -> bool {
     Path::new("/usr/share/polkit-1/actions/org.kde.kio.admin.policy").is_file()
+}
+
+/// P2bs: the same request over other paths (Skip Those, Make Mine's items
+/// without a problem).
+fn with_request_paths(request: &Request, paths: Vec<PathBuf>) -> Request {
+    let mut request = request.clone();
+    match &mut request {
+        Request::Trash { paths: old, .. }
+        | Request::Copy { paths: old, .. }
+        | Request::Move { paths: old, .. }
+        | Request::DeletePermanent { paths: old, .. } => *old = paths,
+        _ => {}
+    }
+    request
 }
 
 fn argument_path(command: &CheckedCommand, name: &str) -> Option<PathBuf> {

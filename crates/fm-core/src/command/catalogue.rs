@@ -96,6 +96,22 @@ const REQUIRED_DESTINATION: ArgSpec = ArgSpec {
     default: None,
 };
 
+/// P2bs: what Make Mine runs afterwards: `trash`, `move` or `none`.
+const OPTIONAL_THEN: ArgSpec = ArgSpec {
+    name: "then",
+    kind: ArgKind::Text,
+    presence: Presence::Optional,
+    default: None,
+};
+
+/// P2bs: the destination of the move that Make Mine continues.
+const OPTIONAL_DESTINATION: ArgSpec = ArgSpec {
+    name: "to",
+    kind: ArgKind::Path,
+    presence: Presence::Optional,
+    default: None,
+};
+
 const TRASH_ITEMS: ArgSpec = ArgSpec {
     name: "items",
     kind: ArgKind::TrashItems,
@@ -489,6 +505,29 @@ pub const COMMANDS: &[CommandSpec] = &[
         effect: Effect::System,
         undo: false,
         arguments: &[PATHS_FROM_SELECTION],
+    },
+    // P2bs: the blocked-job dialog's administrator choices. System effects
+    // and UI-only handlers: never the agent socket, the CLI or a shortcut.
+    CommandSpec {
+        name: "file.delete-as-admin",
+        summary: "Permanently delete files you aren't allowed to remove, as administrator.",
+        effect: Effect::System,
+        undo: false,
+        arguments: &[REQUIRED_PATHS],
+    },
+    CommandSpec {
+        name: "file.take-ownership",
+        summary: "Make files yours as administrator, then move them or put them in the trash.",
+        effect: Effect::System,
+        undo: false,
+        arguments: &[REQUIRED_PATHS, OPTIONAL_THEN, OPTIONAL_DESTINATION],
+    },
+    CommandSpec {
+        name: "file.copy-as-admin",
+        summary: "Copy files you aren't allowed to read, as administrator; the copies are yours.",
+        effect: Effect::System,
+        undo: false,
+        arguments: &[REQUIRED_PATHS, REQUIRED_DESTINATION],
     },
     CommandSpec {
         name: "file.trash",
@@ -1065,6 +1104,9 @@ pub const COMMANDS: &[CommandSpec] = &[
 const HANDLER_UI_ONLY: &[&str] = &[
     "file.open-with",
     "file.open-as-admin",
+    "file.delete-as-admin",
+    "file.take-ownership",
+    "file.copy-as-admin",
     "file.set-default-app",
     "tab.open-as-admin",
     "tab.leave-admin",

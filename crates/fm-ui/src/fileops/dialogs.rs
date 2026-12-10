@@ -1402,9 +1402,503 @@ fn vbox(classes: &[&str]) -> gtk::Box {
     box_
 }
 
+// --- P2bs: a job that can't finish, and the administrator choices ---------
+
+use fm_core::fileops::access::{Blocked, Choice, JobKind};
+
+/// The answer to the blocked-job dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessAnswer {
+    Cancel,
+    ShowFile,
+    Choice(Choice),
+}
+
+fn count_words(count: u64, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+fn quoted_name(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    format!("\u{201c}{name}\u{201d}")
+}
+
+/// What the job is about: one item's quoted name, or "N items".
+fn subject(blocked: &Blocked) -> String {
+    let paths = request_paths(&blocked.request);
+    match paths.as_slice() {
+        [one] => quoted_name(one),
+        _ => count_words(paths.len() as u64, "item", "items"),
+    }
+}
+
+/// The selected paths of the job a report is about.
+pub fn request_paths(request: &fm_core::fileops::Request) -> Vec<PathBuf> {
+    use fm_core::fileops::Request;
+    match request {
+        Request::Trash { paths, .. }
+        | Request::Copy { paths, .. }
+        | Request::Move { paths, .. }
+        | Request::DeletePermanent { paths, .. } => paths.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The blocked-job dialog's title and body. `owner_name` turns a uid into
+/// words ("root"); tests pass their own.
+pub fn access_text(blocked: &Blocked, owner_name: &dyn Fn(u32) -> String) -> (String, String) {
+    let what = subject(blocked);
+    let title = match blocked.kind {
+        JobKind::Trash => format!("Can\u{2019}t move {what} to the Trash"),
+        JobKind::Copy => format!("Can\u{2019}t copy {what}"),
+        JobKind::Move => format!("Can\u{2019}t move {what}"),
+        JobKind::DeletePermanent => format!("Can\u{2019}t delete {what}"),
+    };
+    let verb = match blocked.kind {
+        JobKind::Copy => "read",
+        JobKind::DeletePermanent => "remove",
+        JobKind::Trash | JobKind::Move => "read or remove",
+    };
+    let owners = blocked.owners();
+    let others: Vec<u32> = owners
+        .iter()
+        .copied()
+        .filter(|owner| *owner != blocked.uid)
+        .collect();
+    let problems = blocked.problems();
+    let mut body = String::new();
+    if problems > 0 {
+        let count = count_words(problems, "item", "items");
+        let inside = if request_paths(&blocked.request).len() == 1 {
+            " in it"
+        } else {
+            ""
+        };
+        let (are, belong, them) = if problems == 1 {
+            ("is", "belongs", "it")
+        } else {
+            ("are", "belong", "them")
+        };
+        body = match others.as_slice() {
+            [] => format!("{count}{inside} {are} set so that you can\u{2019}t {verb} {them}"),
+            [owner] if owners.len() == 1 => format!(
+                "{count}{inside} {belong} to {}, and you aren\u{2019}t allowed to {verb} {them}",
+                owner_name(*owner)
+            ),
+            _ => format!("You aren\u{2019}t allowed to {verb} {count}{inside}"),
+        };
+        if let Some(first) = first_example(blocked) {
+            body.push_str(&format!(", for example {first}"));
+        }
+        body.push('.');
+    }
+    if let Some(item) = blocked.items.iter().find(|item| item.parent_locked) {
+        let owner = item
+            .parent_owner
+            .map(owner_name)
+            .unwrap_or_else(|| "another user".to_string());
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(&format!(
+            "{} is in a folder that belongs to {owner}, so it can\u{2019}t be taken out of there.",
+            quoted_name(&item.path)
+        ));
+    }
+    if blocked.no_owners {
+        body.push_str(
+            " This drive doesn\u{2019}t keep file owners, so Gimbal can\u{2019}t make them yours.",
+        );
+    }
+    if let Some(refusal) = &blocked.refused {
+        body.push(' ');
+        body.push_str(refusal);
+    }
+    body.push_str(" Nothing was changed.");
+    (title, body.trim_start().to_string())
+}
+
+/// The first problem path, shown from inside its selected item.
+fn first_example(blocked: &Blocked) -> Option<String> {
+    blocked.items.iter().find_map(|item| {
+        let (path, _) = item.first.first()?;
+        let shown = match path.strip_prefix(&item.path) {
+            Ok(inner) if !inner.as_os_str().is_empty() => inner.display().to_string(),
+            _ => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string()),
+        };
+        Some(format!("\u{201c}{shown}\u{201d}"))
+    })
+}
+
+/// A choice's button.
+pub fn choice_label(choice: Choice) -> &'static str {
+    match choice {
+        // Short enough for a narrow tiled window; the job goes on after.
+        Choice::LetMeOpen => "Let Me Open Them",
+        Choice::MakeMine => "Make Mine\u{2026}",
+        Choice::CopyAsAdmin => "Copy as Administrator\u{2026}",
+        Choice::CopyInstead => "Copy Instead",
+        Choice::DeleteAsAdmin => "Delete as Administrator\u{2026}",
+        Choice::SkipThose => "Skip Those",
+    }
+}
+
+fn choice_id(choice: Choice) -> &'static str {
+    match choice {
+        Choice::LetMeOpen => "let-me-open",
+        Choice::MakeMine => "make-mine",
+        Choice::CopyAsAdmin => "copy-as-admin",
+        Choice::CopyInstead => "copy-instead",
+        Choice::DeleteAsAdmin => "delete-as-admin",
+        Choice::SkipThose => "skip-those",
+    }
+}
+
+/// The blocked-job dialog (P2bs): Cancel (the default), Show File, then the
+/// report's choices. Nothing has been written when it shows.
+pub fn ask_access(ui: &Rc<WindowUi>, blocked: &Blocked, done: Rc<dyn Fn(AccessAnswer)>) {
+    let (title, body) = access_text(blocked, &fm_core::fileops::access::owner_words);
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("cancel", "Cancel");
+    if blocked.first_path().is_some() {
+        dialog.add_response("show", "Show File");
+    }
+    let choices = blocked.choices();
+    for choice in &choices {
+        dialog.add_response(choice_id(*choice), choice_label(*choice));
+        if *choice == Choice::DeleteAsAdmin {
+            dialog
+                .set_response_appearance(choice_id(*choice), adw::ResponseAppearance::Destructive);
+        }
+    }
+    // Up to five buttons with long labels: the wide layout gives them room
+    // (they still stack when they don't fit side by side).
+    dialog.set_prefer_wide_layout(true);
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    let answer = Rc::new(std::cell::Cell::new(AccessAnswer::Cancel));
+    let answer_response = answer.clone();
+    dialog.connect_response(None, move |_, response| {
+        answer_response.set(match response {
+            "show" => AccessAnswer::ShowFile,
+            other => choices
+                .iter()
+                .find(|choice| choice_id(**choice) == other)
+                .map(|choice| AccessAnswer::Choice(*choice))
+                .unwrap_or(AccessAnswer::Cancel),
+        });
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        let (answer, done) = (answer.clone(), done.clone());
+        glib::idle_add_local_once(move || done(answer.get()));
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
+/// The confirmation before a choice that asks for the password: title, body
+/// and the go-ahead button, or `None` for a choice that needs none. `me` is
+/// the user's name.
+pub fn confirm_text(
+    choice: Choice,
+    blocked: &Blocked,
+    me: &str,
+    owner_name: &dyn Fn(u32) -> String,
+) -> Option<(String, String, String)> {
+    let what = subject(blocked);
+    let password = "You may be asked for your password.";
+    match choice {
+        Choice::MakeMine => {
+            let others: Vec<u32> = blocked
+                .owners()
+                .into_iter()
+                .filter(|owner| *owner != blocked.uid)
+                .collect();
+            let whose = match others.as_slice() {
+                [owner] => owner_name(*owner),
+                _ => "other users".to_string(),
+            };
+            let count: u64 = blocked.items.iter().map(|item| item.others_own).sum();
+            let then = match (&blocked.kind, &blocked.request) {
+                (JobKind::Move, fm_core::fileops::Request::Move { to, .. }) => {
+                    format!("move it to {}", quoted_name(to))
+                }
+                _ => "move it to the Trash".to_string(),
+            };
+            Some((
+                format!("Make {what} yours?"),
+                format!(
+                    "{} in it belong to {whose}. Gimbal will change them to belong to {me}, \
+                     then {then}. This can\u{2019}t be undone with Undo. {password}",
+                    count_words(count.max(1), "item", "items")
+                ),
+                "Make Mine".to_string(),
+            ))
+        }
+        Choice::CopyAsAdmin => Some((
+            "Copy as administrator?".to_string(),
+            format!("The copies will belong to you; the originals stay as they are. {password}"),
+            "Copy".to_string(),
+        )),
+        Choice::DeleteAsAdmin => {
+            let at_least = if blocked.partial { "At least " } else { "" };
+            let size = glib::format_size(blocked.bytes);
+            Some((
+                format!("Permanently delete {what}?"),
+                format!(
+                    "{at_least}{size} in {} and {}. It won\u{2019}t go to the Trash and \
+                     can\u{2019}t be undone. {password}",
+                    count_words(blocked.files, "file", "files"),
+                    count_words(blocked.folders, "folder", "folders")
+                ),
+                "Delete Permanently".to_string(),
+            ))
+        }
+        Choice::LetMeOpen | Choice::CopyInstead | Choice::SkipThose => None,
+    }
+}
+
+/// A confirmation with Cancel (the default) and `go`; `done(true)` only on go.
+pub fn confirm_access(
+    ui: &Rc<WindowUi>,
+    (title, body, go): (String, String, String),
+    destructive: bool,
+    done: Rc<dyn Fn(bool)>,
+) {
+    let dialog = adw::AlertDialog::new(Some(&title), Some(&body));
+    dialog.add_css_class("gimbal-look");
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("go", &go);
+    dialog.set_response_appearance(
+        "go",
+        if destructive {
+            adw::ResponseAppearance::Destructive
+        } else {
+            adw::ResponseAppearance::Suggested
+        },
+    );
+    dialog.set_close_response("cancel");
+    dialog.set_default_response(Some("cancel"));
+    let chosen = Rc::new(std::cell::Cell::new(false));
+    let chosen_response = chosen.clone();
+    dialog.connect_response(None, move |_, response| {
+        chosen_response.set(response == "go");
+    });
+    let ui_closed = ui.clone();
+    dialog.connect_closed(move |_| {
+        ui_closed.end_dialog();
+        let (chosen, done) = (chosen.clone(), done.clone());
+        glib::idle_add_local_once(move || done(chosen.get()));
+    });
+    ui.begin_dialog();
+    dialog.choose(Some(ui.window()), None::<&gio::Cancellable>, |_| {});
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // P2bs ---------------------------------------------------------------
+
+    use fm_core::fileops::access::{ItemAccess, Problem};
+
+    fn cosmic(kind: JobKind) -> Blocked {
+        let item = PathBuf::from("/mnt/WD-Blue-SSD/01.) Cosmic OS Backup");
+        let request = match kind {
+            JobKind::Trash => fm_core::fileops::Request::Trash {
+                paths: vec![item.clone()],
+                scope: fm_core::admin::Scope::User,
+            },
+            JobKind::Copy => fm_core::fileops::Request::Copy {
+                paths: vec![item.clone()],
+                to: PathBuf::from("/home/kyle/Backup"),
+                scope: fm_core::admin::Scope::User,
+                target_scope: fm_core::admin::Scope::User,
+            },
+            JobKind::Move => fm_core::fileops::Request::Move {
+                paths: vec![item.clone()],
+                to: PathBuf::from("/home/kyle/Backup"),
+                scope: fm_core::admin::Scope::User,
+                target_scope: fm_core::admin::Scope::User,
+            },
+            JobKind::DeletePermanent => fm_core::fileops::Request::DeletePermanent {
+                paths: vec![item.clone()],
+                scope: fm_core::admin::Scope::User,
+            },
+        };
+        Blocked {
+            kind,
+            request,
+            items: vec![ItemAccess {
+                path: item.clone(),
+                files: 90_747,
+                folders: 9_252,
+                bytes: 275_000_000_000,
+                problems: 95_848,
+                first: vec![(
+                    item.join("Documents/Documents/kyleos-build/build/gimbal-gateb.raw"),
+                    Problem::CantRead,
+                )],
+                owners: [0].into_iter().collect(),
+                parent_locked: false,
+                parent_owner: None,
+                others_own: 95_848,
+            }],
+            clean: Vec::new(),
+            uid: 1000,
+            no_owners: false,
+            refused: None,
+            bytes: 275_000_000_000,
+            files: 90_747,
+            folders: 9_252,
+            partial: false,
+        }
+    }
+
+    fn names(uid: u32) -> String {
+        match uid {
+            0 => "root".to_string(),
+            1000 => "kyle".to_string(),
+            other => format!("uid {other}"),
+        }
+    }
+
+    #[test]
+    fn the_blocked_dialog_says_who_owns_what_and_that_nothing_changed() {
+        let (title, body) = access_text(&cosmic(JobKind::Trash), &names);
+        assert_eq!(
+            title,
+            "Can\u{2019}t move \u{201c}01.) Cosmic OS Backup\u{201d} to the Trash"
+        );
+        assert_eq!(
+            body,
+            "95848 items in it belong to root, and you aren\u{2019}t allowed to read or remove them, \
+             for example \u{201c}Documents/Documents/kyleos-build/build/gimbal-gateb.raw\u{201d}. \
+             Nothing was changed."
+        );
+        let (title, body) = access_text(&cosmic(JobKind::Copy), &names);
+        assert_eq!(
+            title,
+            "Can\u{2019}t copy \u{201c}01.) Cosmic OS Backup\u{201d}"
+        );
+        assert!(
+            body.contains("you aren\u{2019}t allowed to read them"),
+            "{body}"
+        );
+
+        // The user's own locked files.
+        let mut own = cosmic(JobKind::Trash);
+        own.items[0].owners = [1000].into_iter().collect();
+        let (_, body) = access_text(&own, &names);
+        assert!(
+            body.starts_with("95848 items in it are set so that you can\u{2019}t"),
+            "{body}"
+        );
+
+        // One locked file of the user's own.
+        let mut one = cosmic(JobKind::Trash);
+        one.items[0].owners = [1000].into_iter().collect();
+        one.items[0].problems = 1;
+        let (_, body) = access_text(&one, &names);
+        assert!(
+            body.starts_with("1 item in it is set so that you can\u{2019}t read or remove it,"),
+            "{body}"
+        );
+
+        // A locked folder around the item.
+        let mut locked = cosmic(JobKind::Move);
+        locked.items[0].problems = 0;
+        locked.items[0].first.clear();
+        locked.items[0].owners.clear();
+        locked.items[0].parent_locked = true;
+        locked.items[0].parent_owner = Some(0);
+        let (_, body) = access_text(&locked, &names);
+        assert_eq!(
+            body,
+            "\u{201c}01.) Cosmic OS Backup\u{201d} is in a folder that belongs to root, so it \
+             can\u{2019}t be taken out of there. Nothing was changed."
+        );
+        assert_eq!(locked.choices(), [Choice::CopyInstead]);
+    }
+
+    #[test]
+    fn the_confirmations_name_sizes_owners_and_the_password() {
+        let blocked = cosmic(JobKind::Trash);
+        let (title, body, go) = confirm_text(Choice::MakeMine, &blocked, "kyle", &names).unwrap();
+        assert_eq!(title, "Make \u{201c}01.) Cosmic OS Backup\u{201d} yours?");
+        assert!(body.starts_with("95848 items in it belong to root. Gimbal will change them to belong to kyle, then move it to the Trash."), "{body}");
+        assert!(body.contains("can\u{2019}t be undone with Undo"));
+        assert!(body.ends_with("You may be asked for your password."));
+        assert_eq!(go, "Make Mine");
+
+        let (_, body, _) =
+            confirm_text(Choice::MakeMine, &cosmic(JobKind::Move), "kyle", &names).unwrap();
+        assert!(
+            body.contains("then move it to \u{201c}Backup\u{201d}"),
+            "{body}"
+        );
+
+        let (title, body, go) =
+            confirm_text(Choice::DeleteAsAdmin, &blocked, "kyle", &names).unwrap();
+        assert_eq!(
+            title,
+            "Permanently delete \u{201c}01.) Cosmic OS Backup\u{201d}?"
+        );
+        // GLib's sizes use a no-break space between number and unit.
+        let body = body.replace('\u{a0}', " ");
+        assert!(
+            body.starts_with("275.0 GB in 90747 files and 9252 folders."),
+            "{body}"
+        );
+        assert!(body.contains("won\u{2019}t go to the Trash"));
+        assert_eq!(go, "Delete Permanently");
+        let mut partial = blocked.clone();
+        partial.partial = true;
+        let (_, body, _) = confirm_text(Choice::DeleteAsAdmin, &partial, "kyle", &names).unwrap();
+        assert!(
+            body.replace('\u{a0}', " ").starts_with("At least 275.0 GB"),
+            "{body}"
+        );
+
+        let (title, body, go) =
+            confirm_text(Choice::CopyAsAdmin, &cosmic(JobKind::Copy), "kyle", &names).unwrap();
+        assert_eq!(title, "Copy as administrator?");
+        assert!(body.starts_with("The copies will belong to you; the originals stay as they are."));
+        assert_eq!(go, "Copy");
+
+        for choice in [Choice::LetMeOpen, Choice::CopyInstead, Choice::SkipThose] {
+            assert!(confirm_text(choice, &blocked, "kyle", &names).is_none());
+        }
+    }
+
+    #[test]
+    fn every_choice_has_a_label_and_a_distinct_response() {
+        let all = [
+            Choice::LetMeOpen,
+            Choice::MakeMine,
+            Choice::CopyAsAdmin,
+            Choice::CopyInstead,
+            Choice::DeleteAsAdmin,
+            Choice::SkipThose,
+        ];
+        let ids: std::collections::HashSet<&str> = all.iter().map(|c| choice_id(*c)).collect();
+        assert_eq!(ids.len(), all.len());
+        assert!(!ids.contains("cancel") && !ids.contains("show"));
+        assert!(all.iter().all(|choice| !choice_label(*choice).is_empty()));
+    }
 
     #[test]
     fn the_space_question_says_why_and_what_replace_does() {

@@ -110,10 +110,15 @@ impl Content {
             let click = gtk::GestureClick::new();
             click.set_button(1);
             let process = Rc::downgrade(process);
+            let click_status = status.clone();
             click.connect_released(move |_, _, _, _| {
-                let Some(text) = failures.borrow().clone() else {
+                let Some(text) = failures.borrow_mut().take() else {
                     return;
                 };
+                // P2bs: a failure's summary stays until it is clicked; the
+                // click shows the details and gives the line back.
+                click_status.end_summary();
+                click_status.widget().set_tooltip_text(None);
                 if let Some(process) = process.upgrade()
                     && let Some(ui) = process.window(window)
                 {
@@ -353,6 +358,7 @@ impl Content {
         }
         self.summary_gen.set(self.summary_gen.get() + 1);
         self.status.end_summary();
+        self.status.widget().set_tooltip_text(None);
         self.progress_row.set_visible(false);
         self.progress_label.set_text("");
         self.progress_bar.set_fraction(0.0);
@@ -378,15 +384,25 @@ impl Content {
     }
 
     /// Hold the status line for a few seconds, then go back to the counts.
+    /// A summary with failures stays until it is clicked or another job
+    /// starts (P2bs: Kyle missed a four-second "1 failed").
     pub fn show_summary(&self, text: &str, failures: Option<String>) {
         if self.trash_active.get() || self.search_active.get() {
             return;
         }
         self.progress_row.set_visible(false);
+        let sticky = failures.is_some();
         *self.last_failures.borrow_mut() = failures;
         self.status.show_summary(text);
         let generation = self.summary_gen.get() + 1;
         self.summary_gen.set(generation);
+        if sticky {
+            self.status
+                .widget()
+                .set_tooltip_text(Some("Click for the details"));
+            return;
+        }
+        self.status.widget().set_tooltip_text(None);
         let status = self.status.clone();
         let gen_cell = self.summary_gen.clone();
         let failures = self.last_failures.clone();

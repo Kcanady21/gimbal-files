@@ -68,6 +68,9 @@ fn the_v1_catalogue_has_every_reviewed_command_in_order() {
         "file.open-with",
         "file.set-default-app",
         "file.open-as-admin",
+        "file.delete-as-admin",
+        "file.take-ownership",
+        "file.copy-as-admin",
         "file.trash",
         "file.copy",
         "file.move",
@@ -1602,4 +1605,49 @@ fn usage_lists_arguments_in_catalogue_order() {
 
     let quit = registry.command("app.quit").expect("catalogue");
     assert_eq!(quit.usage(), "app.quit");
+}
+
+#[test]
+fn the_blocked_job_administrator_commands_are_ui_only_and_unbindable() {
+    for name in [
+        "file.delete-as-admin",
+        "file.take-ownership",
+        "file.copy-as-admin",
+    ] {
+        let spec = Registry::new().command(name).expect("the reviewed command");
+        assert_eq!(spec.effect, Effect::System);
+        assert!(!spec.undo);
+        assert!(caller_allowed(name, Effect::System, Caller::Ui));
+        for caller in [Caller::Agent, Caller::Cli, Caller::Hotkey] {
+            assert!(
+                !caller_allowed(name, Effect::System, caller),
+                "{name} {caller:?}"
+            );
+        }
+        assert!(!is_bindable(name), "{name}");
+        // Paths are required: never the selection by default.
+        assert!(check(Caller::Ui, &[name]).is_err(), "{name}");
+    }
+    assert!(check(Caller::Ui, &["file.delete-as-admin", "paths=/mnt/a"]).is_ok());
+    assert!(check(Caller::Agent, &["file.delete-as-admin", "paths=/mnt/a"]).is_err());
+    assert!(
+        check(
+            Caller::Ui,
+            &[
+                "file.take-ownership",
+                "paths=/mnt/a",
+                "then=move",
+                "to=/home/k"
+            ]
+        )
+        .is_ok()
+    );
+    assert!(check(Caller::Ui, &["file.copy-as-admin", "paths=/mnt/a"]).is_err());
+    assert!(
+        check(
+            Caller::Ui,
+            &["file.copy-as-admin", "paths=/mnt/a", "to=/home/k"]
+        )
+        .is_ok()
+    );
 }

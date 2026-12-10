@@ -123,6 +123,9 @@ pub struct FileOps {
     manual_poll: bool,
     /// Shutdown waits while a job runs (P2bn).
     inhibitor: RefCell<Option<inhibit::Inhibitor>>,
+    /// P2bs: a job to start once another finishes with every item done
+    /// (Make Mine and Continue: take ownership, then the delete or move).
+    followups: RefCell<HashMap<u64, (WindowId, Request)>>,
 }
 
 impl FileOps {
@@ -184,6 +187,7 @@ impl FileOps {
             baobab: Cell::new(baobab),
             manual_poll,
             inhibitor: RefCell::new(None),
+            followups: RefCell::new(HashMap::new()),
         })
     }
 
@@ -218,6 +222,14 @@ impl FileOps {
             self.queue.borrow_mut().push_back(job);
         }
         self.ensure_poll();
+        id
+    }
+
+    /// P2bs: queue `request`, then `then` once it finishes with every item
+    /// done. A cancelled or partly failed first job drops `then`.
+    pub fn submit_then(self: &Rc<Self>, window: WindowId, request: Request, then: Request) -> u64 {
+        let id = self.submit(window, request, false, None);
+        self.followups.borrow_mut().insert(id, (window, then));
         id
     }
 
@@ -716,6 +728,28 @@ impl FileOps {
                         .and_then(|item| item.target.clone()),
                     _ => None,
                 };
+                // P2bs: Make Mine and Continue's second half.
+                if let Some((window, then)) = self.followups.borrow_mut().remove(&id) {
+                    let all_done = !report.cancelled
+                        && !report.items.is_empty()
+                        && report
+                            .items
+                            .iter()
+                            .all(|item| item.outcome == fm_core::fileops::ItemOutcome::Done);
+                    if all_done {
+                        crate::log!("fileops", "job {id} done; starting {}", then.summary());
+                        let fileops = self.clone();
+                        glib::idle_add_local_once(move || {
+                            fileops.submit(window, then, false, None);
+                        });
+                    } else {
+                        crate::log!(
+                            "fileops",
+                            "job {id} didn't finish every item; {} was not started",
+                            then.summary()
+                        );
+                    }
+                }
                 if let Some(process) = self.process.borrow().upgrade() {
                     // P2br: done, cancelled or failed, the drives it touched
                     // have changed; re-read them all (one cheap query each).
@@ -750,6 +784,29 @@ impl FileOps {
                     );
                 } else if matches!(request, Request::ExportArchiveEntries { .. }) {
                     self.resolve_export(id, export_outcome(&report));
+                }
+                self.start_next();
+            }
+            worker::WorkerEvent::AccessBlocked { id, blocked } => {
+                let current = {
+                    let mut slot = self.current.borrow_mut();
+                    match slot.as_ref() {
+                        Some(current) if current.id == id => slot.take(),
+                        _ => None,
+                    }
+                };
+                let Some(current) = current else {
+                    return;
+                };
+                crate::log!(
+                    "fileops",
+                    "job {id} ({}) didn't start: {} problem(s) in {} item(s); nothing was written",
+                    blocked.request.summary(),
+                    blocked.problems(),
+                    blocked.items.len()
+                );
+                if let Some(process) = self.process.borrow().upgrade() {
+                    process.fileop_access_blocked(current.window, id, *blocked);
                 }
                 self.start_next();
             }
@@ -1284,9 +1341,9 @@ const REVEAL_RETRIES: u32 = 20;
 
 fn request_touches_root(request: &Request, root: &Path) -> bool {
     match request {
-        Request::Trash { paths, .. } | Request::DeletePermanent { paths, .. } => {
-            paths.iter().any(|path| path.starts_with(root))
-        }
+        Request::Trash { paths, .. }
+        | Request::DeletePermanent { paths, .. }
+        | Request::TakeOwnership { paths, .. } => paths.iter().any(|path| path.starts_with(root)),
         Request::Copy { paths, to, .. } | Request::Move { paths, to, .. } => {
             paths.iter().any(|path| path.starts_with(root)) || to.starts_with(root)
         }

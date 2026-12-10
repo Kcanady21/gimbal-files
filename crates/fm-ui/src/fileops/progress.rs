@@ -36,6 +36,7 @@ pub enum OpKind {
     Undo,
     Resume,
     CleanUp,
+    TakeOwnership,
 }
 
 impl OpKind {
@@ -58,6 +59,7 @@ impl OpKind {
             Request::Undo => OpKind::Undo,
             Request::ResumeJob { .. } => OpKind::Resume,
             Request::CleanUpJob { .. } => OpKind::CleanUp,
+            Request::TakeOwnership { .. } => OpKind::TakeOwnership,
         }
     }
 
@@ -80,6 +82,7 @@ impl OpKind {
             OpKind::Undo => "Undoing",
             OpKind::Resume => "Resuming",
             OpKind::CleanUp => "Cleaning up",
+            OpKind::TakeOwnership => "Making yours",
         }
     }
 }
@@ -415,6 +418,20 @@ pub fn summary(request: &Request, report: &Report) -> String {
                 )
             }
         }
+        Request::TakeOwnership { .. } => {
+            if counts.done == 0 && report.cancelled && counts.cancelled == total {
+                "Cancelled: nothing was changed".to_string()
+            } else if counts.not_done() == 0 {
+                format!("Made {} yours", items(counts.done))
+            } else {
+                format!(
+                    "Made {} of {} items yours{}",
+                    counts.done,
+                    total,
+                    tail(counts)
+                )
+            }
+        }
         Request::DeletePermanent { .. } => {
             if counts.done == 0 && report.cancelled && counts.cancelled == total {
                 "Permanent deletion cancelled".to_string()
@@ -510,7 +527,8 @@ pub fn undo_summary(plan: &Plan) -> Option<String> {
             | Action::Export
             | Action::Empty
             | Action::DeleteSelected
-            | Action::PermanentDelete => {}
+            | Action::PermanentDelete
+            | Action::TakeOwnership => {}
         }
     }
 
