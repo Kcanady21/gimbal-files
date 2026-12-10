@@ -545,3 +545,65 @@ pub fn is_archive_file(path: &Path) -> bool {
     }
     ArchiveKind::detect(path, &probe[..filled]).is_some()
 }
+
+/// The content types a double-click opens as a folder: plain archives only,
+/// matched exactly.
+///
+/// A `.docx`, `.xlsx`, `.odt`, `.epub` or `.jar` is a zip inside, and
+/// shared-mime-info makes those types sub-classes of `application/zip`, so
+/// `g_content_type_is_a(type, "application/zip")` would be true for them too.
+/// Those are documents that belong to their own app (P2bq).
+const FOLDER_TYPES: &[&str] = &[
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-7z-compressed",
+    "application/x-tar",
+    "application/x-gtar",
+    "application/x-ustar",
+    "application/x-compressed-tar",
+    "application/x-bzip-compressed-tar",
+    "application/x-bzip1-compressed-tar",
+    "application/x-bzip2-compressed-tar",
+    "application/x-xz-compressed-tar",
+    "application/x-zstd-compressed-tar",
+];
+
+/// What the name alone says about a file whose bytes are an archive: no
+/// type GIO knows (`application/octet-stream`, or nothing), a plain archive
+/// type, or some other type such as a document.
+pub fn browse_on_open(name_type: &str, has_default_app: bool) -> bool {
+    if name_type.is_empty() || name_type == "application/octet-stream" {
+        return true;
+    }
+    FOLDER_TYPES.contains(&name_type) || !has_default_app
+}
+
+/// Whether opening `path` (double-click, Enter, `file.open`) should enter it
+/// as a folder rather than launch its default app.
+///
+/// The bytes must be an archive Gimbal reads ([`is_archive_file`]), and the
+/// type the name gives must be a plain archive, or unknown. A zip-based
+/// document such as a `.docx` launches its app; with no app for its type it
+/// is entered instead, so the double-click still does something. Extract,
+/// Properties and typed paths keep using [`is_archive_file`], so such a file
+/// can still be looked into on purpose.
+pub fn opens_as_folder(path: &Path) -> bool {
+    opens_as_folder_with(path, |content_type| {
+        gio::AppInfo::default_for_type(content_type, false).is_some()
+    })
+}
+
+/// [`opens_as_folder`] with the default-app lookup passed in, for tests.
+pub fn opens_as_folder_with(path: &Path, has_default_app: impl Fn(&str) -> bool) -> bool {
+    if !is_archive_file(path) {
+        return false;
+    }
+    let name_type = name_content_type(path);
+    browse_on_open(&name_type, has_default_app(&name_type))
+}
+
+/// The content type GIO guesses from the file name alone, with no read.
+pub fn name_content_type(path: &Path) -> String {
+    let name = path.file_name().map(Path::new).unwrap_or(path);
+    gio::content_type_guess(Some(name), None).0.to_string()
+}

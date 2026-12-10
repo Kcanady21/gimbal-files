@@ -2278,7 +2278,9 @@ impl Process {
         }
         // A non-UTF-8 archive path cannot travel as a command argument. Enter
         // it directly; the archive worker and model both carry PathBufs.
-        if !self.focused_admin(window) && fm_core::archive::is_archive_file(&path) {
+        // P2bq: only a plain archive (or an archive with no known type) is
+        // entered; a `.docx` and other zip-based documents launch their app.
+        if !self.focused_admin(window) && fm_core::archive::opens_as_folder(&path) {
             self.nav_go_path(window, path);
             return;
         }
@@ -6093,6 +6095,7 @@ impl Process {
                         is_dir,
                         is_file: !is_dir,
                         is_archive: false,
+                        browse_contents: false,
                         owner_uid: None,
                     }
                 })
@@ -6102,11 +6105,15 @@ impl Process {
                 .iter()
                 .map(|path| {
                     let (is_dir, is_file, owner_uid) = fm_core::admin::file_facts(path);
+                    let is_archive = is_file && !is_dir && fm_core::archive::is_archive_file(path);
                     fileops::ItemInfo {
                         path: path.clone(),
                         is_dir,
                         is_file,
-                        is_archive: is_file && !is_dir && fm_core::archive::is_archive_file(path),
+                        is_archive,
+                        browse_contents: is_archive
+                            && paths.len() == 1
+                            && !fm_core::archive::opens_as_folder(path),
                         owner_uid,
                     }
                 })
@@ -6676,8 +6683,11 @@ fn session_location_exists(path: &Path) -> bool {
 /// `file.open` enters an archive only in an ordinary window. An administrator
 /// tab launches it with its default app (A1 reads with `std::fs`, not through
 /// `admin://`), and the picker returns archives as files.
+///
+/// P2bq: a zip-based document (`.docx`, `.epub`, …) is not entered; it
+/// launches its app. Its menu's Browse Contents enters it on purpose.
 fn may_enter_archive(admin: bool, portal: bool, path: &Path) -> bool {
-    !admin && !portal && fm_core::archive::is_archive_file(path)
+    !admin && !portal && fm_core::archive::opens_as_folder(path)
 }
 
 fn argument_paths(command: &CheckedCommand, name: &str) -> Option<Vec<PathBuf>> {

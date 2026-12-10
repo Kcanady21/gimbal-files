@@ -56,6 +56,9 @@ pub struct ItemInfo {
     /// A real archive file A1 can read. A `.rar` or a file with an archive
     /// name but different bytes is not one.
     pub is_archive: bool,
+    /// An archive by its bytes that Open launches with its app instead of
+    /// entering, such as a `.docx` (P2bq): its menu offers Browse Contents.
+    pub browse_contents: bool,
     /// The target's owner, following a symlink. `None` means missing or broken.
     pub owner_uid: Option<u32>,
 }
@@ -187,6 +190,27 @@ pub fn item_menu_for(
                 command: "file.extract",
                 paths: paths.clone(),
             },
+        ));
+    }
+
+    // P2bq: a zip-based document opens in its app, so looking inside it is
+    // its own entry, next to Extract. Plain archives don't need it: Open
+    // already enters them.
+    if !in_admin
+        && !in_trash
+        && !in_portal
+        && single
+        && items[0].is_file
+        && items[0].is_archive
+        && items[0].browse_contents
+    {
+        menu.push(item(
+            "Browse Contents",
+            "nav.go",
+            MenuAction::Command(vec![(
+                "path".to_string(),
+                items[0].path.to_string_lossy().into_owned(),
+            )]),
         ));
     }
 
@@ -585,6 +609,7 @@ mod tests {
             is_dir: false,
             is_file: true,
             is_archive: false,
+            browse_contents: false,
             owner_uid: Some(CURRENT_UID),
         }
     }
@@ -595,6 +620,7 @@ mod tests {
             is_dir: false,
             is_file: true,
             is_archive: false,
+            browse_contents: false,
             owner_uid: Some(0),
         }
     }
@@ -605,7 +631,62 @@ mod tests {
             is_dir: false,
             is_file: true,
             is_archive: true,
+            browse_contents: false,
             owner_uid: Some(CURRENT_UID),
+        }
+    }
+
+    fn zip_document(name: &str) -> ItemInfo {
+        ItemInfo {
+            browse_contents: true,
+            ..archive_file(name)
+        }
+    }
+
+    #[test]
+    fn a_zip_based_document_offers_browse_contents_and_a_zip_does_not() {
+        let menu = item_menu(&[zip_document("report.docx")], Some(CURRENT_UID));
+        assert_eq!(
+            labels(&menu)[..5],
+            [
+                "Open",
+                "Open With",
+                "Extract Here",
+                "Extract To…",
+                "Browse Contents"
+            ]
+        );
+        let browse = menu
+            .iter()
+            .find(|item| item.label == "Browse Contents")
+            .expect("the Browse Contents entry");
+        assert_eq!(browse.command, "nav.go");
+        assert_eq!(
+            browse.action,
+            MenuAction::Command(vec![("path".to_string(), "/tmp/report.docx".to_string())])
+        );
+
+        let zip = item_menu(&[archive_file("a.zip")], Some(CURRENT_UID));
+        assert!(!labels(&zip).contains(&"Browse Contents"));
+        let two = item_menu(
+            &[zip_document("a.docx"), zip_document("b.docx")],
+            Some(CURRENT_UID),
+        );
+        assert!(!labels(&two).contains(&"Browse Contents"));
+        for (in_admin, in_trash, in_portal) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let menu = item_menu_for(
+                &[zip_document("a.docx")],
+                Some(CURRENT_UID),
+                in_admin,
+                true,
+                in_trash,
+                in_portal,
+            );
+            assert!(!labels(&menu).contains(&"Browse Contents"));
         }
     }
 
@@ -615,6 +696,7 @@ mod tests {
             is_dir: true,
             is_file: false,
             is_archive: false,
+            browse_contents: false,
             owner_uid: Some(CURRENT_UID),
         }
     }
@@ -758,6 +840,7 @@ mod tests {
             is_dir: false,
             is_file: false,
             is_archive: false,
+            browse_contents: false,
             owner_uid: None,
         };
         let menu = item_menu(&[broken], Some(CURRENT_UID));

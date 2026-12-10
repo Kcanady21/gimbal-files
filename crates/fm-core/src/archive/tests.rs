@@ -1323,3 +1323,82 @@ fn an_encrypted_entry_is_touched_through_its_folder() {
     assert!(index.touches_encrypted(&[OsString::from("docs/secret.txt")]));
     assert!(index.touches_encrypted(&[]));
 }
+
+#[test]
+fn only_plain_archive_types_open_as_folders() {
+    for plain in [
+        "application/zip",
+        "application/x-7z-compressed",
+        "application/x-tar",
+        "application/x-compressed-tar",
+        "application/x-xz-compressed-tar",
+        "application/x-zstd-compressed-tar",
+    ] {
+        assert!(browse_on_open(plain, true), "{plain}");
+    }
+    // An unknown name with archive bytes is browsed, as before P2bq.
+    assert!(browse_on_open("application/octet-stream", true));
+    assert!(browse_on_open("", false));
+    // Zip-based documents launch their app...
+    for document in [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.oasis.opendocument.text",
+        "application/epub+zip",
+        "application/x-java-archive",
+    ] {
+        assert!(!browse_on_open(document, true), "{document}");
+        // ...unless nothing opens them: then entering it is the useful thing.
+        assert!(browse_on_open(document, false), "{document}");
+    }
+}
+
+#[test]
+fn a_zip_based_document_launches_and_a_zip_is_entered() {
+    let scratch = Scratch::new("opens-as-folder");
+    let base = scratch.join("src");
+    write(&base.join("a.txt"), b"a");
+    let zip = scratch.join("a.zip");
+    archive(ArchiveKind::Zip, std::slice::from_ref(&base), &base, &zip);
+    let bytes = read(&zip);
+    let with_app = |_: &str| true;
+
+    assert!(opens_as_folder_with(&zip, with_app));
+    for name in ["a.docx", "a.xlsx", "a.odt", "a.epub", "a.jar", "A.DOCX"] {
+        let document = scratch.join(name);
+        write(&document, &bytes);
+        assert!(is_archive_file(&document), "{name}");
+        assert!(!opens_as_folder_with(&document, with_app), "{name}");
+        assert!(opens_as_folder_with(&document, |_: &str| false), "{name}");
+    }
+    let no_extension = scratch.join("noext");
+    write(&no_extension, &bytes);
+    assert!(opens_as_folder_with(&no_extension, with_app));
+
+    let tar_gz = scratch.join("a.tar.gz");
+    archive(
+        ArchiveKind::TarGz,
+        std::slice::from_ref(&base),
+        &base,
+        &tar_gz,
+    );
+    assert!(opens_as_folder_with(&tar_gz, with_app));
+    let sevenz = scratch.join("a.7z");
+    archive(
+        ArchiveKind::SevenZ,
+        std::slice::from_ref(&base),
+        &base,
+        &sevenz,
+    );
+    assert!(opens_as_folder_with(&sevenz, with_app));
+
+    // Not an archive by its bytes: never a folder, whatever the name.
+    let plain = scratch.join("plain.zip");
+    write(&plain, b"not a zip");
+    assert!(!opens_as_folder_with(&plain, with_app));
+
+    assert_eq!(name_content_type(&zip), "application/zip");
+    assert_eq!(
+        name_content_type(&scratch.join("a.docx")),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    );
+}
