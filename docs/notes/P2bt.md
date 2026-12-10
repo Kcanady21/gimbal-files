@@ -163,3 +163,12 @@ b5205cd (CHANGELOG section added, plus the missing "Gimbal OS 412865d." / "46515
 Kyle's whole system built from it without switching (`gimbal-files-0.3.2` in the closure with
 `gimbal-files-cli` beside it), package cache refreshed (gimbal-cache bf46b9a, `nix store verify`
 passed). Not on any ISO. The hand checks above are still open.
+
+## Released (part 3)
+
+**[observed]** Released as **Gimbal Files 0.3.3** on Dec 10, 2026 (Kyle: "Release 0.3.3"): tag
+`v0.3.3` at 8bc4a0a (`scripts/check.sh` passed on it, 1484 tests), gimbal-nix main = stable =
+16464e2 (CHANGELOG section, plus "Gimbal OS b5205cd." under 0.3.2), Kyle's whole system built from
+it without switching (`gimbal-files-0.3.3`, its policy in `sw/share/polkit-1/actions` naming its
+own `bin/gimbal-files-cli`), package cache refreshed (gimbal-cache b963426, `nix store verify`
+passed). Not on any ISO. The prompt itself is Kyle's check after updating.
