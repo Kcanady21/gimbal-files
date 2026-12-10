@@ -253,6 +253,7 @@ to {{ background-color: alpha(@accent_bg_color, 0.0); }}
 .gl-status.notify-a, .gl-status.notify-b {{ border-radius: {r}px; animation: gl-status-pulse {pulse_ms}ms ease-in-out 3; }}
 .gl-progress {{ padding: {gs}px {gl}px; }}
 .gl-progress-label {{ font-size: {tsmall}px; color: alpha({FG}, 0.75); }}
+.gl-progress-percent {{ font-size: {tsmall}px; color: alpha({FG}, 0.75); font-feature-settings: \"tnum\"; }}
 .gl-progress-bar trough {{ min-height: {thin}px; border-radius: {rp}px; background-color: {track}; }}
 .gl-progress-bar progress {{ min-height: {thin}px; border-radius: {rp}px; background-color: {OUTLINE}; }}
 .gl-conflict-apply {{ margin-top: {gm}px; font-size: {trow}px; }}

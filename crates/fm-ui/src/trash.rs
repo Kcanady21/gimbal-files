@@ -347,6 +347,7 @@ pub struct TrashBrowser {
     progress: gtk::Box,
     progress_label: gtk::Label,
     progress_bar: gtk::ProgressBar,
+    progress_percent: gtk::Label,
     cancel: gtk::Button,
     items: RefCell<Vec<TrashItem>>,
     selected: RefCell<Vec<TrashIdentity>>,
@@ -459,6 +460,8 @@ impl TrashBrowser {
         progress_bar.set_hexpand(true);
         progress_bar.set_valign(gtk::Align::Center);
         progress.append(&progress_bar);
+        let progress_percent = crate::fileops::percent_label();
+        progress.append(&progress_percent);
         let cancel = gtk::Button::with_label("Cancel");
         cancel.add_css_class("gl-trash-action");
         progress.append(&cancel);
@@ -481,6 +484,7 @@ impl TrashBrowser {
             progress,
             progress_label,
             progress_bar,
+            progress_percent,
             cancel,
             items: RefCell::new(Vec::new()),
             selected: RefCell::new(Vec::new()),
@@ -526,6 +530,7 @@ impl TrashBrowser {
         };
         self.progress_label.set_text(&view.label);
         self.progress_bar.set_fraction(view.fraction);
+        crate::fileops::set_percent(&self.progress_percent, &view.percent);
         self.progress.set_visible(true);
     }
 

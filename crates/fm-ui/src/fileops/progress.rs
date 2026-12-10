@@ -89,6 +89,8 @@ impl OpKind {
 pub struct ProgressView {
     pub label: String,
     pub fraction: f64,
+    /// "42%" beside the bar, or empty while there is no total yet (P2br).
+    pub percent: String,
     pub waiting: usize,
 }
 
@@ -97,6 +99,7 @@ impl ProgressView {
         Self {
             label: label(kind, progress.items_done, progress.items_total, waiting),
             fraction: fraction(progress),
+            percent: percent(progress),
             waiting,
         }
     }
@@ -123,6 +126,23 @@ pub fn fraction(progress: &Progress) -> f64 {
         _ => 0.0,
     };
     value.clamp(0.0, 1.0)
+}
+
+/// The bar's fraction as a whole percent, rounded down so the row never
+/// says "100%" before the job is done. Empty while the job has no total yet
+/// (no byte total and no item count), rather than a misleading "0%".
+pub fn percent(progress: &Progress) -> String {
+    let has_total = progress.bytes_total.is_some_and(|total| total > 0) || progress.items_total > 0;
+    if !has_total {
+        return String::new();
+    }
+    percent_of(fraction(progress))
+}
+
+/// `fraction` (0.0–1.0) as "0%" … "100%", rounded down.
+pub fn percent_of(fraction: f64) -> String {
+    let whole = (fraction.clamp(0.0, 1.0) * 100.0).floor() as u32;
+    format!("{whole}%")
 }
 
 /// The row appears only after [`APPEAR_AFTER_MS`] has passed.
@@ -565,6 +585,45 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_percent_rounds_down_and_waits_for_a_total() {
+        assert_eq!(percent_of(0.0), "0%");
+        assert_eq!(percent_of(0.5), "50%");
+        assert_eq!(percent_of(0.999), "99%");
+        assert_eq!(percent_of(1.0), "100%");
+        assert_eq!(percent_of(1.5), "100%");
+        assert_eq!(percent_of(-0.2), "0%");
+
+        let counting = Progress {
+            items_done: 0,
+            items_total: 0,
+            bytes_done: 0,
+            bytes_total: None,
+        };
+        assert_eq!(percent(&counting), "");
+        let zero_bytes = Progress {
+            bytes_total: Some(0),
+            ..counting
+        };
+        assert_eq!(percent(&zero_bytes), "");
+        let items = Progress {
+            items_done: 1,
+            items_total: 3,
+            ..counting
+        };
+        assert_eq!(percent(&items), "33%");
+        let bytes = Progress {
+            items_done: 0,
+            items_total: 1,
+            bytes_done: 999,
+            bytes_total: Some(1000),
+        };
+        assert_eq!(percent(&bytes), "99%");
+        let view = ProgressView::new(OpKind::Trash, &bytes, 0);
+        assert_eq!(view.percent, "99%");
+        assert_eq!(view.label, "Trashing 0 of 1");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::glib;
@@ -39,6 +39,17 @@ pub const MAX_ACTIVE_MOUNTS: usize = 4;
 pub const MAX_ACTIVE_USAGE: usize = 4;
 /// At most 32 usage queries may wait for one of the four slots.
 pub const MAX_PENDING_USAGE: usize = 32;
+/// P2br: while a file job runs, drive usage is re-read at most this often.
+pub const JOB_USAGE_REFRESH: Duration = Duration::from_secs(2);
+/// P2br: every drive's usage is re-read this often while a window is open,
+/// to catch changes other programs make. Counted in `mountinfo` poll ticks.
+pub const IDLE_USAGE_REFRESH_SECS: u64 = 30;
+
+/// Whether a throttled refresh may run now: never run before, or the last
+/// one is at least `interval` old.
+pub fn refresh_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
+}
 
 const MOUNT_RECONCILE_ATTEMPTS: u32 = 20;
 const MOUNT_RECONCILE_DELAY: Duration = Duration::from_millis(100);
@@ -449,6 +460,10 @@ pub struct Volumes {
     /// from the backend's `mountinfo` text.
     internal: RefCell<Vec<InternalDrive>>,
     internal_poll: RefCell<Option<glib::SourceId>>,
+    /// When [`Volumes::refresh_usage_throttled`] last re-read usage.
+    last_usage_refresh: Cell<Option<Instant>>,
+    /// `mountinfo` poll ticks since the last idle usage refresh.
+    idle_ticks: Cell<u64>,
 }
 
 impl Volumes {
@@ -474,6 +489,8 @@ impl Volumes {
             usage_refresh: RefCell::new(HashSet::new()),
             internal: RefCell::new(Vec::new()),
             internal_poll: RefCell::new(None),
+            last_usage_refresh: Cell::new(None),
+            idle_ticks: Cell::new(0),
         })
     }
 
@@ -650,10 +667,98 @@ impl Volumes {
                     // sidebars; an unchanged list never wakes them.
                     volumes.reconcile_usage(false);
                 }
+                volumes.idle_usage_tick();
                 glib::ControlFlow::Continue
             },
         );
         *self.internal_poll.borrow_mut() = Some(source);
+    }
+
+    /// P2br: one `mountinfo` poll tick. Every [`IDLE_USAGE_REFRESH_SECS`],
+    /// while a sidebar is listening (a window is open), every drive's usage
+    /// is re-read so changes made by other programs show.
+    fn idle_usage_tick(self: &Rc<Self>) {
+        let every = (IDLE_USAGE_REFRESH_SECS / fm_core::volumes::MOUNTINFO_POLL_SECS).max(1);
+        let ticks = self.idle_ticks.get() + 1;
+        if ticks < every {
+            self.idle_ticks.set(ticks);
+            return;
+        }
+        self.idle_ticks.set(0);
+        if !self.listeners.borrow().is_empty() {
+            self.refresh_usage();
+        }
+    }
+
+    /// P2br: re-read every drive whose usage is known, keeping the numbers
+    /// on screen until the new ones arrive. A result with the same numbers
+    /// doesn't wake the sidebars, and a failed read keeps the last good
+    /// numbers. Statfs-style queries are cheap; the existing four-query cap
+    /// and queue still apply, and a drive already being read is skipped.
+    pub fn refresh_usage(self: &Rc<Self>) {
+        self.last_usage_refresh.set(Some(Instant::now()));
+        let keys: Vec<UsageKey> = self
+            .usage
+            .borrow()
+            .records
+            .iter()
+            .filter(|(_, record)| {
+                matches!(record.value, UsageValue::Ready { .. }) && record.cancellable.is_none()
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut started = 0;
+        for key in keys {
+            if self.usage_key_live(&key) && self.start_usage_refresh(key) {
+                started += 1;
+            }
+        }
+        log!("volumes", "usage refresh: {started} drive(s) re-read");
+    }
+
+    /// [`refresh_usage`](Self::refresh_usage) at most once per `interval`,
+    /// for progress events that arrive many times a second.
+    pub fn refresh_usage_throttled(self: &Rc<Self>, interval: Duration) {
+        if refresh_due(self.last_usage_refresh.get(), Instant::now(), interval) {
+            self.refresh_usage();
+        }
+    }
+
+    /// Start re-reading one `Ready` record without clearing its value. The
+    /// record's new generation and cancellable mark it as being re-read.
+    fn start_usage_refresh(self: &Rc<Self>, key: UsageKey) -> bool {
+        let action = {
+            let mut usage = self.usage.borrow_mut();
+            usage.next_generation += 1;
+            let generation = usage.next_generation;
+            let full = usage.active >= MAX_ACTIVE_USAGE;
+            if full && usage.queue.len() >= MAX_PENDING_USAGE {
+                return false;
+            }
+            let Some(record) = usage.records.get_mut(&key) else {
+                return false;
+            };
+            if !matches!(record.value, UsageValue::Ready { .. }) || record.cancellable.is_some() {
+                return false;
+            }
+            let cancellable = gio::Cancellable::new();
+            record.generation = generation;
+            record.cancellable = Some(cancellable.clone());
+            usage.next_query += 1;
+            let query = usage.next_query;
+            if full {
+                usage.queue.push_back(UsageJob { key, query });
+                None
+            } else {
+                usage.in_flight.insert(query, key.clone());
+                usage.active += 1;
+                Some((key, query, generation, cancellable))
+            }
+        };
+        if let Some((key, query, generation, cancellable)) = action {
+            self.spawn_usage(key, query, generation, cancellable);
+        }
+        true
     }
 
     pub fn main_usage(&self) -> UsageValue {
@@ -1572,6 +1677,7 @@ impl Volumes {
         generation: u64,
         result: Result<(u64, u64), glib::Error>,
     ) {
+        let mut changed = true;
         {
             let mut usage = self.usage.borrow_mut();
             let Some(in_flight_key) = usage.in_flight.remove(&query) else {
@@ -1598,7 +1704,26 @@ impl Volumes {
                         detail: usage_detail(&error),
                     },
                 };
-                if value == UsageValue::Unknown {
+                let previous = usage.records.get(&key).map(|record| record.value.clone());
+                if let Some(old @ UsageValue::Ready { .. }) = previous {
+                    // P2br: a re-read of known numbers. Only new numbers
+                    // replace them; a failure keeps the last good ones.
+                    if let Some(record) = usage.records.get_mut(&key) {
+                        record.cancellable = None;
+                        if matches!(value, UsageValue::Ready { .. }) && value != old {
+                            log!(
+                                "volumes",
+                                "usage changed for {}: {:?} -> {:?}",
+                                key.root.display(),
+                                old.ready(),
+                                value.ready()
+                            );
+                            record.value = value;
+                        } else {
+                            changed = false;
+                        }
+                    }
+                } else if value == UsageValue::Unknown {
                     usage.records.remove(&key);
                 } else if let Some(record) = usage.records.get_mut(&key) {
                     record.cancellable = None;
@@ -1607,7 +1732,9 @@ impl Volumes {
             }
         }
         self.pump_usage();
-        self.notify();
+        if changed {
+            self.notify();
+        }
     }
 
     fn pump_usage(self: &Rc<Self>) {
@@ -1622,6 +1749,13 @@ impl Volumes {
                 };
                 let generation = match usage.records.get(&job.key) {
                     Some(record) if record.value == UsageValue::Pending => record.generation,
+                    // P2br: a queued re-read keeps its Ready value.
+                    Some(record)
+                        if matches!(record.value, UsageValue::Ready { .. })
+                            && record.cancellable.is_some() =>
+                    {
+                        record.generation
+                    }
                     _ => continue,
                 };
                 let cancellable = usage

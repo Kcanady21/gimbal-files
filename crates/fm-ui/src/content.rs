@@ -37,6 +37,7 @@ pub struct Content {
     progress_row: gtk::Box,
     progress_label: gtk::Label,
     progress_bar: gtk::ProgressBar,
+    progress_percent: gtk::Label,
     process: Weak<Process>,
     displayed_folder: RefCell<Option<PathBuf>>,
     displayed_tab: Cell<Option<TabId>>,
@@ -91,6 +92,8 @@ impl Content {
         cancel.set_valign(gtk::Align::Center);
         progress_row.append(&progress_label);
         progress_row.append(&progress_bar);
+        let progress_percent = crate::fileops::percent_label();
+        progress_row.append(&progress_percent);
         progress_row.append(&cancel);
 
         let last_failures: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
@@ -149,6 +152,7 @@ impl Content {
             progress_row,
             progress_label,
             progress_bar,
+            progress_percent,
             process: Rc::downgrade(process),
             displayed_folder: RefCell::new(None),
             displayed_tab: Cell::new(None),
@@ -352,6 +356,7 @@ impl Content {
         self.progress_row.set_visible(false);
         self.progress_label.set_text("");
         self.progress_bar.set_fraction(0.0);
+        crate::fileops::set_percent(&self.progress_percent, "");
         *self.last_failures.borrow_mut() = None;
     }
 
@@ -363,6 +368,7 @@ impl Content {
             Some(view) => {
                 self.progress_label.set_text(&view.label);
                 self.progress_bar.set_fraction(view.fraction);
+                crate::fileops::set_percent(&self.progress_percent, &view.percent);
                 self.progress_row.set_visible(true);
             }
             None => {

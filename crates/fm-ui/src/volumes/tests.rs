@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use gtk::gio;
 use gtk::glib;
@@ -18,8 +19,8 @@ use fm_core::volumes::{
 use fm_core::workspace::WindowId;
 
 use super::{
-    Backend, DriveGate, MountBegin, MountDone, RemovalBegin, RemovalNotice, UsageDone, UsageValue,
-    Volumes,
+    Backend, DriveGate, JOB_USAGE_REFRESH, MAX_ACTIVE_USAGE, MountBegin, MountDone, RemovalBegin,
+    RemovalNotice, UsageDone, UsageValue, Volumes, refresh_due,
 };
 
 #[derive(Default)]
@@ -2067,4 +2068,129 @@ fn a_service_without_a_mountinfo_source_never_shows_internal_rows() {
     volumes.refresh_for_tests();
     assert!(volumes.internal_drives().is_empty());
     assert_eq!(backend.usage_calls(), 1, "only the main row queries usage");
+}
+
+#[test]
+fn a_usage_refresh_keeps_the_numbers_until_new_ones_arrive() {
+    let backend = Rc::new(FakeBackend::default());
+    let object = backend.add_volume("/dev/sdb1", "USB");
+    let root = Path::new("/media/usb");
+    backend.set_mounted(object, root.to_str().unwrap());
+    let volumes = Volumes::new(backend.clone());
+    volumes.refresh_for_tests();
+    let entry = entry_by_native(&volumes, "/dev/sdb1");
+    assert_eq!(
+        volumes.usage_for_entry(&entry).ready(),
+        Some((1_000_000, 250_000))
+    );
+    let notified = Rc::new(Cell::new(0));
+    {
+        let notified = notified.clone();
+        volumes.listen(Rc::new(move || {
+            notified.set(notified.get() + 1);
+            true
+        }));
+    }
+
+    // While the re-read runs, the old numbers stay on screen, and a second
+    // refresh doesn't start a second query for the same drive.
+    backend.block_usage(true);
+    volumes.refresh_usage();
+    volumes.refresh_usage();
+    assert_eq!(backend.usage_calls_for(root), 2);
+    assert_eq!(
+        volumes.usage_for_entry(&entry).ready(),
+        Some((1_000_000, 250_000))
+    );
+
+    // Same numbers: nothing repaints.
+    backend.complete_usage(root, Ok((1_000_000, 250_000)));
+    assert_eq!(notified.get(), 0);
+
+    // New numbers (a file was deleted): one repaint with them.
+    volumes.refresh_usage();
+    backend.complete_usage(root, Ok((1_000_000, 400_000)));
+    assert_eq!(
+        volumes.usage_for_entry(&entry).ready(),
+        Some((1_000_000, 400_000))
+    );
+    assert_eq!(notified.get(), 1);
+
+    // A failed re-read keeps the last good numbers and repaints nothing.
+    volumes.refresh_usage();
+    backend.complete_usage(
+        root,
+        Err(glib::Error::new(gio::IOErrorEnum::Failed, "gone for now")),
+    );
+    assert_eq!(
+        volumes.usage_for_entry(&entry).ready(),
+        Some((1_000_000, 400_000))
+    );
+    assert_eq!(notified.get(), 1);
+
+    // And the drive can be re-read again afterwards.
+    volumes.refresh_usage();
+    backend.complete_usage(root, Ok((1_000_000, 100_000)));
+    assert_eq!(
+        volumes.usage_for_entry(&entry).ready(),
+        Some((1_000_000, 100_000))
+    );
+    assert_eq!(notified.get(), 2);
+}
+
+#[test]
+fn queued_usage_refreshes_respect_the_four_query_cap() {
+    let backend = Rc::new(FakeBackend::default());
+    for index in 0..6 {
+        let object = backend.add_volume(&format!("/dev/sd{index}b1"), "Drive");
+        backend.set_mounted(object, &format!("/media/drive-{index}"));
+    }
+    let volumes = Volumes::new(backend.clone());
+    volumes.refresh_for_tests();
+    let before = backend.usage_calls();
+    backend.block_usage(true);
+    volumes.refresh_usage();
+    // Four run at once; the rest wait their turn and keep their numbers.
+    assert_eq!(backend.usage_calls() - before, MAX_ACTIVE_USAGE);
+    for root in backend.pending_usage_roots() {
+        backend.complete_usage(&root, Ok((1_000_000, 1)));
+    }
+    for root in backend.pending_usage_roots() {
+        backend.complete_usage(&root, Ok((1_000_000, 1)));
+    }
+    assert!(backend.pending_usage_roots().is_empty());
+    for entry in volumes.entries() {
+        if entry.state().root().is_some() {
+            assert_eq!(
+                volumes.usage_for_entry(&entry).ready(),
+                Some((1_000_000, 1))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_throttled_refresh_runs_at_most_once_per_interval() {
+    let now = Instant::now();
+    assert!(refresh_due(None, now, JOB_USAGE_REFRESH));
+    assert!(!refresh_due(Some(now), now, JOB_USAGE_REFRESH));
+    assert!(!refresh_due(
+        Some(now),
+        now + Duration::from_millis(1999),
+        JOB_USAGE_REFRESH
+    ));
+    assert!(refresh_due(
+        Some(now),
+        now + JOB_USAGE_REFRESH,
+        JOB_USAGE_REFRESH
+    ));
+
+    let backend = Rc::new(FakeBackend::default());
+    let volumes = Volumes::new(backend.clone());
+    volumes.refresh_for_tests();
+    volumes.request_main_usage();
+    let before = backend.usage_calls();
+    volumes.refresh_usage_throttled(JOB_USAGE_REFRESH);
+    volumes.refresh_usage_throttled(JOB_USAGE_REFRESH);
+    assert_eq!(backend.usage_calls() - before, 1);
 }

@@ -624,6 +624,12 @@ impl FileOps {
                     current.last = Some(progress);
                     (current.window, current.request.clone(), current.shown)
                 };
+                // P2br: a long job shows its drives filling or emptying.
+                if let Some(process) = self.process.borrow().upgrade() {
+                    process
+                        .volumes()
+                        .refresh_usage_throttled(crate::volumes::JOB_USAGE_REFRESH);
+                }
                 crate::log!(
                     "fileops",
                     "progress {}/{} items, {}/{} bytes",
@@ -711,6 +717,9 @@ impl FileOps {
                     _ => None,
                 };
                 if let Some(process) = self.process.borrow().upgrade() {
+                    // P2br: done, cancelled or failed, the drives it touched
+                    // have changed; re-read them all (one cheap query each).
+                    process.volumes().refresh_usage();
                     process.fileop_finished(current.window, id, &request, &plan, &report);
                     let moved = progress::counts(&report).done > 0;
                     if current.clear_clipboard && moved {
@@ -1306,4 +1315,23 @@ impl Drop for FileOps {
         let _ = self.jobs.send(worker::WorkerMsg::Shutdown);
         let _ = self.control.send(worker::WorkerMsg::Shutdown);
     }
+}
+
+/// The small label beside a progress bar that shows [`progress::percent`]: fixed
+/// width for "100%" and tabular figures, so the bar doesn't jump as the
+/// digits change. Both progress rows (the folder page and the Trash) use it.
+pub fn percent_label() -> gtk::Label {
+    let label = gtk::Label::new(None);
+    label.add_css_class("gl-progress-percent");
+    label.set_width_chars(4);
+    label.set_xalign(1.0);
+    label.set_valign(gtk::Align::Center);
+    label
+}
+
+/// Show `text` in a [`percent_label`], hidden when it is empty.
+pub fn set_percent(label: &gtk::Label, text: &str) {
+    label.set_text(text);
+    label.set_visible(!text.is_empty());
+    label.update_property(&[gtk::accessible::Property::Description(text)]);
 }
