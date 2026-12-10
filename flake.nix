@@ -44,6 +44,10 @@
           install -Dm644 packaging/dbus/org.freedesktop.impl.portal.desktop.gimbal.service \
             "$services/org.freedesktop.impl.portal.desktop.gimbal.service"
           substituteInPlace "$services/"*.service --replace-fail /usr/bin/ "$out/bin/"
+          # P2bt: the administrator helper's password prompt, in plain words.
+          policy="$out/share/polkit-1/actions/$app.policy"
+          install -Dm644 "packaging/polkit/$app.policy" "$policy"
+          substituteInPlace "$policy" --replace-fail /usr/bin/ "$out/bin/"
         '';
 
         meta = {

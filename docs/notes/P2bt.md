@@ -135,11 +135,25 @@ Delete as Administrator on the backup, as above. Make Mine and Copy as Administr
 root-owned scratch folder (`sudo mkdir /mnt/WD-Blue-SSD/test && sudo touch …`): one prompt each,
 "Counting…", a moving bar, the copies yours.
 
-## Follow-ups (not done)
+## Part 3: the prompt in plain words (Kyle: "Add the polkit action so the prompt reads plainly")
 
-- The pkexec prompt names `/nix/store/…/gimbal-files-cli`. A gimbal-nix polkit action for the
-  helper (with `org.freedesktop.policykit.exec.path` and a plain message) would make it read
-  "Gimbal Files needs your password to …".
+Built after 0.3.2 (Dec 10). Without an action of its own, pkexec showed polkit's generic prompt
+naming `/nix/store/…/gimbal-files-cli admin-session`.
+
+- `packaging/polkit/io.github.kcanady21.GimbalFiles.policy`: action
+  `io.github.kcanady21.GimbalFiles.admin`, message "Gimbal Files needs your password to delete,
+  take over or copy files that belong to another user.", `auth_admin` (asked every time, nothing
+  remembered: the helper runs as root), `exec.path` = the helper, `exec.argv1` = `admin-session`
+  so any other `pkexec gimbal-files-cli …` still gets the generic prompt.
+- `flake.nix` installs it to `$out/share/polkit-1/actions/` and replaces `/usr/bin/` with
+  `$out/bin/`, the same file Files runs (`helper_program()`: the folder of `/proc/self/exe`,
+  which is `$out/bin/.gimbal-files-wrapped`). Gimbal Text's save helper ships its policy the
+  same way. NixOS links `share/polkit-1` from system packages, so no gimbal-nix change.
+- **[observed]** `xmllint --noout` passes; `nix build .#gimbal-files` puts the policy in the
+  package with `exec.path` = `/nix/store/09lfng3j…-gimbal-files-0.3.2/bin/gimbal-files-cli`
+  (that file exists); pkexec 128 understands `exec.path` and `exec.argv1` (read from its binary).
+- Kyle's check after updating: `pkaction --action-id io.github.kcanady21.GimbalFiles.admin
+  --verbose` lists it, and Delete as Administrator's prompt shows the message above.
 
 ## Released
 

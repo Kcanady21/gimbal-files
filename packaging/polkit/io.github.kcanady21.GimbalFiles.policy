@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Gimbal</vendor>
+  <vendor_url>https://github.com/Kcanady21/gimbal-files</vendor_url>
+
+  <!--
+    P2bt: Delete as Administrator, Make Mine and Copy as Administrator run
+    `pkexec gimbal-files-cli admin-session` once per job. pkexec maps that
+    program to this action through exec.path, so the password prompt shows
+    this message instead of the program's store path. flake.nix replaces
+    /usr/bin/ with the package's own bin folder, the same file Files finds
+    beside itself (fm-core admin_helper::helper_program).
+
+    exec.argv1 limits the action to `admin-session`: any other
+    `pkexec gimbal-files-cli ...` gets polkit's generic prompt. auth_admin
+    asks for the password every time: the helper runs as root and nothing is
+    remembered for the session.
+  -->
+  <action id="io.github.kcanady21.GimbalFiles.admin">
+    <description>Change files that belong to another user</description>
+    <message>Gimbal Files needs your password to delete, take over or copy files that belong to another user.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/gimbal-files-cli</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">admin-session</annotate>
+  </action>
+</policyconfig>
