@@ -2701,6 +2701,7 @@ impl Process {
                 Request::DeletePermanent {
                     paths,
                     scope: Scope::Admin,
+                    helper: true,
                 },
                 None,
             ),
@@ -2747,6 +2748,14 @@ impl Process {
             }
         };
         crate::log!("admin", "{name}: {}", request.summary());
+        // P2bt: Delete as Administrator asks for the password once, through
+        // pkexec when its job runs; no `admin://` mount (a second prompt).
+        if matches!(request, Request::DeletePermanent { helper: true, .. }) {
+            if let Some(fileops) = self.fileops() {
+                fileops.submit(window, request, false, None);
+            }
+            return Outcome::Done;
+        }
         let mount_at = dialogs::request_paths(&request)
             .first()
             .cloned()
@@ -5802,6 +5811,7 @@ impl Process {
             Request::DeletePermanent {
                 paths: paths.to_vec(),
                 scope: fm_core::admin::Scope::Admin,
+                helper: false,
             },
             false,
         )

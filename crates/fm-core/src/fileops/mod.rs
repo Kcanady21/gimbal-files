@@ -18,12 +18,14 @@
 //! decision already made and never calls back to ask.
 
 pub mod access;
+pub mod admin_delete;
 mod durable;
 mod home_trash;
 pub mod journal;
 pub mod space;
 pub mod trash;
 pub mod trashinfo;
+pub mod tree;
 
 #[cfg(test)]
 mod tests;
@@ -154,6 +156,10 @@ pub enum Request {
     DeletePermanent {
         paths: Vec<PathBuf>,
         scope: Scope,
+        /// P2bt: Delete as Administrator from the "Can't delete" dialog: one
+        /// pkexec helper for the whole job ([`admin_delete`]), with its guard
+        /// rails. An administrator tab's own Delete keeps GVfs (`false`).
+        helper: bool,
     },
     Restore {
         items: Vec<TrashIdentity>,
@@ -1291,7 +1297,7 @@ fn selected_fingerprint(plan: &Plan) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// One progress update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Progress {
     pub items_done: usize,
     pub items_total: usize,
@@ -1299,6 +1305,9 @@ pub struct Progress {
     /// them, otherwise from the files' sizes.
     pub bytes_done: u64,
     pub bytes_total: Option<u64>,
+    /// Entries found so far while a big folder is still being counted, before
+    /// any total is known (P2bt: "Counting… 12,345 items").
+    pub counted: Option<u64>,
 }
 
 /// The outcome of one item.
@@ -1915,7 +1924,11 @@ impl FileOperations {
                     &|index| self.remember_index(archive, index),
                 )
             }
-            Request::DeletePermanent { paths, scope } => plan_delete_permanent(paths, *scope),
+            Request::DeletePermanent {
+                paths,
+                scope,
+                helper,
+            } => plan_delete_permanent(paths, *scope, *helper),
             Request::TakeOwnership { paths, scope } => plan_take_ownership(paths, *scope),
             Request::ResumeJob { journal } | Request::CleanUpJob { journal } => {
                 plan_interrupted(request, journal)
@@ -2019,6 +2032,7 @@ impl FileOperations {
             bytes_done: 0,
             bytes_total: plan_bytes_total(plan),
             no_space: false,
+            counted: None,
         };
         let mut report = Report::default();
         let mut builder = RecordBuilder::default();
@@ -2624,11 +2638,20 @@ impl FileOperations {
                 // folders: removed as a tree, never following a link. An
                 // administrator tab keeps GVfs's delete.
                 let deleted = match plan.scope {
-                    Scope::User => {
-                        home_trash::remove_tree(&source).map_err(|error| error.to_string())
+                    // P2bt: on half the cores, with the bar counting entries.
+                    Scope::User => delete_tree_reporting(&source, &mut reporter, cancellable),
+                    // P2bt: Delete as Administrator runs one pkexec helper for
+                    // the whole tree, one password prompt (P2bs went through
+                    // `admin://` entry by entry). An administrator tab's own
+                    // Delete keeps that GVfs route.
+                    Scope::Admin
+                        if matches!(
+                            plan.request(),
+                            Request::DeletePermanent { helper: true, .. }
+                        ) =>
+                    {
+                        admin_delete::delete_as_admin(&source, &mut reporter, cancellable)
                     }
-                    // P2bs: a whole tree, bottom-up through `admin://` (GIO's
-                    // own delete refuses a folder that isn't empty).
                     Scope::Admin => {
                         delete_tree_via(&source, Scope::Admin, &mut reporter, cancellable)
                     }
@@ -2982,6 +3005,7 @@ impl FileOperations {
             bytes_done: 0,
             bytes_total: None,
             no_space: false,
+            counted: None,
         };
         let mut report = Report::default();
         let mut deleted = Vec::new();
@@ -3106,6 +3130,7 @@ impl FileOperations {
             bytes_done: 0,
             bytes_total: (total > 0).then_some(total),
             no_space: false,
+            counted: None,
         };
         let mut steps = plan.steps.iter();
         for (index, item) in items.iter().enumerate() {
@@ -3218,6 +3243,7 @@ impl FileOperations {
             bytes_done: 0,
             bytes_total: plan_bytes_total(plan),
             no_space: false,
+            counted: None,
         };
         let mut report = Report::default();
         let new_folder_undo = matches!(
@@ -4094,12 +4120,15 @@ fn remove_partials(target: &Path) {
     walk(target);
 }
 
-fn plan_delete_permanent(paths: &[PathBuf], scope: Scope) -> Plan {
+fn plan_delete_permanent(paths: &[PathBuf], scope: Scope, helper: bool) -> Plan {
+    // P2bt: the helper's items sit in folders the user can list, so their
+    // existence is read directly, not through an `admin://` request.
+    let look = if helper { Scope::User } else { scope };
     let steps = unique_paths(paths)
         .into_iter()
         .map(|path| Step {
             action: Action::PermanentDelete,
-            conflict: (!path_exists(&path, scope)).then_some(Conflict::MissingSource),
+            conflict: (!path_exists(&path, look)).then_some(Conflict::MissingSource),
             source: Some(path),
             target: None,
             keep_both: false,
@@ -4110,6 +4139,7 @@ fn plan_delete_permanent(paths: &[PathBuf], scope: Scope) -> Plan {
         request: Request::DeletePermanent {
             paths: paths.to_vec(),
             scope,
+            helper,
         },
         steps,
         undo: None,
@@ -4999,6 +5029,7 @@ impl FileOperations {
             bytes_done: 0,
             bytes_total: None,
             no_space: false,
+            counted: None,
         };
         reporter.report();
 
@@ -5143,6 +5174,7 @@ impl FileOperations {
             bytes_done: 0,
             bytes_total: None,
             no_space: false,
+            counted: None,
         };
         reporter.report();
         let step = plan.steps.first();
@@ -5253,6 +5285,9 @@ struct Reporter<'a> {
     /// Set when a write failed because the target filesystem is full
     /// (`ENOSPC`, by its code), for the summary (P2bl).
     no_space: bool,
+    /// Entries found so far while a big folder is still being counted
+    /// (P2bt); `None` once the total is known.
+    counted: Option<u64>,
 }
 
 impl Reporter<'_> {
@@ -5262,6 +5297,7 @@ impl Reporter<'_> {
             items_total: self.items_total,
             bytes_done: self.bytes_done,
             bytes_total: self.bytes_total,
+            counted: self.counted,
         });
     }
 
@@ -5340,7 +5376,12 @@ fn copy_tree(
 /// P2bs: the entries under `path` through `scope`, never following a link,
 /// asking `cancellable` between folders. A total for the progress bar, so a
 /// folder that can't be listed counts as one entry rather than failing.
-fn count_tree(path: &Path, scope: Scope, cancellable: &gio::Cancellable) -> Result<u64, String> {
+fn count_tree(
+    path: &Path,
+    scope: Scope,
+    cancellable: &gio::Cancellable,
+    counting: &mut dyn FnMut(u64),
+) -> Result<u64, String> {
     let mut count = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(entry) = stack.pop() {
@@ -5348,6 +5389,9 @@ fn count_tree(path: &Path, scope: Scope, cancellable: &gio::Cancellable) -> Resu
             return Err("cancelled".to_string());
         }
         count += 1;
+        if count.is_multiple_of(200) {
+            counting(count);
+        }
         let facts = path_facts(&entry, scope);
         // Only for the bar: a folder that can't be listed yet (Make Mine
         // opens it on the way) counts as one entry.
@@ -5387,14 +5431,58 @@ fn with_entry_progress(
     cancellable: &gio::Cancellable,
     visit: &mut dyn FnMut(&Path, &mut Reporter<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let total = count_tree(path, scope, cancellable)?;
+    // P2bt: "Counting… N items" while the count runs.
+    let total = count_tree(path, scope, cancellable, &mut |found| {
+        reporter.counted = Some(found);
+        reporter.report();
+    })?;
+    reporter.counted = None;
     reporter.bytes_total = Some(reporter.bytes_total.unwrap_or(0) + total);
     reporter.report();
     visit(path, reporter)
 }
 
-/// P2bs: delete a tree through `scope` (`admin://` for Delete as
-/// Administrator; tests use the user's own files), bottom-up: files and links
+/// P2bt: delete the user's own tree with [`tree::delete_tree`] on half the
+/// cores. The bar shows the count while the folder is listed, then entries
+/// deleted against the total (through the byte fields, as P2bs did).
+fn delete_tree_reporting(
+    path: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+) -> Result<(), String> {
+    let base_done = reporter.bytes_done;
+    let base_total = reporter.bytes_total.unwrap_or(0);
+    let outcome = tree::delete_tree(
+        path,
+        tree::worker_threads(),
+        true,
+        &|| cancellable.is_cancelled(),
+        &mut |progress| {
+            match progress {
+                tree::DeleteProgress::Counting(found) => reporter.counted = Some(found),
+                tree::DeleteProgress::Deleting { deleted, total } => {
+                    reporter.counted = None;
+                    reporter.bytes_total = Some(base_total + total);
+                    reporter.bytes_done = base_done + deleted;
+                }
+            }
+            reporter.report();
+        },
+    );
+    reporter.counted = None;
+    if outcome.cancelled {
+        return Err("cancelled".to_string());
+    }
+    match (outcome.failed, outcome.failures.first()) {
+        (0, _) => Ok(()),
+        (1, Some(first)) => Err(first.clone()),
+        (failed, Some(first)) => Err(format!("{first} (and {} more)", failed - 1)),
+        (_, None) => Err("some items couldn't be deleted".to_string()),
+    }
+}
+
+/// P2bs: delete a tree through `scope` (`admin://` for an administrator
+/// tab's own Delete since P2bt; tests use the user's own files), bottom-up: files and links
 /// first (a link is removed, never followed), each folder once it is empty.
 /// Cancel stops between entries; what is gone stays gone.
 fn delete_tree_via(

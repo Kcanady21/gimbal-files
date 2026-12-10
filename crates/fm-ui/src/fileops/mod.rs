@@ -411,10 +411,8 @@ impl FileOps {
         };
         let (id, window, request, total, last) = reveal;
         let progress = last.unwrap_or(Progress {
-            items_done: 0,
             items_total: total,
-            bytes_done: 0,
-            bytes_total: None,
+            ..Progress::default()
         });
         if let Some(current) = self.current.borrow_mut().as_mut()
             && current.id == id
@@ -519,6 +517,7 @@ impl FileOps {
                             Request::DeletePermanent {
                                 paths: answer_room.paths.clone(),
                                 scope,
+                                helper: false,
                             },
                             false,
                             None,

@@ -156,9 +156,27 @@ impl ItemAccess {
     }
 }
 
-/// Walk one item for `need`. Links are never followed (a link is copied as a
-/// link); `cancelled` is asked between entries.
-pub fn check_item(path: &Path, need: Need, ids: &Ids, cancelled: &dyn Fn() -> bool) -> ItemAccess {
+/// One thread's share of a [`check_item`] walk.
+#[derive(Default)]
+struct Part {
+    files: u64,
+    folders: u64,
+    bytes: u64,
+    problems: u64,
+    first: Vec<(PathBuf, Problem)>,
+    owners: BTreeSet<u32>,
+    others_own: u64,
+}
+
+/// Walk one item for `need` on half the cores (P2bt). Links are never
+/// followed (a link is copied as a link); `cancelled` is asked between
+/// entries. Up to [`FIRST_PATHS`] example problems are kept, sorted by path.
+pub fn check_item(
+    path: &Path,
+    need: Need,
+    ids: &Ids,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> ItemAccess {
     let mut access = ItemAccess {
         path: path.to_path_buf(),
         files: 0,
@@ -179,57 +197,64 @@ pub fn check_item(path: &Path, need: Need, ids: &Ids, cancelled: &dyn Fn() -> bo
         access.parent_locked = true;
         access.parent_owner = Some(meta.uid());
     }
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(entry) = stack.pop() {
-        if cancelled() {
-            break;
-        }
-        let Ok(meta) = fs::symlink_metadata(&entry) else {
-            continue;
-        };
-        if meta.uid() != ids.uid {
-            access.others_own += 1;
-        }
-        let note = |access: &mut ItemAccess, problem: Problem| {
-            access.problems += 1;
-            access.owners.insert(meta.uid());
-            if access.first.len() < FIRST_PATHS {
-                access.first.push((entry.clone(), problem));
+    let parts = super::tree::walk_parallel::<Part>(
+        path,
+        super::tree::worker_threads(),
+        cancelled,
+        &|part, entry, meta| {
+            if meta.uid() != ids.uid {
+                part.others_own += 1;
             }
-        };
-        let file_type = meta.file_type();
-        if file_type.is_dir() {
-            access.folders += 1;
-            if !may(meta.mode(), meta.uid(), meta.gid(), ids, READ | SEARCH) {
-                note(&mut access, Problem::CantOpen);
-                continue;
-            }
-            let Ok(children) = fs::read_dir(&entry) else {
-                note(&mut access, Problem::CantOpen);
-                continue;
+            let note = |part: &mut Part, problem: Problem| {
+                part.problems += 1;
+                part.owners.insert(meta.uid());
+                if part.first.len() < FIRST_PATHS {
+                    part.first.push((entry.to_path_buf(), problem));
+                }
             };
-            let mut any = false;
-            for child in children.flatten() {
-                any = true;
-                stack.push(child.path());
+            let file_type = meta.file_type();
+            if file_type.is_dir() {
+                part.folders += 1;
+                if !may(meta.mode(), meta.uid(), meta.gid(), ids, READ | SEARCH) {
+                    note(part, Problem::CantOpen);
+                    return Vec::new();
+                }
+                let Ok(children) = fs::read_dir(entry) else {
+                    note(part, Problem::CantOpen);
+                    return Vec::new();
+                };
+                let children: Vec<PathBuf> = children.flatten().map(|child| child.path()).collect();
+                if need.removes()
+                    && !children.is_empty()
+                    && !may(meta.mode(), meta.uid(), meta.gid(), ids, WRITE | SEARCH)
+                {
+                    note(part, Problem::CantRemove);
+                }
+                children
+            } else {
+                part.files += 1;
+                part.bytes = part.bytes.saturating_add(meta.len());
+                if need.reads()
+                    && file_type.is_file()
+                    && !may(meta.mode(), meta.uid(), meta.gid(), ids, READ)
+                {
+                    note(part, Problem::CantRead);
+                }
+                Vec::new()
             }
-            if need.removes()
-                && any
-                && !may(meta.mode(), meta.uid(), meta.gid(), ids, WRITE | SEARCH)
-            {
-                note(&mut access, Problem::CantRemove);
-            }
-        } else {
-            access.files += 1;
-            access.bytes = access.bytes.saturating_add(meta.len());
-            if need.reads()
-                && file_type.is_file()
-                && !may(meta.mode(), meta.uid(), meta.gid(), ids, READ)
-            {
-                note(&mut access, Problem::CantRead);
-            }
-        }
+        },
+    );
+    for part in parts {
+        access.files += part.files;
+        access.folders += part.folders;
+        access.bytes = access.bytes.saturating_add(part.bytes);
+        access.problems += part.problems;
+        access.first.extend(part.first);
+        access.owners.extend(part.owners);
+        access.others_own += part.others_own;
     }
+    access.first.sort_by(|a, b| a.0.cmp(&b.0));
+    access.first.truncate(FIRST_PATHS);
     access
 }
 
@@ -390,7 +415,7 @@ pub fn need_for(
 
 /// Check a planned job before it starts. `None` when it isn't a kind that is
 /// checked, nothing is in the way, or it is small enough to just run.
-pub fn check(plan: &Plan, cancelled: &dyn Fn() -> bool) -> Option<Blocked> {
+pub fn check(plan: &Plan, cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Blocked> {
     if plan.scope != Scope::User || plan.target_scope != Scope::User {
         return None;
     }

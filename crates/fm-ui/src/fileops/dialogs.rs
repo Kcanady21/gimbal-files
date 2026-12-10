@@ -1737,6 +1737,7 @@ mod tests {
             JobKind::DeletePermanent => fm_core::fileops::Request::DeletePermanent {
                 paths: vec![item.clone()],
                 scope: fm_core::admin::Scope::User,
+                helper: false,
             },
         };
         Blocked {

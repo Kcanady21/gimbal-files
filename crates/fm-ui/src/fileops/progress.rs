@@ -100,12 +100,40 @@ pub struct ProgressView {
 impl ProgressView {
     pub fn new(kind: OpKind, progress: &Progress, waiting: usize) -> Self {
         Self {
-            label: label(kind, progress.items_done, progress.items_total, waiting),
+            label: progress_label(kind, progress, waiting),
             fraction: fraction(progress),
             percent: percent(progress),
             waiting,
         }
     }
+}
+
+/// The row's text for `progress` (P2bt): "Counting… 12,345 items" while a big
+/// folder is still being counted, "Deleting permanently…" while nothing is
+/// known yet (instead of "0 of 0"), otherwise [`label`].
+pub fn progress_label(kind: OpKind, progress: &Progress, waiting: usize) -> String {
+    let mut text = match progress.counted {
+        Some(found) => format!("Counting\u{2026} {} items", grouped(found)),
+        None if progress.items_total == 0 => format!("{}\u{2026}", kind.verb()),
+        None => return label(kind, progress.items_done, progress.items_total, waiting),
+    };
+    if waiting > 0 {
+        text.push_str(&format!(" — {waiting} waiting"));
+    }
+    text
+}
+
+/// 12345 as "12,345".
+pub fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// "Copying 3 of 120", plus "— 1 waiting" when another request is queued.
@@ -135,6 +163,9 @@ pub fn fraction(progress: &Progress) -> f64 {
 /// says "100%" before the job is done. Empty while the job has no total yet
 /// (no byte total and no item count), rather than a misleading "0%".
 pub fn percent(progress: &Progress) -> String {
+    if progress.counted.is_some() {
+        return String::new();
+    }
     let has_total = progress.bytes_total.is_some_and(|total| total > 0) || progress.items_total > 0;
     if !has_total {
         return String::new();
@@ -606,6 +637,37 @@ mod tests {
     }
 
     #[test]
+    fn counting_and_getting_ready_replace_zero_of_zero() {
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(999), "999");
+        assert_eq!(grouped(1_000), "1,000");
+        assert_eq!(grouped(102_345), "102,345");
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        let ready = Progress::default();
+        assert_eq!(
+            progress_label(OpKind::PermanentDelete, &ready, 0),
+            "Deleting permanently\u{2026}"
+        );
+        let counting = Progress {
+            items_total: 1,
+            counted: Some(12_345),
+            ..Progress::default()
+        };
+        let view = ProgressView::new(OpKind::PermanentDelete, &counting, 1);
+        assert_eq!(view.label, "Counting\u{2026} 12,345 items — 1 waiting");
+        assert_eq!(view.percent, "");
+        let deleting = Progress {
+            items_total: 1,
+            bytes_done: 50,
+            bytes_total: Some(200),
+            ..Progress::default()
+        };
+        let view = ProgressView::new(OpKind::PermanentDelete, &deleting, 0);
+        assert_eq!(view.label, "Deleting permanently 0 of 1");
+        assert_eq!(view.percent, "25%");
+    }
+
+    #[test]
     fn the_percent_rounds_down_and_waits_for_a_total() {
         assert_eq!(percent_of(0.0), "0%");
         assert_eq!(percent_of(0.5), "50%");
@@ -619,6 +681,7 @@ mod tests {
             items_total: 0,
             bytes_done: 0,
             bytes_total: None,
+            counted: None,
         };
         assert_eq!(percent(&counting), "");
         let zero_bytes = Progress {
@@ -637,6 +700,7 @@ mod tests {
             items_total: 1,
             bytes_done: 999,
             bytes_total: Some(1000),
+            counted: None,
         };
         assert_eq!(percent(&bytes), "99%");
         let view = ProgressView::new(OpKind::Trash, &bytes, 0);
@@ -656,6 +720,7 @@ mod tests {
             items_total: 120,
             bytes_done: 0,
             bytes_total: None,
+            counted: None,
         };
         assert_eq!(
             ProgressView::new(OpKind::Copy, &progress, 0).label,
@@ -678,6 +743,7 @@ mod tests {
             items_total: 4,
             bytes_done: 25,
             bytes_total: Some(100),
+            counted: None,
         };
         assert_eq!(fraction(&bytes), 0.25);
         let items = Progress {
@@ -685,6 +751,7 @@ mod tests {
             items_total: 4,
             bytes_done: 99,
             bytes_total: None,
+            counted: None,
         };
         assert_eq!(fraction(&items), 0.25);
         let zero = Progress {
@@ -692,6 +759,7 @@ mod tests {
             items_total: 0,
             bytes_done: 0,
             bytes_total: None,
+            counted: None,
         };
         assert_eq!(fraction(&zero), 0.0);
         let over = Progress {
@@ -699,6 +767,7 @@ mod tests {
             items_total: 4,
             bytes_done: 0,
             bytes_total: None,
+            counted: None,
         };
         assert_eq!(fraction(&over), 1.0);
     }

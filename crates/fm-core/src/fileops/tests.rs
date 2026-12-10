@@ -3658,6 +3658,7 @@ fn every_native_operation_keeps_both_sides_scopes_and_undo_remembers_them() {
         Request::DeletePermanent {
             paths: vec![source.clone()],
             scope: admin,
+            helper: false,
         },
     ];
     for request in &requests {
@@ -4117,6 +4118,7 @@ fn child_one_trash() {
         bytes_done: 0,
         bytes_total: None,
         no_space: false,
+        counted: None,
     };
     let error = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled), &mut |_| {})
         .unwrap_err();
@@ -4184,6 +4186,7 @@ fn child_one_trash() {
         &Request::DeletePermanent {
             paths: vec![huge.clone(), gone.clone()],
             scope: Scope::User,
+            helper: false,
         },
         &Decisions::new(Vec::new()),
         &gio::Cancellable::new(),
@@ -4215,6 +4218,7 @@ fn with_reporter<T>(body: impl FnOnce(&mut Reporter<'_>) -> T) -> (T, Option<Pro
             bytes_done: 0,
             bytes_total: None,
             no_space: false,
+            counted: None,
         };
         body(&mut reporter)
     };
@@ -4235,40 +4239,86 @@ fn p2bs_tree(scratch: &Scratch) -> (PathBuf, PathBuf) {
 
 #[test]
 fn a_tree_delete_goes_bottom_up_and_never_follows_a_link() {
-    let scratch = Scratch::new("p2bs-delete");
+    let scratch = Scratch::new("p2bt-delete");
     let (tree, outside) = p2bs_tree(&scratch);
     let cancellable = gio::Cancellable::new();
     let (result, last) =
-        with_reporter(|reporter| delete_tree_via(&tree, Scope::User, reporter, &cancellable));
+        with_reporter(|reporter| delete_tree_reporting(&tree, reporter, &cancellable));
     assert_eq!(result, Ok(()));
     assert!(!tree.exists());
     assert_eq!(read(&outside), "keep", "the link's target stays");
     // Seven entries: the tree, a, a/b, three files and the link.
     let last = last.unwrap();
-    assert_eq!((last.bytes_done, last.bytes_total), (7, Some(7)));
+    assert_eq!(
+        (last.bytes_done, last.bytes_total, last.counted),
+        (7, Some(7), None)
+    );
 }
 
 #[test]
 fn a_tree_delete_stops_on_cancel_and_names_a_failure() {
-    let scratch = Scratch::new("p2bs-delete-stop");
+    let scratch = Scratch::new("p2bt-delete-stop");
     let (tree, _) = p2bs_tree(&scratch);
     let cancelled = gio::Cancellable::new();
     cancelled.cancel();
-    let (result, _) =
-        with_reporter(|reporter| delete_tree_via(&tree, Scope::User, reporter, &cancelled));
+    let (result, _) = with_reporter(|reporter| delete_tree_reporting(&tree, reporter, &cancelled));
     assert_eq!(result, Err("cancelled".to_string()));
     assert!(tree.join("a/b/three.txt").exists());
 
     set_mode(&tree.join("a/b"), 0o555);
     let cancellable = gio::Cancellable::new();
     let (result, _) =
-        with_reporter(|reporter| delete_tree_via(&tree, Scope::User, reporter, &cancellable));
+        with_reporter(|reporter| delete_tree_reporting(&tree, reporter, &cancellable));
     set_mode(&tree.join("a/b"), 0o755);
     let error = result.unwrap_err();
     assert!(
         error.contains(&tree.join("a/b/three.txt").display().to_string()),
         "{error}"
     );
+}
+
+#[test]
+fn the_admin_helpers_lines_drive_the_bar_and_its_answer() {
+    let run = |script: &str| {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let cancellable = gio::Cancellable::new();
+        with_reporter(|reporter| admin_delete::run_helper(command, reporter, &cancellable))
+    };
+    let (result, last) = run(
+        "echo counting 400; echo deleting 10 500; echo deleting 500 500; echo finished 500 0 0",
+    );
+    assert_eq!(result, Ok(()));
+    let last = last.unwrap();
+    assert_eq!(
+        (last.bytes_done, last.bytes_total, last.counted),
+        (500, Some(500), None)
+    );
+
+    let (result, _) = run(
+        "echo deleting 1 3; echo \"failure couldn't delete /x: Permission denied\"; echo finished 1 2 0",
+    );
+    assert_eq!(
+        result,
+        Err("couldn't delete /x: Permission denied (and 1 more)".to_string())
+    );
+    let (result, _) = run("echo \"refused Gimbal won't change /etc as administrator.\"; exit 2");
+    assert_eq!(
+        result,
+        Err("Gimbal won't change /etc as administrator.".to_string())
+    );
+    let (result, _) = run("exit 126");
+    assert_eq!(
+        result,
+        Err("the administrator password wasn't given, so nothing was deleted".to_string())
+    );
+    let (result, _) = run("echo finished 3 0 1");
+    assert_eq!(result, Err("cancelled".to_string()));
 }
 
 #[test]
