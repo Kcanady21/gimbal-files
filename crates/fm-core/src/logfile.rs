@@ -266,6 +266,33 @@ pub fn remove_marker(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// P2bu: remove the marker at `path` only if it is the run `pid` wrote. A
+/// marker another process wrote (a later primary, a missing or unreadable
+/// file) is left alone. `true` when it was removed.
+pub fn remove_marker_if_own(path: &Path, pid: u32) -> bool {
+    match read_marker(path) {
+        Some(marker) if marker.pid == pid => fs::remove_file(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// P2bu: whether a GLib message is GDK reporting that the display connection
+/// is gone. GDK's Wayland backend logs one of these with `g_message` and then
+/// calls `_exit(1)`, so no shutdown handler, `atexit` hook or signal handler
+/// runs (gtk-4.22.4 `gdk/wayland/gdkeventsource.c:164,182,189,316,327` and
+/// `gdkdisplay-wayland.c:1238`; the same four strings are in GTK 4.24.1's
+/// `libgtk-4.so.1`). That happens when the compositor exits, which is how a
+/// logout ends the session on Gimbal OS, so it is a finished session, not a
+/// crash.
+pub fn is_display_lost_message(domain: &str, message: &str) -> bool {
+    domain == "Gdk"
+        && (message.starts_with("Lost connection to Wayland compositor")
+            || message.starts_with("Error reading events from display")
+            || message.starts_with("Error flushing display")
+            || (message.starts_with("Error ")
+                && message.contains("dispatching to Wayland display")))
+}
+
 /// A marker belongs to a previous run only when that PID is not a live
 /// gimbal-files. A reused PID running another program counts as a crash.
 pub fn marker_is_stale(_marker: &RunMarker, pid_live: bool, pid_is_gimbal: bool) -> bool {
@@ -1029,6 +1056,62 @@ mod tests {
             name.len(),
             "gimbal-files-bug-report-2026-11-08-091617.txt".len()
         );
+    }
+
+    #[test]
+    fn gdks_display_lost_messages_are_recognised() {
+        for message in [
+            "Lost connection to Wayland compositor.",
+            "Error reading events from display: Broken pipe",
+            "Error flushing display: Broken pipe",
+            "Error 32 (Broken pipe) dispatching to Wayland display.",
+        ] {
+            assert!(is_display_lost_message("Gdk", message), "{message}");
+            // Only GDK's own messages count.
+            assert!(!is_display_lost_message("Gtk", message), "{message}");
+            assert!(!is_display_lost_message("", message), "{message}");
+        }
+        for message in [
+            "",
+            "Duplicate call to gdk_frame_timings_presented() with different values",
+            "Error 32 (Broken pipe) talking to the portal",
+            "Lost connection to the portal",
+        ] {
+            assert!(!is_display_lost_message("Gdk", message), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_the_runs_own_marker_is_removed() {
+        let directory = scratch("own-marker");
+        let path = marker_path_in(&directory);
+        let marker = RunMarker {
+            pid: 4242,
+            started: "2026-12-12T16:47:07.464".to_string(),
+            started_unix: 1_765_576_027,
+            log_start: 0,
+        };
+
+        // No marker: nothing to remove.
+        assert!(!remove_marker_if_own(&path, 4242));
+
+        // Another run's marker stays.
+        write_marker(&path, &marker).expect("marker");
+        assert!(!remove_marker_if_own(&path, 4243));
+        assert_eq!(read_marker(&path), Some(marker.clone()));
+
+        // An unreadable marker stays.
+        fs::write(&path, "not a marker").expect("garbage");
+        assert!(!remove_marker_if_own(&path, 4242));
+        assert!(path.exists());
+
+        // Its own marker goes, once.
+        write_marker(&path, &marker).expect("marker");
+        assert!(remove_marker_if_own(&path, 4242));
+        assert!(!path.exists());
+        assert!(!remove_marker_if_own(&path, 4242));
+
+        fs::remove_dir_all(&directory).expect("cleanup");
     }
 
     #[test]

@@ -53,6 +53,10 @@ static PANIC_HOOK: OnceLock<()> = OnceLock::new();
 static GLIB_WRITER: OnceLock<()> = OnceLock::new();
 static CRASH_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
+/// The `running` marker this process wrote, set only by `init_primary`. The
+/// picker (`init_portal`) never sets it, so it can never remove the primary's.
+static OWN_MARKER: OnceLock<std::path::PathBuf> = OnceLock::new();
+
 #[cfg(test)]
 static VERBOSE_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
 
@@ -254,7 +258,7 @@ pub fn init_primary() {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    let _ = fm_core::logfile::write_marker(
+    if fm_core::logfile::write_marker(
         &marker_path,
         &fm_core::logfile::RunMarker {
             pid: std::process::id(),
@@ -262,7 +266,11 @@ pub fn init_primary() {
             started_unix,
             log_start: size,
         },
-    );
+    )
+    .is_ok()
+    {
+        let _ = OWN_MARKER.set(marker_path);
+    }
 
     crate::log!(
         "run",
@@ -404,9 +412,27 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// P2bu: GDK lost the display (the compositor exited, which is how a logout
+/// ends the session) and calls `_exit(1)` as soon as this message returns, so
+/// nothing else of ours will run. Say so in the log, then remove this run's
+/// `running` marker so the next start doesn't call it a crash. A real crash
+/// (panic, fatal signal, a kill while the session lives) never passes here
+/// and still leaves the marker.
+fn display_lost(message: &str) {
+    write_line(
+        "quit",
+        format_args!("display lost ({message}); the session ended, so this isn't a crash"),
+        false,
+    );
+    if let Some(path) = OWN_MARKER.get() {
+        fm_core::logfile::remove_marker_if_own(path, std::process::id());
+    }
+}
+
 /// GLib's structured log writer. Warnings and criticals always reach the
 /// file; `Message`, `Info` and `Debug` only with `GIMBAL_LOG=1`. The default
-/// writer still prints to stderr.
+/// writer still prints to stderr. GDK's "display lost" message is always
+/// handled (`display_lost`).
 pub fn install_glib_writer() {
     if GLIB_WRITER.set(()).is_err() {
         return;
@@ -419,6 +445,9 @@ pub fn install_glib_writer() {
                 .and_then(|field| field.value_str())
                 .unwrap_or("")
         };
+        if fm_core::logfile::is_display_lost_message(field("GLIB_DOMAIN"), field("MESSAGE")) {
+            display_lost(field("MESSAGE"));
+        }
         let always = matches!(
             level,
             glib::LogLevel::Error | glib::LogLevel::Critical | glib::LogLevel::Warning
