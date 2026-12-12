@@ -96,3 +96,12 @@ saved a crash record and showed the crash notice.
 - The README row for P2bu in `gimbal-files-prompts/phase2/README.md` (updated).
 - Separate question, not Gimbal Files: why the 17:07:24 session ended (Kyle's logout, Gimbal
   Manager asking for one after the NixOS switch, or a compositor exit).
+
+## Released
+
+**[observed]** Released as **Gimbal Files 0.3.4** on Dec 12, 2026 (Kyle: "Release P2bu"): tag `v0.3.4`
+at `19d3ff3` ("Release 0.3.4"; `scripts/check.sh` passed on it, 1486 tests), pushed with `561ace7`
+and `ad204f3`. gimbal-nix main = stable = `a3914fc` (input `gimbal-files/v0.3.4`, CHANGELOG section
+"Gimbal Files 0.3.4"). Kyle's system built from it without switching (`gimbal-files-0.3.4` in
+`sw/bin`). Package cache gimbal-cache `5aec73e` (14 paths). Kyle's check after `gimbal update` is
+under "Needs Kyle" above.
