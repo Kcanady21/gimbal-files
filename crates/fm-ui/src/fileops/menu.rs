@@ -328,6 +328,23 @@ pub fn item_menu_for(
         usage.enabled = baobab;
         usage.tooltip = (!baobab).then_some(BAOBAB_MISSING);
         menu.push(usage);
+
+        // Gimbal Manager M50 G: a project with its own installer, on a
+        // system that has Gimbal Manager.
+        if !in_portal
+            && !in_trash
+            && has_installer(&items[0].path)
+            && find_on_path("gimbal-manager", std::env::var_os("PATH").as_deref()).is_some()
+        {
+            menu.push(item(
+                "Install with Gimbal Manager…",
+                "app.install-with-manager",
+                MenuAction::Command(vec![(
+                    "path".to_string(),
+                    items[0].path.to_string_lossy().into_owned(),
+                )]),
+            ));
+        }
     }
 
     // Properties is always the last entry, for files and folders and any
@@ -577,6 +594,14 @@ pub fn archive_background_menu(
     ]
 }
 
+/// Whether a folder holds a project's own installer: a Nix flake or an
+/// installer script (Gimbal Manager's M50 G list).
+pub fn has_installer(folder: &std::path::Path) -> bool {
+    ["flake.nix", "install.sh", "install", "setup.sh"]
+        .iter()
+        .any(|f| folder.join(f).is_file())
+}
+
 /// Find one executable on a `PATH`-shaped string. Used for `baobab`, which the
 /// Disk Usage entry runs when it is installed.
 pub fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
@@ -598,6 +623,25 @@ pub fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_project_with_its_own_installer_is_spotted() {
+        let dir = std::env::temp_dir().join(format!("fm-installer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!has_installer(&dir));
+        std::fs::write(dir.join("README.md"), "x").unwrap();
+        assert!(!has_installer(&dir));
+        for name in ["flake.nix", "install.sh", "install", "setup.sh"] {
+            std::fs::write(dir.join(name), "").unwrap();
+            assert!(has_installer(&dir), "{name}");
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        // A folder by that name isn't an installer.
+        std::fs::create_dir_all(dir.join("install")).unwrap();
+        assert!(!has_installer(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
     use fm_core::command::COMMANDS;
 

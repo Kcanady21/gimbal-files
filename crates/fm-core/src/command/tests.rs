@@ -26,6 +26,7 @@ fn the_v1_catalogue_has_every_reviewed_command_in_order() {
     let expected = [
         "app.quit",
         "app.disk-usage",
+        "app.install-with-manager",
         "app.settings",
         "window.new",
         "window.close",

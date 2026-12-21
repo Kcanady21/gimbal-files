@@ -4631,6 +4631,16 @@ impl Process {
                     Err(error) => Outcome::Failed(error),
                 };
             }
+            "app.install-with-manager" => {
+                let path = argument_path(command, "path").or_else(|| self.current_folder(window));
+                let Some(path) = path else {
+                    return Outcome::Failed("app.install-with-manager needs a folder".to_string());
+                };
+                return match self.launch_install_with_manager(&path) {
+                    Ok(()) => Outcome::Done,
+                    Err(error) => Outcome::Failed(error),
+                };
+            }
             "app.settings" => {
                 if !matches!(caller, Caller::Ui | Caller::Hotkey) {
                     return Outcome::Failed(
@@ -6711,6 +6721,29 @@ impl Process {
         match self.window(window) {
             Some(ui) => dialogs::confirm_no_room(&ui, &names, room.needed, room.free, done),
             None => done(false),
+        }
+    }
+
+    /// Gimbal Manager M50 G: `gimbal-manager --install-folder PATH`.
+    fn launch_install_with_manager(&self, path: &Path) -> Result<(), String> {
+        let Some(executable) =
+            menus::find_on_path("gimbal-manager", std::env::var_os("PATH").as_deref())
+        else {
+            return Err("Gimbal Manager is not on PATH".to_string());
+        };
+        match std::process::Command::new(executable)
+            .arg("--install-folder")
+            .arg(path)
+            .spawn()
+        {
+            Ok(_) => {
+                crate::log!("install", "sent {} to Gimbal Manager", path.display());
+                Ok(())
+            }
+            Err(error) => Err(format!(
+                "could not open Gimbal Manager for {}: {error}",
+                path.display()
+            )),
         }
     }
 

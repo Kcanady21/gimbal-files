@@ -162,6 +162,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         undo: false,
         arguments: &[PATH_FROM_CURRENT_FOLDER],
     },
+    // Gimbal Manager M50 G: a project folder cloned by hand (a flake or an
+    // installer script) goes to Gimbal Manager, which checks it before
+    // anything is installed. Window-only, like the other launches with a
+    // dialog of their own.
+    CommandSpec {
+        name: "app.install-with-manager",
+        summary: "Check a project folder's installer in Gimbal Manager.",
+        effect: Effect::Launch,
+        undo: false,
+        arguments: &[PATH_FROM_CURRENT_FOLDER],
+    },
     // P2af: the empty-space menu's Settings… row. It is UI-only: the handler
     // opens the same popover as the main menu, anchored on the main menu
     // button.
@@ -1102,6 +1113,7 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// than no row. `updates.check` is the one no-argument command in this list;
 /// the others also carry required arguments, so they are excluded twice.
 const HANDLER_UI_ONLY: &[&str] = &[
+    "app.install-with-manager",
     "file.open-with",
     "file.open-as-admin",
     "file.delete-as-admin",

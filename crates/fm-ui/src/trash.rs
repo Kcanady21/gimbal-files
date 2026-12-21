@@ -119,6 +119,9 @@ pub fn route_on_trash_page(command: &str, trash_active: bool) -> PageRoute {
         }
         "search.open" => PageRoute::Refuse("Search is unavailable while Trash is shown."),
         "app.disk-usage" => PageRoute::Refuse("Disk usage is unavailable while Trash is shown."),
+        "app.install-with-manager" => {
+            PageRoute::Refuse("Installing is unavailable while Trash is shown.")
+        }
         // Restore and Empty Trash carry explicit Trash identities. Undo is the
         // established global worker operation and stays available.
         "trash.open"
