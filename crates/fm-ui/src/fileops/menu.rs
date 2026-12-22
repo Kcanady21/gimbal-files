@@ -345,6 +345,22 @@ pub fn item_menu_for(
                 )]),
             ));
         }
+    } else if items.len() == 1
+        && !in_portal
+        && !in_trash
+        && is_tar_file(&items[0].path)
+        && find_on_path("gimbal-manager", std::env::var_os("PATH").as_deref()).is_some()
+    {
+        // Gimbal Manager M52: a single tar-type file, checked by name only
+        // (whether it holds an app is for Gimbal Manager's preview to say).
+        menu.push(item(
+            "Install with Gimbal Manager…",
+            "app.install-with-manager",
+            MenuAction::Command(vec![(
+                "path".to_string(),
+                items[0].path.to_string_lossy().into_owned(),
+            )]),
+        ));
     }
 
     // Properties is always the last entry, for files and folders and any
@@ -594,6 +610,21 @@ pub fn archive_background_menu(
     ]
 }
 
+/// Whether a file name ends with a tar archive extension (Gimbal Manager
+/// M52). The menu goes by name only; the preview checks the archive's bytes.
+pub fn is_tar_file(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    [
+        ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tbz", ".tar.zst", ".tzst",
+        ".tar",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 /// Whether a folder holds a project's own installer: a Nix flake or an
 /// installer script (Gimbal Manager's M50 G list).
 pub fn has_installer(folder: &std::path::Path) -> bool {
@@ -623,6 +654,26 @@ pub fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tar_file_names_are_spotted() {
+        for ok in [
+            "Antigravity.tar.gz",
+            "a.tgz",
+            "zen.linux-x86_64.tar.xz",
+            "b.txz",
+            "c.tar.bz2",
+            "d.tbz2",
+            "e.tar.zst",
+            "f.tzst",
+            "g.tar",
+        ] {
+            assert!(is_tar_file(std::path::Path::new(ok)), "{ok}");
+        }
+        for bad in ["app.zip", "app.deb", "app.AppImage", "notes.txt", "tar"] {
+            assert!(!is_tar_file(std::path::Path::new(bad)), "{bad}");
+        }
+    }
 
     #[test]
     fn a_project_with_its_own_installer_is_spotted() {

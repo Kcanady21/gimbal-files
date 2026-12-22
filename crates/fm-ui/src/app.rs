@@ -6724,18 +6724,20 @@ impl Process {
         }
     }
 
-    /// Gimbal Manager M50 G: `gimbal-manager --install-folder PATH`.
+    /// Gimbal Manager M50 G / M52: `gimbal-manager --install-folder PATH` for
+    /// a folder, or `gimbal-manager PATH` for a tar archive file.
     fn launch_install_with_manager(&self, path: &Path) -> Result<(), String> {
         let Some(executable) =
             menus::find_on_path("gimbal-manager", std::env::var_os("PATH").as_deref())
         else {
             return Err("Gimbal Manager is not on PATH".to_string());
         };
-        match std::process::Command::new(executable)
-            .arg("--install-folder")
-            .arg(path)
-            .spawn()
-        {
+        let mut cmd = std::process::Command::new(executable);
+        if path.is_dir() {
+            cmd.arg("--install-folder");
+        }
+        cmd.arg(path);
+        match cmd.spawn() {
             Ok(_) => {
                 crate::log!("install", "sent {} to Gimbal Manager", path.display());
                 Ok(())
