@@ -44,3 +44,11 @@ Kyle, Dec 22: "Build the fixes here", after a review of the Gimbal OS code. Buil
 
 - A real power cut, and FAT, exFAT or NTFS drives. Their coarser file times are covered only by a
   unit test.
+
+## Released
+
+**Released Dec 22, 2026 as 0.5.1** (Kyle: "Release them"), together with the other apps' review
+fixes: Gimbal Manager 0.75.0 (`0eaea01`), Gimbal Files 0.5.1 (`5ad1c1d`), Gimbal Text 0.1.3
+(`5032db3`). gimbal-nix main = stable = `1daf176`, cache `381e7ab` (15 paths, verified). On the
+release commit: 1,498 tests passed, none failed; fmt, clippy, the release build and `cargo deny`
+passed. Kyle's whole system was built before `stable` moved.
