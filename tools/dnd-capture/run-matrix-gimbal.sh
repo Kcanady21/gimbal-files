@@ -4,7 +4,7 @@
 #
 #   usage: run-matrix-gimbal.sh [gimbal|app]
 #
-# `gimbal` (default) is the Phase 1 spike; `app` is the Phase 2
+# `gimbal` was the Phase 1 spike, removed on Dec 23, 2026; `app` (default) is
 # target/release/gimbal-files, which takes the row's files on its command line
 # and preselects them (P2l item 5). `app` must not run under a separate session
 # bus and run.sh refuses it while Kyle's own gimbal-files is open.
@@ -31,7 +31,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PROJ="/home/kyle/Documents/03.) Code-Projects/gimbal-files"
 CAPS="$PROJ/docs/research/phase0/captures"
 
-MODE="${1:-gimbal}"
+MODE="${1:-app}"
 case "$MODE" in
   gimbal|app) ;;
   *) echo "usage: $0 [gimbal|app]" >&2; exit 2 ;;

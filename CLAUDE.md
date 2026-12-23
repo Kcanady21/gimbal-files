@@ -22,16 +22,17 @@ crates/fm-core      commands, workspace model, config, file operations. No GTK.
 crates/fm-ui        the GTK4 + libadwaita app
 crates/fm-agent     the local agent socket
 crates/fm-cli       the command-line front end
-spike/              Phase 1's prototype. Frozen reference: read it, never edit it.
 docs/research/      Phase 0 and Phase 1 reports
 docs/notes/         one notes file per brief (Phase 2 onward)
 tools/              test helpers (the Phase 0 drag runner)
 ```
 
-The spike is the reference for the look: `spike/src/bin/look-header/`, `spike/src/bin/look-body/`,
-`spike/src/look_shared/` and `spike/src/theme.rs`. The look's written rules are in
-`../gimbal-files-prompts/phase1/look-style-spec.md`, and its measured values are in
-`sketch-values.md` next to it.
+The reference for the look is `crates/fm-ui/src/look/` (`tokens.rs`, `css.rs`, `theme.rs`). The
+look's written rules are in `../gimbal-files-prompts/phase1/look-style-spec.md`, and its measured
+values are in `sketch-values.md` next to it.
+
+Older briefs and notes mention `spike/`, Phase 1's prototype. It was removed on Dec 23, 2026; its
+last version is in git: `git show 59cbfe9:spike/README.md`.
 
 ## Paths and toolchain
 
@@ -91,8 +92,8 @@ PATH="$T:$PATH" cargo deny check
   `~/.cache/gimbal-tests/<test>-*`, which it creates and removes. It runs in a child process with
   `XDG_DATA_HOME` pointed inside that folder, so the trash it uses is the scratch folder's, never
   Kyle's real `~/.local/share/Trash`.
-- Don't edit a file your brief doesn't list under Output, and never edit `spike/`. If something
-  outside your files needs a change, say so in your notes.
+- Don't edit a file your brief doesn't list under Output. If something outside your files needs a
+  change, say so in your notes.
 
 ## How to write the code
 

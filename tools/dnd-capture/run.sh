@@ -8,7 +8,8 @@
 # the launch, capture and cleanup below are unchanged, only the "press
 # Enter" step and the y/n question are replaced.
 #
-# `gimbal` is the Phase 1 GTK4 spike (P1g): the binary at
+# `gimbal` is the Phase 1 GTK4 spike (P1g), removed on Dec 23, 2026 (last in
+# git at 59cbfe9), so this source only says so now. It was the binary at
 # $PROJ/spike/target/release/gimbal-spike, the test folders
 # ~/gimbal-dnd-test-gimbal and ~/Downloads/gimbal-dnd-test-gimbal, and
 # GIMBAL_AUTODRAG_SELECT passed through as --select.  `app` is the Phase 2
@@ -94,7 +95,7 @@ if [ "$SOURCE_APP" = app ]; then
 elif [ "$SOURCE_APP" = gimbal ]; then
   SOURCE_BIN="$PROJ/spike/target/release/gimbal-spike"
   [ -x "$SOURCE_BIN" ] \
-    || die "gimbal-spike not found at $SOURCE_BIN — build it with cargo build --release in spike/"
+    || die "the Phase 1 prototype was removed on Dec 23, 2026 (its last version is in git at 59cbfe9); use the app source instead"
   case "$LOCATION" in
     outside)  FOLDER="$HOME/gimbal-dnd-test-gimbal" ;;
     downloads) FOLDER="$HOME/Downloads/gimbal-dnd-test-gimbal" ;;

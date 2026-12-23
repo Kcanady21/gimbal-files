@@ -169,6 +169,11 @@ calibration knobs and the live-check TODOs: `NOTES-autodrag.md`.
 
 ## The gimbal source (Phase 1)
 
+**The Phase 1 prototype was removed on Dec 23, 2026** (its last version is in git at `59cbfe9`), so
+this source no longer runs. Use the `app` source, which drives the real Gimbal Files with the same
+test folders and rows; `run-matrix-gimbal.sh` uses it by default. The rest of this section is kept
+as a record.
+
 `run.sh --auto gimbal <outside|downloads>` drives the Phase 1 GTK4 spike
 instead of a file manager. It needs the reviewed release build:
 

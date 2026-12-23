@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The one design-token table and the one colour-role table.
 //!
-//! These are the merged tables from `spike/src/bin/look-body/style.rs` and
-//! `spike/src/bin/look-header/style.rs`. A name both tables share has the same
-//! value here; `tokens_lost_nothing_in_the_merge` checks that.
+//! These are the merged tables of Phase 1's two look prototypes (`look-body`
+//! and `look-header`, in git before Dec 23, 2026). A name both tables share has
+//! the same value here; `tokens_lost_nothing_in_the_merge` checks that.
 //!
 //! The table is the whole spec: later briefs consume the tokens P2g's frame
 //! does not use yet, so keep every one.
