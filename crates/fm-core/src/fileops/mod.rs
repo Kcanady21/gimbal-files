@@ -2051,6 +2051,7 @@ impl FileOperations {
             },
             no_space: false,
             counted: None,
+            partial_note: None,
         };
         let mut report = Report::default();
         let mut builder = RecordBuilder::default();
@@ -2066,6 +2067,7 @@ impl FileOperations {
         // name is reused to find the next free one.
         let mut claimed: HashSet<PathBuf> = HashSet::new();
         let mut track = self.start_journal(plan, decisions);
+        reporter.partial_note = track.0.as_ref().map(journal::Journal::partial_note);
 
         for (index, step) in plan.steps.iter().enumerate() {
             if cancellable.is_cancelled() {
@@ -3046,6 +3048,7 @@ impl FileOperations {
             bytes_total: None,
             no_space: false,
             counted: None,
+            partial_note: None,
         };
         let mut report = Report::default();
         let mut deleted = Vec::new();
@@ -3128,8 +3131,8 @@ impl FileOperations {
     }
 
     /// Continue a stopped job from its journal (P2bn). Finished items are
-    /// left out; a file stopped part way continues when its end matches the
-    /// source; a move or delete whose copy was complete finishes its checked
+    /// left out; a file stopped part way continues when its original hasn't
+    /// changed since; a move or delete whose copy was complete finishes its checked
     /// removal. The journal is updated as before and removed at the end.
     fn execute_resume<P: FnMut(Progress)>(
         &mut self,
@@ -3171,6 +3174,7 @@ impl FileOperations {
             bytes_total: (total > 0).then_some(total),
             no_space: false,
             counted: None,
+            partial_note: Some(journal.partial_note()),
         };
         let mut steps = plan.steps.iter();
         for (index, item) in items.iter().enumerate() {
@@ -3284,6 +3288,7 @@ impl FileOperations {
             bytes_total: plan_bytes_total(plan),
             no_space: false,
             counted: None,
+            partial_note: None,
         };
         let mut report = Report::default();
         let new_folder_undo = matches!(
@@ -4124,7 +4129,7 @@ fn execute_clean_up(path: &Path, plan: &Plan) -> Report {
             }
         ));
     }
-    let _ = fs::remove_file(path);
+    journal::remove(path);
     report
 }
 
@@ -4688,12 +4693,16 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
                 steps.extend(replaced.iter().map(|trashed| restore_step(trashed, &freed)));
             }
             RecordKind::Move { pairs, replaced } => {
+                // A place the undo empties by moving its item back is free
+                // for the item that was replaced there.
+                let mut freed = HashSet::new();
                 steps.extend(pairs.iter().map(|(source, target)| {
                     let conflict = if fs::symlink_metadata(target).is_err() {
                         Some(Conflict::MissingSource)
                     } else if fs::symlink_metadata(source).is_ok() {
                         Some(Conflict::TargetExists)
                     } else {
+                        freed.insert(target.clone());
                         None
                     };
                     Step {
@@ -4705,11 +4714,7 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
                         trash: None,
                     }
                 }));
-                steps.extend(
-                    replaced
-                        .iter()
-                        .map(|trashed| restore_step(trashed, &HashSet::new())),
-                );
+                steps.extend(replaced.iter().map(|trashed| restore_step(trashed, &freed)));
             }
             RecordKind::Rename { from, to } => {
                 let conflict = if fs::symlink_metadata(to).is_err() {
@@ -5075,6 +5080,7 @@ impl FileOperations {
             bytes_total: None,
             no_space: false,
             counted: None,
+            partial_note: None,
         };
         reporter.report();
 
@@ -5220,6 +5226,7 @@ impl FileOperations {
             bytes_total: None,
             no_space: false,
             counted: None,
+            partial_note: None,
         };
         reporter.report();
         let step = plan.steps.first();
@@ -5333,6 +5340,9 @@ struct Reporter<'a> {
     /// Entries found so far while a big folder is still being counted
     /// (P2bt); `None` once the total is known.
     counted: Option<u64>,
+    /// Where a journalled job notes which version of a big file it's copying
+    /// (`journal::PartialNote`), so a resume knows whether it changed since.
+    partial_note: Option<PathBuf>,
 }
 
 impl Reporter<'_> {
@@ -5415,8 +5425,9 @@ fn copy_tree(
 
 /// `copy_tree`, or with `resume` the same copy continued after an
 /// interruption (P2bn): folders that exist are reused, a file already under
-/// its final name with the source's size is kept, and a partial file is
-/// continued when its end matches the source.
+/// its final name is kept while it matches the original, and a partial file is
+/// continued when its original hasn't changed. A file that differs from its
+/// original is never replaced: the two may both hold the user's work.
 #[allow(clippy::too_many_arguments)]
 /// P2bs: the entries under `path` through `scope`, never following a link,
 /// asking `cancellable` between folders. A total for the progress bar, so a
@@ -5582,29 +5593,24 @@ fn copy_tree_with(
 
     let users_own = scope == Scope::User && target_scope == Scope::User;
     if users_own && !facts.is_symlink && !facts.is_dir {
-        if resume && let Ok(existing) = fs::symlink_metadata(dst) {
-            let size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-            if !existing.is_file() {
-                return Err(format!(
-                    "{} changed since the copy stopped, so it was left alone",
-                    dst.display()
-                ));
+        if resume && fs::symlink_metadata(dst).is_ok() {
+            match durable::finished_copy(src, dst).map_err(|error| error.to_string())? {
+                durable::Finished::Whole => {
+                    reporter.bytes_done += fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                    reporter.report();
+                    return Ok(());
+                }
+                durable::Finished::Spoiled => {
+                    fs::remove_file(dst).map_err(|error| error.to_string())?;
+                }
+                durable::Finished::Changed => {
+                    return Err(format!(
+                        "{} and the original no longer match (one of them changed after the \
+                         copy stopped), so both were left as they are",
+                        dst.display()
+                    ));
+                }
             }
-            // A big file was flushed before it got its final name, so it's
-            // whole. A small one may not have reached the disk before the
-            // stop (`durable`): copy it again (it's this job's own file).
-            if existing.len() == size && size >= durable::SYNC_EACH {
-                reporter.bytes_done += size;
-                reporter.report();
-                return Ok(());
-            }
-            if existing.len() != size && size >= durable::SYNC_EACH {
-                return Err(format!(
-                    "{} changed since the copy stopped, so it was left alone",
-                    dst.display()
-                ));
-            }
-            fs::remove_file(dst).map_err(|error| error.to_string())?;
         }
         // P2bn: a hidden partial name, flushed, then placed (`durable`).
         // Only regular files: anything else (a pipe, a device) goes through

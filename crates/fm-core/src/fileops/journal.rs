@@ -127,8 +127,9 @@ pub struct JobItem {
     /// `Trash/files` (known once the trash name is reserved).
     pub target: Option<PathBuf>,
     pub state: ItemState,
-    /// The source's size and modification time when the job was planned:
-    /// a resume continues a file only when they still match.
+    /// The source's size and modification time when the job was planned, for
+    /// reading a journal by eye. What a resume trusts is the note beside the
+    /// journal (`PartialNote`), which knows files inside folders too.
     pub size: u64,
     pub mtime: i64,
     /// A delete from another drive: its reserved `.trashinfo`.
@@ -151,11 +152,6 @@ impl JobItem {
             staging: None,
         }
     }
-
-    /// Whether the source still looks as it did when the job was planned.
-    pub fn source_unchanged(&self) -> bool {
-        facts(&self.source) == (self.size, self.mtime)
-    }
 }
 
 fn facts(path: &Path) -> (u64, i64) {
@@ -163,6 +159,77 @@ fn facts(path: &Path) -> (u64, i64) {
     fs::symlink_metadata(path)
         .map(|metadata| (metadata.len(), metadata.mtime()))
         .unwrap_or((0, 0))
+}
+
+/// Which version of a file was read: its size, and when its contents and its
+/// record last changed, to the nanosecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceStamp {
+    pub size: u64,
+    /// Nanoseconds since 1970.
+    pub mtime: i64,
+    pub ctime: i64,
+}
+
+impl SourceStamp {
+    pub fn of(metadata: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let nanos = |seconds: i64, rest: i64| seconds.saturating_mul(1_000_000_000) + rest;
+        Self {
+            size: metadata.len(),
+            mtime: nanos(metadata.mtime(), metadata.mtime_nsec()),
+            ctime: nanos(metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// The big file a job is copying right now, and which version of it. It sits
+/// beside the journal as `<job>.partial`, written before the file's hidden
+/// partial copy is begun. A resume continues that partial only when the note
+/// names the same file, unchanged since; anything else starts the file over.
+/// Without it, an original edited after the job stopped was joined onto the
+/// old version's first part, and then removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialNote {
+    pub source: PathBuf,
+    pub stamp: SourceStamp,
+}
+
+impl PartialNote {
+    /// Where the note of the job with this journal is kept.
+    pub fn path_for(journal: &Path) -> PathBuf {
+        journal.with_extension("partial")
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let mut document = DocumentMut::new();
+        document["version"] = value(VERSION);
+        document["source"] = value(trashinfo::percent_encode(&self.source));
+        document["size"] = value(i64::try_from(self.stamp.size).unwrap_or(i64::MAX));
+        document["mtime"] = value(self.stamp.mtime);
+        document["ctime"] = value(self.stamp.ctime);
+        crate::fsutil::save_atomic(path, &document.to_string())
+    }
+
+    /// The note at `path`; `None` when there is none or it doesn't parse.
+    pub fn load(path: &Path) -> Option<Self> {
+        let document: DocumentMut = fs::read_to_string(path).ok()?.parse().ok()?;
+        let int = |key: &str| document.get(key).and_then(Item::as_integer);
+        if int("version") != Some(VERSION) {
+            return None;
+        }
+        Some(Self {
+            source: document
+                .get("source")
+                .and_then(Item::as_str)
+                .and_then(trashinfo::percent_decode_path)?,
+            stamp: SourceStamp {
+                size: u64::try_from(int("size")?).ok()?,
+                mtime: int("mtime")?,
+                ctime: int("ctime")?,
+            },
+        })
+    }
 }
 
 /// This process's mark in its journals' ids: its PID and start time, since
@@ -367,10 +434,21 @@ impl Journal {
         }
     }
 
+    /// Where this job's note about its partial file is kept.
+    pub fn partial_note(&self) -> PathBuf {
+        PartialNote::path_for(&self.path)
+    }
+
     /// The job ended by itself or was cancelled: nothing to resume.
     pub fn finish(self) {
-        let _ = fs::remove_file(&self.path);
+        remove(&self.path);
     }
+}
+
+/// Remove a job's journal and the note beside it.
+pub fn remove(journal: &Path) {
+    let _ = fs::remove_file(journal);
+    let _ = fs::remove_file(PartialNote::path_for(journal));
 }
 
 /// A job whose journal was left behind.
@@ -433,6 +511,40 @@ mod tests {
         let back = JobRecord::parse(&record.to_toml()).unwrap();
         assert_eq!(back, record);
         assert_eq!(back.items[0].source, odd);
+    }
+
+    #[test]
+    fn a_partial_note_reads_back_and_goes_with_its_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "gimbal-p2bn-note-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal =
+            Journal::create(&dir, JobRecord::new(JobKind::Move, None, Vec::new())).unwrap();
+        let note = PartialNote {
+            source: PathBuf::from(std::ffi::OsStr::from_bytes(b"/mnt/a b/50%/\xff.bin")),
+            stamp: SourceStamp {
+                size: 9,
+                mtime: 1_700_000_000_123_456_789,
+                ctime: 1_700_000_001_987_654_321,
+            },
+        };
+        note.save(&journal.partial_note()).unwrap();
+        assert_eq!(PartialNote::load(&journal.partial_note()), Some(note));
+        fs::write(dir.join("broken.partial"), "version = 1\nsource = ").unwrap();
+        assert_eq!(PartialNote::load(&dir.join("broken.partial")), None);
+        journal.finish();
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            1,
+            "only the broken one"
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

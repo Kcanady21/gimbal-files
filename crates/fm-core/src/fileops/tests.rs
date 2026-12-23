@@ -2178,6 +2178,39 @@ fn child_extract_replace_and_undo() {
         "undo restored the old file and trashed the extracted copy, never deleted it"
     );
 
+    // Undoing a move that replaced something puts both back (it left the
+    // replaced item in the Trash before, and used up the undo).
+    let moved = scratch.join("from/b.txt");
+    let taken = dest.join("b.txt");
+    fs::create_dir_all(scratch.join("from")).unwrap();
+    write(&moved, "moved");
+    write(&taken, "replaced");
+    let plan = operations.plan(&Request::Move {
+        scope: Scope::User,
+        target_scope: Scope::User,
+        paths: vec![moved.clone()],
+        to: dest.clone(),
+    });
+    let report = operations
+        .execute(
+            &plan,
+            &all(&plan, Decision::Replace),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&taken), "moved");
+    let report = run(
+        &mut operations,
+        &Request::Undo,
+        &Decisions::new(Vec::new()),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(read(&moved), "moved");
+    assert_eq!(read(&taken), "replaced", "undo restored the replaced file");
+
     // Undo after a wrap extraction removes the new folder through the trash.
     let one = scratch.join("one.txt");
     let two = scratch.join("two.txt");
@@ -4135,6 +4168,7 @@ fn child_one_trash() {
         bytes_total: None,
         no_space: false,
         counted: None,
+        partial_note: None,
     };
     let error = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled), &mut |_| {})
         .unwrap_err();
@@ -4235,6 +4269,7 @@ fn with_reporter<T>(body: impl FnOnce(&mut Reporter<'_>) -> T) -> (T, Option<Pro
             bytes_total: None,
             no_space: false,
             counted: None,
+            partial_note: None,
         };
         body(&mut reporter)
     };

@@ -15,7 +15,7 @@ use std::process::Command;
 
 use fm_core::admin::Scope;
 use fm_core::fileops::journal::{self, ItemState, JobItem, JobKind, JobRecord};
-use fm_core::fileops::{Decisions, FileOperations, Request};
+use fm_core::fileops::{Decisions, FileOperations, Report, Request};
 
 const ROLE: &str = "GIMBAL_P2BN_ROLE";
 const HOME: &str = "GIMBAL_P2BN_HOME";
@@ -58,6 +58,7 @@ impl Scratch {
             .env(HOME, &self.home)
             .env(DRIVE, &self.drive)
             .env("GIO_USE_VFS", "local")
+            .env("GIMBAL_LOG", "1")
             .env("XDG_DATA_HOME", self.home.join("data"))
             .env("XDG_STATE_HOME", self.home.join("state"))
             .output()
@@ -105,6 +106,17 @@ fn run_and_abort(request: Request, abort_after: u64) -> ! {
 
 /// Resume (or clean up after) the one interrupted job.
 fn finish_interrupted(clean_up: bool) {
+    let report = finished_report(clean_up);
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+}
+
+/// Resume the one interrupted job, which must refuse, and print why.
+fn finish_refused() {
+    let report = finished_report(false);
+    assert!(!report.all_succeeded(), "{:?}", report.lines());
+}
+
+fn finished_report(clean_up: bool) -> Report {
     let jobs = journal::interrupted_jobs(&journal::default_dir().unwrap());
     assert_eq!(jobs.len(), 1, "one interrupted job: {jobs:?}");
     let journal = jobs[0].path.clone();
@@ -123,11 +135,11 @@ fn finish_interrupted(clean_up: bool) {
             |_| {},
         )
         .unwrap();
-    assert!(report.all_succeeded(), "{:?}", report.lines());
     assert!(
-        journal::interrupted_jobs(&journal::default_dir().unwrap()).is_empty(),
-        "the journal is gone afterwards"
+        names(&journal::default_dir().unwrap()).is_empty(),
+        "the journal and its note are gone afterwards"
     );
+    report
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -168,13 +180,22 @@ fn a_copy_killed_part_way_is_resumed_from_where_it_stopped() {
         .unwrap()
         .len();
     assert!((50 * MIB..200 * MIB).contains(&partial), "{partial}");
-    assert_eq!(names(&scratch.jobs()).len(), 1, "the journal stayed");
+    let journals = names(&scratch.jobs());
+    assert_eq!(
+        journals
+            .iter()
+            .filter(|name| name.ends_with(".toml"))
+            .count(),
+        1,
+        "the journal stayed: {journals:?}"
+    );
 
     let resumed = scratch.child("child_copy", "resume");
+    let log = String::from_utf8_lossy(&resumed.stderr).into_owned();
+    assert!(resumed.status.success(), "{log}");
     assert!(
-        resumed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resumed.stderr)
+        log.contains(&format!("from {partial} bytes")),
+        "it started over instead of continuing: {log}"
     );
     assert_eq!(names(&dest), ["big.bin"]);
     assert!(fs::read(dest.join("big.bin")).unwrap() == pattern(200 * MIB));
@@ -344,6 +365,213 @@ fn a_move_stopped_after_its_copy_finishes_the_checked_removal() {
 fn child_move() {
     assert!(role().is_some(), "only runs as a child");
     finish_interrupted(false);
+}
+
+// ---------------------------------------------------------------------------
+// Files edited between the stop and the resume: nothing edited is ever lost
+// ---------------------------------------------------------------------------
+
+/// Overwrite the first bytes of a file in place: its size stays the same, as
+/// an edited database, disk image or saved game's does.
+fn edit_in_place(path: &Path, bytes: &[u8]) {
+    use std::io::Write;
+    // A time of its own, even on a filesystem with coarse ones.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+#[test]
+fn a_moves_original_edited_after_the_stop_is_copied_with_its_edit() {
+    let Some(scratch) = Scratch::new("edited") else {
+        return;
+    };
+    let src = scratch.drive.join("disk.img");
+    fs::write(&src, pattern(64 * MIB)).unwrap();
+    fs::create_dir_all(scratch.home.join("dest")).unwrap();
+    assert!(!scratch.child("child_edited", "kill").status.success());
+    edit_in_place(&src, b"my latest work");
+
+    let resumed = scratch.child("child_edited", "resume");
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let mut wanted = pattern(64 * MIB);
+    wanted[..14].copy_from_slice(b"my latest work");
+    assert!(fs::read(scratch.home.join("dest/disk.img")).unwrap() == wanted);
+    assert!(!src.exists(), "moved");
+}
+
+#[test]
+#[ignore = "a child of a_moves_original_edited_after_the_stop_is_copied_with_its_edit"]
+fn child_edited() {
+    let Some((role, home, drive)) = role() else {
+        panic!("only runs as a child");
+    };
+    match role.as_str() {
+        "kill" => run_and_abort(
+            Request::Move {
+                paths: vec![drive.join("disk.img")],
+                to: home.join("dest"),
+                scope: Scope::User,
+                target_scope: Scope::User,
+            },
+            24 * MIB,
+        ),
+        _ => finish_interrupted(false),
+    }
+}
+
+/// A stopped job as another process would have left it: one item.
+fn leave_stopped_job(scratch: &Scratch, kind: JobKind, item: JobItem) {
+    let mut record = JobRecord::new(kind, Some(scratch.home.join("dest")), vec![item]);
+    record.id = "1-pstopped-0".to_string();
+    fs::create_dir_all(scratch.jobs()).unwrap();
+    fs::write(scratch.jobs().join("stopped.toml"), record.to_toml()).unwrap();
+}
+
+fn refused(scratch: &Scratch, why: &str) {
+    let resumed = scratch.child("child_refused", "resume");
+    let log = String::from_utf8_lossy(&resumed.stderr);
+    assert!(resumed.status.success(), "{log}");
+    assert!(log.contains(why), "{log}");
+}
+
+#[test]
+#[ignore = "a child of the tests whose resume must refuse"]
+fn child_refused() {
+    assert!(role().is_some(), "only runs as a child");
+    finish_refused();
+}
+
+#[test]
+fn a_moves_finished_files_that_were_edited_since_are_kept_on_both_sides() {
+    // Which side was edited, and whether the file is a small or a big one.
+    for (name, edit_the_copy, size) in [
+        ("small-original", false, 1000),
+        ("small-copy", true, 1000),
+        ("big-original", false, 3 * MIB),
+        ("big-copy", true, 3 * MIB),
+    ] {
+        let Some(scratch) = Scratch::new(name) else {
+            return;
+        };
+        let (src, dst) = (scratch.drive.join("notes"), scratch.home.join("dest/notes"));
+        for root in [&src, &dst] {
+            fs::create_dir_all(root).unwrap();
+        }
+        fs::write(src.join("a.txt"), pattern(size)).unwrap();
+        fs::write(src.join("b.txt"), b"not copied yet").unwrap();
+        // The finished copy, with its original's time as a real one has.
+        fs::write(dst.join("a.txt"), pattern(size)).unwrap();
+        let time = fs::metadata(src.join("a.txt")).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(dst.join("a.txt"))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let (edited, other) = match edit_the_copy {
+            true => (dst.join("a.txt"), src.join("a.txt")),
+            false => (src.join("a.txt"), dst.join("a.txt")),
+        };
+        edit_in_place(&edited, b"edited");
+        let mut item = JobItem::new(src.clone(), Some(dst.clone()));
+        item.state = ItemState::Copying;
+        leave_stopped_job(&scratch, JobKind::Move, item);
+
+        refused(&scratch, "no longer match");
+        assert!(fs::read(&edited).unwrap().starts_with(b"edited"), "{name}");
+        assert!(fs::read(&other).unwrap() == pattern(size), "{name}");
+        assert_eq!(fs::read(src.join("b.txt")).unwrap(), b"not copied yet");
+    }
+}
+
+#[test]
+fn a_move_never_removes_an_original_edited_after_its_copy_was_complete() {
+    let Some(scratch) = Scratch::new("copied-edited") else {
+        return;
+    };
+    let (src, dst) = (scratch.drive.join("a.db"), scratch.home.join("dest/a.db"));
+    fs::create_dir_all(scratch.home.join("dest")).unwrap();
+    fs::write(&dst, pattern(5000)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&src, pattern(5000)).unwrap();
+    edit_in_place(&src, b"edited");
+    let mut item = JobItem::new(src.clone(), Some(dst.clone()));
+    item.state = ItemState::Copied;
+    leave_stopped_job(&scratch, JobKind::Move, item);
+
+    refused(&scratch, "both are kept");
+    assert!(fs::read(&src).unwrap().starts_with(b"edited"));
+    assert!(fs::read(&dst).unwrap() == pattern(5000));
+}
+
+#[test]
+fn a_trash_copy_that_may_be_the_only_one_left_is_never_discarded() {
+    let Some(scratch) = Scratch::new("trash-only-copy") else {
+        return;
+    };
+    // The delete had begun removing the originals (a.txt is gone), and what
+    // was left was edited before the resume.
+    let src = scratch.drive.join("papers");
+    let trash = scratch.home.join("data/Trash");
+    let entry = trash.join("files/papers");
+    let info = trash.join("info/papers.trashinfo");
+    for folder in [&src, &entry, &trash.join("info")] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(entry.join("a.txt"), b"the only copy").unwrap();
+    fs::write(entry.join("b.txt"), b"beta").unwrap();
+    fs::write(
+        &info,
+        "[Trash Info]\nPath=/x\nDeletionDate=2026-12-22T10:00:00\n",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(src.join("b.txt"), b"edit").unwrap();
+    let mut item = JobItem::new(src.clone(), Some(entry.clone()));
+    item.state = ItemState::Removing;
+    item.trash_info = Some(info.clone());
+    item.staging = Some(trash.join(".gimbal-part/papers"));
+    leave_stopped_job(&scratch, JobKind::Trash, item);
+
+    refused(&scratch, "both are kept");
+    assert_eq!(fs::read(entry.join("a.txt")).unwrap(), b"the only copy");
+    assert!(info.exists(), "the Trash still lists it");
+    assert_eq!(fs::read(src.join("b.txt")).unwrap(), b"edit");
+}
+
+#[test]
+fn a_file_with_the_longest_name_moves_to_another_drive() {
+    let Some(scratch) = Scratch::new("long-name") else {
+        return;
+    };
+    let name = format!("{}.txt", "n".repeat(251));
+    fs::write(scratch.drive.join(&name), b"long").unwrap();
+    let dest = scratch.home.join("dest");
+    fs::create_dir_all(&dest).unwrap();
+    let request = Request::Move {
+        paths: vec![scratch.drive.join(&name)],
+        to: dest.clone(),
+        scope: Scope::User,
+        target_scope: Scope::User,
+    };
+    let mut operations = FileOperations::new();
+    let plan = operations.plan(&request);
+    let report = operations
+        .execute(
+            &plan,
+            &Decisions::from_plan(&plan),
+            &gio::Cancellable::new(),
+            |_| {},
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(names(&dest), [name.as_str()]);
+    assert!(names(&scratch.drive).is_empty());
 }
 
 // ---------------------------------------------------------------------------

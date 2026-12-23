@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use gio::prelude::*;
 
-use super::durable::flush;
+use super::durable::{self, flush};
 use super::journal::JobItem;
 use super::{Reporter, copy_tree_with, log_event, trashinfo};
 use crate::admin::Scope;
@@ -159,7 +159,7 @@ pub(super) fn trash_to_home(
     copy_into_trash(path, &staging, &entry, &info, reporter, cancellable, false)?;
     step(TrashStep::Copied);
     step(TrashStep::Removing);
-    finish_removal(path, &entry, &info)
+    finish_removal(path, &entry, &info, true)
 }
 
 /// Copy `path` to `staging`, then move it to `entry`. On a failure or a
@@ -209,9 +209,15 @@ fn copy_into_trash(
 }
 
 /// The checked removal of a delete's original, once its copy is in the Trash.
-fn finish_removal(path: &Path, entry: &Path, info: &Path) -> Result<PathBuf, String> {
+/// A copy that doesn't match is only discarded when it's `fresh`, made by this
+/// run: after an interruption, part of the original may already be gone, and
+/// the copy in the Trash is then the only one.
+fn finish_removal(path: &Path, entry: &Path, info: &Path, fresh: bool) -> Result<PathBuf, String> {
     match remove_after_copy(path, entry) {
         Ok(()) => Ok(entry.to_path_buf()),
+        Err(Removal::Mismatch(why)) if !fresh => Err(format!(
+            "the copy in the Trash didn't match it ({why}), so both are kept"
+        )),
         Err(Removal::Mismatch(why)) => {
             discard(entry, info);
             Err(format!(
@@ -238,7 +244,8 @@ pub(super) fn resume_trash(
         // Interrupted before the trash name was reserved: start it again.
         return trash_to_home(&item.source, reporter, cancellable, step);
     };
-    if fs::symlink_metadata(entry).is_err() {
+    let fresh = fs::symlink_metadata(entry).is_err();
+    if fresh {
         if fs::symlink_metadata(&item.source).is_err() {
             // The original was removed, so the copy was complete: only its
             // move into `Trash/files` didn't reach the disk.
@@ -269,7 +276,7 @@ pub(super) fn resume_trash(
         return Ok(entry.clone());
     }
     step(TrashStep::Removing);
-    finish_removal(&item.source, entry, info)
+    finish_removal(&item.source, entry, info, fresh)
 }
 
 /// Clean Up after an interrupted delete (P2bn): remove Gimbal's own partial
@@ -382,8 +389,9 @@ pub(super) enum Removal {
 }
 
 /// Remove `src` after a copy to `dst`, only when every entry of `src` is in
-/// `dst` with the same kind, regular files with the same size and symlinks
-/// with the same target. This is the one place outside the Trash page's
+/// `dst` with the same kind, regular files with the same size and time (or,
+/// when the times differ, the same contents) and symlinks with the same
+/// target. This is the one place outside the Trash page's
 /// commands, and Delete Permanently after the no-room question, where a
 /// user's file is removed: a move's originals, a trashed item's original
 /// after its copy into the home trash, and a trash entry after its copy back.
@@ -428,6 +436,18 @@ pub(super) fn same_tree(src: &Path, dst: &Path) -> Result<(), String> {
                 shown(),
                 copy.len(),
                 source.len()
+            ));
+        }
+        // A copy carries the original's time (`durable`). Another time means
+        // one of the two was written to since, or a filesystem that keeps no
+        // times: only the contents can tell.
+        if !durable::same_time(&source, &copy)
+            && !durable::same_content(src, dst)
+                .map_err(|error| format!("{} can't be compared: {error}", shown()))?
+        {
+            return Err(format!(
+                "{} no longer holds the same as the original",
+                shown()
             ));
         }
     } else if source.mode() & 0o170_000 != copy.mode() & 0o170_000 {
