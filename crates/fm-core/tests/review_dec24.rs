@@ -319,3 +319,56 @@ fn extract_never_replaces_the_folder_that_holds_the_archive() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// 3. A file saved at the end of a move between drives
+// ---------------------------------------------------------------------------
+
+/// One file saved into the folder at different moments around the end of a
+/// move between drives: it is always in one of the two places, and the job
+/// never says "moved" when it stayed behind. The unit test
+/// `a_removal_leaves_whatever_the_check_didnt_see` has the same without timing.
+#[test]
+fn a_file_saved_while_a_move_ends_is_never_lost() {
+    isolated("a_file_saved_while_a_move_ends_is_never_lost", |dirs| {
+        for step in 0..40u64 {
+            let source = dirs.near.join(format!("run-{step}/project"));
+            let target = dirs.far.join(format!("run-{step}"));
+            fs::create_dir_all(&target).unwrap();
+            for folder in 0..20 {
+                for file in 0..50 {
+                    write(&source.join(format!("d{folder:02}/f{file:02}.txt")), "x");
+                }
+            }
+            let (from, to) = (source.clone(), target.join("project"));
+            let writer = std::thread::spawn(move || {
+                // Every file has arrived when the last folder is full.
+                let full = |folder: usize| {
+                    fs::read_dir(to.join(format!("d{folder:02}")))
+                        .is_ok_and(|entries| entries.count() == 50)
+                };
+                while !(0..20).all(full) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250 * step));
+                let name = "d05/thesis.txt";
+                fs::write(from.join(name), "an hour of work")
+                    .is_ok()
+                    .then_some(name)
+            });
+            let report = run(
+                &mut FileOperations::new(),
+                &mv(vec![source.clone()], &target),
+                Decision::Cancel,
+            );
+            if let Some(name) = writer.join().unwrap() {
+                let (stayed, moved) = (source.join(name), target.join("project").join(name));
+                let found = if stayed.exists() { &stayed } else { &moved };
+                assert_eq!(read(found), "an hour of work", "saved at step {step}");
+                if stayed.exists() {
+                    assert!(!report.all_succeeded(), "{:?}", report.lines());
+                }
+            }
+        }
+    });
+}

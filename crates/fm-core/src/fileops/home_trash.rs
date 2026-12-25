@@ -13,6 +13,7 @@
 //! originals are removed after a checked copy, no longer trashed) and a
 //! restore or undo that copies an item back to another drive.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use gio::prelude::*;
 
 use super::durable::{self, flush};
-use super::journal::JobItem;
+use super::journal::{JobItem, SourceStamp};
 use super::{Reporter, copy_tree_with, log_event, trashinfo};
 use crate::admin::Scope;
 
@@ -391,17 +392,48 @@ pub(super) enum Removal {
 /// Remove `src` after a copy to `dst`, only when every entry of `src` is in
 /// `dst` with the same kind, regular files with the same size and time (or,
 /// when the times differ, the same contents) and symlinks with the same
-/// target. This is the one place outside the Trash page's
-/// commands, and Delete Permanently after the no-room question, where a
-/// user's file is removed: a move's originals, a trashed item's original
-/// after its copy into the home trash, and a trash entry after its copy back.
+/// target. Only what was compared goes: a file that another program saved or
+/// changed in the meantime stays where it is, and is named. This is the one
+/// place outside the Trash page's commands, and Delete Permanently after the
+/// no-room question, where a user's file is removed: a move's originals, a
+/// trashed item's original after its copy into the home trash, and a trash
+/// entry after its copy back.
 pub(super) fn remove_after_copy(src: &Path, dst: &Path) -> Result<(), Removal> {
-    same_tree(src, dst).map_err(Removal::Mismatch)?;
-    remove_tree(src).map_err(|error| Removal::Partial(error.to_string()))
+    let checked = compare(src, dst).map_err(Removal::Mismatch)?;
+    remove_checked(&checked).map_err(Removal::Partial)
 }
 
-/// Whether `dst` holds everything `src` does (see `remove_after_copy`).
-pub(super) fn same_tree(src: &Path, dst: &Path) -> Result<(), String> {
+/// One entry of an original that is in its copy too.
+#[derive(Debug)]
+pub(super) struct Checked {
+    path: PathBuf,
+    is_folder: bool,
+    /// Its device and inode, and its size and times, from before it was
+    /// compared.
+    id: (u64, u64),
+    stamp: SourceStamp,
+}
+
+impl Checked {
+    fn new(path: &Path, metadata: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            is_folder: metadata.is_dir(),
+            id: (metadata.dev(), metadata.ino()),
+            stamp: SourceStamp::of(metadata),
+        }
+    }
+}
+
+/// Every entry of `src`, contents before their folder, when `dst` holds all of
+/// them (see `remove_after_copy`); otherwise what differs.
+pub(super) fn compare(src: &Path, dst: &Path) -> Result<Vec<Checked>, String> {
+    let mut checked = Vec::new();
+    compare_entry(src, dst, &mut checked)?;
+    Ok(checked)
+}
+
+fn compare_entry(src: &Path, dst: &Path, checked: &mut Vec<Checked>) -> Result<(), String> {
     let shown = || dst.display().to_string();
     let source = fs::symlink_metadata(src)
         .map_err(|error| format!("{} can't be read: {error}", src.display()))?;
@@ -424,7 +456,7 @@ pub(super) fn same_tree(src: &Path, dst: &Path) -> Result<(), String> {
             let entry =
                 entry.map_err(|error| format!("{} can't be read: {error}", src.display()))?;
             let name = entry.file_name();
-            same_tree(&src.join(&name), &dst.join(&name))?;
+            compare_entry(&src.join(&name), &dst.join(&name), checked)?;
         }
     } else if kind.is_file() {
         if !copy_kind.is_file() || copy_kind.is_symlink() {
@@ -453,7 +485,97 @@ pub(super) fn same_tree(src: &Path, dst: &Path) -> Result<(), String> {
     } else if source.mode() & 0o170_000 != copy.mode() & 0o170_000 {
         return Err(format!("{} isn't the same kind of file", shown()));
     }
+    checked.push(Checked::new(src, &source));
     Ok(())
+}
+
+/// How many entries that stayed are named.
+const NAMED: usize = 3;
+
+/// Remove the entries `compare` found, and nothing else: a file only while
+/// it's still the one that was compared, a folder only once it's empty. What
+/// was already gone is fine. The error says what stayed, and why.
+fn remove_checked(checked: &[Checked]) -> Result<(), String> {
+    let mut kept: Vec<String> = Vec::new();
+    // Files with several names here: removing one name changes the others'
+    // `ctime`, which then no longer tells an edit.
+    let mut unlinked: HashSet<(u64, u64)> = HashSet::new();
+    for entry in checked {
+        let now = match fs::symlink_metadata(&entry.path) {
+            Ok(now) => now,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                kept.push(format!("{}: {error}", entry.path.display()));
+                continue;
+            }
+        };
+        let removed = if entry.is_folder && now.is_dir() {
+            match fs::remove_dir(&entry.path) {
+                Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {
+                    kept.extend(new_entries(entry, checked));
+                    if kept.is_empty() {
+                        kept.push(format!("{} isn't empty", entry.path.display()));
+                    }
+                    continue;
+                }
+                other => other,
+            }
+        } else {
+            let mut stamp = SourceStamp::of(&now);
+            if unlinked.contains(&entry.id) {
+                stamp.ctime = entry.stamp.ctime;
+            }
+            if (now.dev(), now.ino()) != entry.id || stamp != entry.stamp {
+                kept.push(format!(
+                    "{} changed after it was copied, so it was kept",
+                    entry.path.display()
+                ));
+                continue;
+            }
+            if now.nlink() > 1 {
+                unlinked.insert(entry.id);
+            }
+            fs::remove_file(&entry.path)
+        };
+        if let Err(error) = removed {
+            kept.push(format!("{}: {error}", entry.path.display()));
+        }
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let more = kept.len().saturating_sub(NAMED);
+    kept.truncate(NAMED);
+    let mut why = kept.join("; ");
+    if more > 0 {
+        why.push_str(&format!(" (and {more} more)"));
+    }
+    Err(why)
+}
+
+/// What is in a compared folder that wasn't when it was compared, in words.
+/// Empty when only entries that stayed for their own reason are left in it.
+fn new_entries(folder: &Checked, checked: &[Checked]) -> Vec<String> {
+    let known: HashSet<&Path> = checked
+        .iter()
+        .filter(|entry| entry.path.parent() == Some(&folder.path))
+        .map(|entry| entry.path.as_path())
+        .collect();
+    fs::read_dir(&folder.path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| !known.contains(path.as_path()))
+                .map(|path| {
+                    format!(
+                        "{} was saved after the rest was copied, so it was kept",
+                        path.display()
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Remove a file, a symlink (never what it points to) or a folder tree.
@@ -557,6 +679,60 @@ mod tests {
             }
             assert!(src.join("sub/b.bin").is_file(), "{word}: the source stays");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another program works in the folder between the check and the removal.
+    #[test]
+    fn a_removal_leaves_whatever_the_check_didnt_see() {
+        let dir = scratch("saved-meanwhile");
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        for root in [&src, &dst] {
+            fs::create_dir_all(root.join("sub/deep")).unwrap();
+            for name in ["a.txt", "edited.txt", "sub/b.txt", "sub/deep/c.txt"] {
+                fs::write(root.join(name), b"same").unwrap();
+            }
+        }
+        // Two names of one file, both of which must go.
+        fs::hard_link(src.join("a.txt"), src.join("sub/a-again.txt")).unwrap();
+        fs::write(dst.join("sub/a-again.txt"), b"same").unwrap();
+
+        let checked = compare(&src, &dst).unwrap();
+        fs::write(src.join("sub/deep/thesis.txt"), b"an hour of work").unwrap();
+        fs::write(src.join("edited.txt"), b"mine").unwrap();
+        let why = remove_checked(&checked).unwrap_err();
+        assert!(why.contains("sub/deep/thesis.txt was saved after"), "{why}");
+        assert!(why.contains("edited.txt changed after"), "{why}");
+        assert!(!why.contains("more"), "each named once: {why}");
+
+        assert_eq!(
+            fs::read(src.join("sub/deep/thesis.txt")).unwrap(),
+            b"an hour of work"
+        );
+        assert_eq!(fs::read(src.join("edited.txt")).unwrap(), b"mine");
+        for gone in ["a.txt", "sub/a-again.txt", "sub/b.txt", "sub/deep/c.txt"] {
+            assert!(!src.join(gone).exists(), "{gone}");
+        }
+
+        // A file swapped for another with the same size and time stays.
+        fs::remove_dir_all(&src).unwrap();
+        fs::remove_dir_all(&dst).unwrap();
+        for root in [&src, &dst] {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("a.txt"), b"same").unwrap();
+        }
+        let checked = compare(&src, &dst).unwrap();
+        let time = fs::metadata(src.join("a.txt")).unwrap().modified().unwrap();
+        fs::write(dir.join("other"), b"mine").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(dir.join("other"))
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        fs::rename(dir.join("other"), src.join("a.txt")).unwrap();
+        assert!(remove_checked(&checked).is_err());
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"mine");
         fs::remove_dir_all(&dir).unwrap();
     }
 

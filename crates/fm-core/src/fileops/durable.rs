@@ -242,7 +242,7 @@ fn finish_part(
     // The original was written to while it was being read, so the copy may mix
     // two versions. It keeps the time of the version it was begun from: a
     // move then compares the contents before it removes anything
-    // (`home_trash::same_tree`).
+    // (`home_trash::compare`).
     let now = fs::metadata(src).map(|metadata| SourceStamp::of(&metadata));
     if !now.is_ok_and(|now| (now.size, now.mtime) == (stamp.size, stamp.mtime)) {
         super::log_event(&format!("copy: {} changed meanwhile", src.display()));
@@ -529,7 +529,7 @@ mod tests {
         copy_file(&src, &dst, &mut reporter, None, false).unwrap();
         let facts = |path: &Path| fs::metadata(path).unwrap();
         assert!(!same_time(&facts(&src), &facts(&dst)));
-        assert!(super::super::home_trash::same_tree(&src, &dst).is_err());
+        assert!(super::super::home_trash::compare(&src, &dst).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
