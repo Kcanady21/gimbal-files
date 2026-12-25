@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gio::prelude::*;
 
 use fm_core::admin::Scope;
-use fm_core::fileops::journal::{self, JobItem, JobKind, JobRecord};
+use fm_core::fileops::journal::{self, ItemState, JobItem, JobKind, JobRecord};
 use fm_core::fileops::{
     Conflict, Decision, Decisions, FileOperations, ItemOutcome, Plan, Report, Request,
 };
@@ -1397,6 +1397,141 @@ fn a_job_stopped_by_closing_the_window_is_resumed_next_time() {
                 }
             }
             assert_eq!(sources[0].exists(), job == "copy");
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Round 1 of the check (`REVIEW-DEC24-fixes-r1.md`)
+// ---------------------------------------------------------------------------
+
+/// Every file and folder under `folder`, folders with a `/`.
+fn everything_in(folder: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for name in names(folder) {
+        let path = folder.join(&name);
+        if fs::symlink_metadata(&path).unwrap().is_dir() {
+            found.push(format!("{name}/"));
+            found.extend(
+                everything_in(&path)
+                    .iter()
+                    .map(|inside| format!("{name}/{inside}")),
+            );
+        } else {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// The record of a job that was killed with all of `sources` recorded as being
+/// copied to `to`.
+fn killed_job(dirs: &Dirs, kind: JobKind, sources: &[PathBuf], to: &Path) -> PathBuf {
+    let items = sources
+        .iter()
+        .map(|source| {
+            let target = to.join(source.file_name().unwrap());
+            let mut item = JobItem::new(source.clone(), Some(target));
+            item.state = ItemState::Copying;
+            item
+        })
+        .collect();
+    let mut record = JobRecord::new(kind, Some(to.to_path_buf()), items);
+    record.id = "1-1-0".into();
+    fs::create_dir_all(dirs.jobs()).unwrap();
+    let journal = dirs.jobs().join("1-1-0.toml");
+    fs::write(&journal, record.to_toml()).unwrap();
+    journal
+}
+
+/// r1, 1: a whole copy that was waiting for its group is still recorded as
+/// being copied. Git doesn't open a repository without its empty folders.
+#[test]
+fn clean_up_leaves_a_finished_copy_as_it_is() {
+    isolated("clean_up_leaves_a_finished_copy_as_it_is", |dirs| {
+        for kind in [JobKind::Copy, JobKind::Move] {
+            let (from, to) = (dirs.far.join("from"), dirs.near.join("to"));
+            for folder in [&from, &to] {
+                let _ = fs::remove_dir_all(folder);
+                for empty in [".git/refs/heads", ".git/refs/tags", "logs"] {
+                    fs::create_dir_all(folder.join("whole").join(empty)).unwrap();
+                }
+                write(&folder.join("whole/.git/HEAD"), "ref: refs/heads/main\n");
+                // Not one of Gimbal's: the original has it too.
+                write(&folder.join("whole/.mine.gimbal-part"), "mine");
+                fs::create_dir_all(folder.join("begun/empty")).unwrap();
+                write(&folder.join("begun/arrived.txt"), "arrived");
+                fs::create_dir_all(folder.join("begun/next/inner")).unwrap();
+            }
+            write(&from.join("begun/next/inner/file.txt"), "not yet");
+            write(&from.join("begun/big.bin"), "big");
+            write(&to.join("begun/.big.bin.gimbal-part"), "b");
+            write(&from.join("later.txt"), "later");
+            let sources = ["whole", "begun", "later.txt"].map(|name| from.join(name));
+            let before = everything_in(&from);
+            let journal = killed_job(dirs, kind, &sources, &to);
+
+            succeed(
+                &mut FileOperations::new().with_journal_dir(dirs.jobs()),
+                &Request::CleanUpJob { journal },
+            );
+            assert_eq!(everything_in(&from), before);
+            assert_eq!(
+                everything_in(&to.join("whole")),
+                everything_in(&from.join("whole"))
+            );
+            assert_eq!(
+                everything_in(&to.join("begun")),
+                ["arrived.txt", "empty/"],
+                "{kind:?}"
+            );
+            assert_eq!(names(&to), ["begun", "whole"]);
+            assert!(names(&dirs.jobs()).is_empty());
+        }
+    });
+}
+
+/// r1, 1: the item being copied can't be interrupted for the ones that are
+/// finished, so they're settled before one that takes a while.
+#[test]
+fn a_finished_item_never_waits_for_a_big_one() {
+    isolated("a_finished_item_never_waits_for_a_big_one", |dirs| {
+        for (job, many_files) in [("move", false), ("move", true), ("trash", false)] {
+            let from = dirs.far.join(format!("{job}-{many_files}"));
+            let to = dirs.near.join(format!("{job}-{many_files}"));
+            fs::create_dir(&to).unwrap();
+            let (small, big) = (from.join("a.txt"), from.join("b"));
+            write(&small, "small");
+            if many_files {
+                fs::create_dir(&big).unwrap();
+                for n in 0..1100 {
+                    fs::write(big.join(format!("{n}")), "tiny").unwrap();
+                }
+            } else {
+                fs::write(&big, vec![7; 80 * MIB as usize]).unwrap();
+            }
+            let request = many_request(job, vec![small.clone(), big], &to);
+            let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+            let plan = operations.plan(&request);
+            let mut waited = 0;
+            let mut looked = 0;
+            let report = operations
+                .execute(
+                    &plan,
+                    &Decisions::from_plan(&plan),
+                    &gio::Cancellable::new(),
+                    |progress| {
+                        // Part of the second one has arrived.
+                        if progress.bytes_done > 5 && progress.items_done == 1 {
+                            looked += 1;
+                            waited += usize::from(small.exists());
+                        }
+                    },
+                )
+                .unwrap();
+            assert!(report.all_succeeded(), "{:?}", report.lines());
+            assert!(looked > 1, "{job}: {looked}");
+            assert_eq!(waited, 0, "{job}, of {looked}");
         }
     });
 }

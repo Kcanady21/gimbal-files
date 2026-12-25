@@ -4,9 +4,9 @@
 //! Files picked one by one each cost two journal writes (about 17 ms) and a
 //! `sync --file-system` (about 6 ms), so 500 small files took 12 seconds. Now
 //! the job goes on copying while the finished copies wait in a [`Batch`], which
-//! is settled every [`BATCH_ITEMS`] items or [`BATCH_TIME`]: one flush for all
-//! of them, one journal write, and only then are the originals removed. The
-//! rules of P2bn stay:
+//! is settled every [`BATCH_ITEMS`] items or [`BATCH_TIME`], and before an item
+//! that will take a while: one flush for all of them, one journal write, and
+//! only then are the originals removed. The rules of P2bn stay:
 //!
 //! - an item is `Copying` in the journal before anything is written at its
 //!   target ([`Track::begin`] writes that ahead for the items that follow);
@@ -26,14 +26,22 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::home_trash::{self, Reserved, Route};
 use super::journal::{ItemState, JobKind, Journal};
-use super::{CopyStop, ItemOutcome, RecordBuilder, Report, Trashed, durable, log_event};
+use super::{CopyStop, ItemOutcome, RecordBuilder, Report, Trashed, TreeSize, durable, log_event};
 use crate::admin::Scope;
 
 /// The most items that wait for one flush, and that the journal is told about
 /// ahead.
 const BATCH_ITEMS: usize = 256;
-/// The longest a finished copy waits.
+/// How long finished copies wait before the next item is begun. The item being
+/// copied is never interrupted for them, so none of [`BIG_ITEM`] or more is
+/// begun while any wait.
 const BATCH_TIME: Duration = Duration::from_secs(1);
+/// An item with this many bytes takes a while: from a tenth of a second on a
+/// quick drive to a few seconds on a slow stick.
+const BIG_ITEM: u64 = 64 << 20;
+/// What a file or folder costs besides its contents, in the time of that many
+/// bytes, so a folder of a thousand tiny files takes a while too.
+const ENTRY_COST: u64 = 64 << 10;
 
 /// An operations job's journal, or nothing when journals are off. Every call
 /// is a no-op without one (P2bn).
@@ -195,14 +203,17 @@ impl Batch {
         self.since.get_or_insert_with(Instant::now);
     }
 
-    /// Settle the batch once it's large or old enough.
+    /// Settle the batch once it's large or old enough, or when the `next` item
+    /// would keep it waiting.
     pub(super) fn settle_if_due(
         &mut self,
+        next: TreeSize,
         track: &mut Track,
         report: &mut Report,
         builder: &mut RecordBuilder,
     ) {
         if self.waiting.len() >= BATCH_ITEMS
+            || next.bytes + next.entries * ENTRY_COST >= BIG_ITEM
             || self
                 .since
                 .is_some_and(|since| since.elapsed() >= BATCH_TIME)

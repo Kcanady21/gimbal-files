@@ -2034,18 +2034,18 @@ impl FileOperations {
         // ended when the job ends.
         let mut admin_session: Option<admin_helper::Session> = None;
         let copy_helper = matches!(plan.request(), Request::Copy { helper: true, .. });
+        // The helper reads what the user can't and reports its own total;
+        // sizing the sources as the user first would count them short.
+        let sizes = match copy_helper {
+            true => Vec::new(),
+            false => plan_sizes(plan),
+        };
         let mut reporter = Reporter {
             progress: &mut progress,
             items_total: plan.steps.len(),
             items_done: 0,
             bytes_done: 0,
-            // The helper reads what the user can't and reports its own total;
-            // sizing the sources as the user first would count them short.
-            bytes_total: if copy_helper {
-                None
-            } else {
-                plan_bytes_total(plan)
-            },
+            bytes_total: total_bytes(&sizes),
             no_space: false,
             counted: None,
             partial_note: None,
@@ -2070,7 +2070,8 @@ impl FileOperations {
         let mut reserved = BTreeMap::new();
 
         for (index, step) in plan.steps.iter().enumerate() {
-            batch.settle_if_due(&mut track, &mut report, &mut builder);
+            let next = sizes.get(index).copied().unwrap_or_default();
+            batch.settle_if_due(next, &mut track, &mut report, &mut builder);
             if cancellable.is_cancelled() {
                 report.cancelled = true;
                 report.items.push(cancelled_result(step));
@@ -3293,17 +3294,19 @@ impl FileOperations {
         // A resumed job has no undo.
         let mut builder = RecordBuilder::default();
         log_event(&format!("resuming {}", path.display()));
-        let total: u64 = items
+        let sizes: Vec<TreeSize> = items
             .iter()
-            .filter(|item| item.state.unfinished())
-            .map(|item| tree_size(&item.source))
-            .sum();
+            .map(|item| match item.state.unfinished() {
+                true => tree_size(&item.source),
+                false => TreeSize::default(),
+            })
+            .collect();
         let mut reporter = Reporter {
             progress: &mut progress,
             items_total: plan.steps.len(),
             items_done: 0,
             bytes_done: 0,
-            bytes_total: (total > 0).then_some(total),
+            bytes_total: total_bytes(&sizes),
             no_space: false,
             counted: None,
             partial_note: Some(partial_note),
@@ -3316,7 +3319,7 @@ impl FileOperations {
             let Some(step) = steps.next() else {
                 break;
             };
-            batch.settle_if_due(&mut track, &mut report, &mut builder);
+            batch.settle_if_due(sizes[index], &mut track, &mut report, &mut builder);
             if cancellable.is_cancelled() {
                 // The name in the Trash that was reserved for it goes back.
                 if kind == journal::JobKind::Trash
@@ -3446,7 +3449,7 @@ impl FileOperations {
             items_total: plan.steps.len(),
             items_done: 0,
             bytes_done: 0,
-            bytes_total: plan_bytes_total(plan),
+            bytes_total: total_bytes(&plan_sizes(plan)),
             no_space: false,
             counted: None,
             partial_note: None,
@@ -3728,7 +3731,7 @@ fn plan_trash(paths: &[PathBuf], scope: Scope) -> Plan {
     if !copied.is_empty()
         && let Some((free, size)) = filesystem_room(&home_trash::home_trash())
     {
-        let needed: u64 = copied.iter().map(|path| tree_size(path)).sum();
+        let needed: u64 = copied.iter().map(|path| tree_size(path).bytes).sum();
         let fits = trash_fits(needed, free, size);
         log_event(&format!(
             "trash: room check: {} item(s) from other drives need {needed} bytes, {free} free on the main drive{}",
@@ -4368,7 +4371,7 @@ fn execute_clean_up(path: &Path, plan: &Plan) -> Report {
                 journal::JobKind::Trash => home_trash::clean_up_trash(item),
                 journal::JobKind::Copy | journal::JobKind::Move => {
                     if let Some(target) = &item.target {
-                        remove_partials(target);
+                        remove_partials(&item.source, target);
                     }
                 }
             }
@@ -4388,10 +4391,11 @@ fn execute_clean_up(path: &Path, plan: &Plan) -> Report {
 }
 
 /// Remove Gimbal's partial files under `target` (or beside it, for a file),
-/// then the folders under it that are left empty, deepest first. Only a
-/// target the stopped job was writing reaches here, so its empty folders
-/// are the job's own.
-fn remove_partials(target: &Path) {
+/// then the folders under it that nothing had arrived in yet, deepest first:
+/// they're empty and the originals in `source` aren't. A copy that is whole
+/// is recorded as unfinished too until its group is settled (`batch`), and
+/// stays exactly as it is, with its empty folders.
+fn remove_partials(source: &Path, target: &Path) {
     let part = durable::part_path(target);
     let _ = fs::remove_file(&part);
     let Ok(metadata) = fs::symlink_metadata(target) else {
@@ -4400,23 +4404,30 @@ fn remove_partials(target: &Path) {
     if !metadata.is_dir() {
         return;
     }
-    fn walk(folder: &Path) {
+    fn walk(original: &Path, folder: &Path) {
         let Ok(entries) = fs::read_dir(folder) else {
             return;
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            let from = original.join(entry.file_name());
             let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
             if is_dir {
-                walk(&path);
-            } else if durable::is_part_name(&entry.file_name()) {
+                walk(&from, &path);
+            } else if durable::is_part_name(&entry.file_name())
+                // The original has a file of that name: this is its copy.
+                && fs::symlink_metadata(&from).is_err()
+            {
                 let _ = fs::remove_file(&path);
             }
         }
-        // Only an empty folder goes; anything else stays.
-        let _ = fs::remove_dir(folder);
+        // `remove_dir` only removes an empty folder. One whose original is
+        // empty as well, or can't be read, stays.
+        if fs::read_dir(original).is_ok_and(|mut entries| entries.next().is_some()) {
+            let _ = fs::remove_dir(folder);
+        }
     }
-    walk(target);
+    walk(source, target);
 }
 
 fn plan_delete_permanent(paths: &[PathBuf], scope: Scope, helper: bool) -> Plan {
@@ -5645,52 +5656,63 @@ impl Reporter<'_> {
     }
 }
 
-fn plan_bytes_total(plan: &Plan) -> Option<u64> {
-    if !plan
-        .steps
-        .iter()
-        .any(|step| matches!(step.action, Action::Copy | Action::Move))
-    {
-        // A delete that copies items from other drives into the Trash on
-        // the main drive shows their bytes (P2bm).
-        if !matches!(plan.request, Request::Trash { .. }) {
-            return None;
-        }
-        let total: u64 = plan
-            .steps
-            .iter()
-            .filter(|step| step.conflict.is_none())
-            .filter_map(|step| step.source.as_deref())
-            .filter(|path| home_trash::route(path, plan.scope) == home_trash::Route::Home)
-            .map(tree_size)
-            .sum();
-        return (total > 0).then_some(total);
-    }
+/// How much there is to an item, with everything in it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TreeSize {
+    bytes: u64,
+    entries: u64,
+}
 
-    let total: u64 = plan
+/// What each step of `plan` copies, in the plan's order.
+fn plan_sizes(plan: &Plan) -> Vec<TreeSize> {
+    let copies = plan
         .steps
         .iter()
-        .filter_map(|step| step.source.as_deref())
-        .map(tree_size)
-        .sum();
+        .any(|step| matches!(step.action, Action::Copy | Action::Move));
+    // A delete that copies items from other drives into the Trash on
+    // the main drive shows their bytes (P2bm).
+    let trashes = !copies && matches!(plan.request, Request::Trash { .. });
+    plan.steps
+        .iter()
+        .map(|step| {
+            let Some(source) = step.source.as_deref() else {
+                return TreeSize::default();
+            };
+            let copied = copies
+                || trashes
+                    && step.conflict.is_none()
+                    && home_trash::route(source, plan.scope) == home_trash::Route::Home;
+            match copied {
+                true => tree_size(source),
+                false => TreeSize::default(),
+            }
+        })
+        .collect()
+}
+
+/// The bytes of all of `sizes`, or `None` when nothing is copied.
+fn total_bytes(sizes: &[TreeSize]) -> Option<u64> {
+    let total: u64 = sizes.iter().map(|size| size.bytes).sum();
     (total > 0).then_some(total)
 }
 
-fn tree_size(path: &Path) -> u64 {
+fn tree_size(path: &Path) -> TreeSize {
+    let mut size = TreeSize {
+        bytes: 0,
+        entries: 1,
+    };
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            fs::read_dir(path)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .map(|entry| tree_size(&entry.path()))
-                        .sum()
-                })
-                .unwrap_or(0)
+        Ok(metadata) if metadata.is_dir() => {
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                let inside = tree_size(&entry.path());
+                size.bytes += inside.bytes;
+                size.entries += inside.entries;
+            }
         }
-        Ok(metadata) => metadata.len(),
-        Err(_) => 0,
+        Ok(metadata) => size.bytes = metadata.len(),
+        Err(_) => {}
     }
+    size
 }
 
 /// Why a copy ended without everything in place.

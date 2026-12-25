@@ -102,7 +102,7 @@ pub fn space_short(plan: &Plan, decisions: &Decisions) -> Option<SpaceShort> {
     let (needed, replaced_stays) = needed_bytes(
         plan,
         decisions,
-        &tree_size,
+        &|path| tree_size(path).bytes,
         &|source, folder| fs::symlink_metadata(source).ok().map(|m| m.dev()) == device(folder),
         &|target| device(target) == device(&home_trash),
     );

@@ -4136,7 +4136,7 @@ fn child_one_trash() {
     let plan = operations.plan(&request);
     assert_eq!(plan.trash_room(), None);
     assert_eq!(
-        plan_bytes_total(&plan),
+        total_bytes(&plan_sizes(&plan)),
         Some(70_010),
         "two files and a link"
     );
