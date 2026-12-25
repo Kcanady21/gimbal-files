@@ -44,8 +44,12 @@ pushed, not released.** The brief is `../gimbal-files-prompts/review-dec24/REVIE
 
 - A target is `Copying` in the journal on disk before anything is written there. One write covers the
   next 256 items, and only those whose target was free and has no question to it.
-- Finished copies wait at most 1 second or 256 items. Then: one flush, one journal write that says
-  `Removing`, and only then are the originals compared and removed.
+- Finished copies wait until there are 256, or until the next item is begun and either a second has
+  passed or that item is big: 64 MiB, or about a thousand files. Then: one flush, one journal write that
+  says `Removing`, and only then are the originals compared and removed. The item being copied is never
+  interrupted for them, so they can wait as long as one item below that size takes: a second or two on a
+  slow stick. (Until round 1 this said "at most 1 second", which wasn't so: a finished copy waited for
+  the whole next item, whatever its size.)
 - A record can be a little behind. Resume compares a copy that still says `Copying` with its original,
   and an item whose source is gone and whose target is there is done.
 - A move or delete that is only a rename writes no journal, so if the app is killed in the middle of
@@ -71,12 +75,15 @@ The administrator helper on 100,000 files, release builds (14): Make Mine 0.19 s
 
 - **[observed]** `scripts/check.sh` in the skill's build shell: "all checks passed", 1,544 tests
   (1,498 before), `headless.sh: private Broadway`, no `gtk4-broadwayd` left.
-- **[observed]** Each fix's tests fail on `924e607`, in a scratch copy: `tests/review_dec24.rs` whole,
-  and the tests inside modules one by one. For 9, whose test needs a seam that isn't there, the
+- **[observed]** Each fix's tests fail on `924e607`, in a scratch copy: 24 of the 26 in
+  `tests/review_dec24.rs`, and the tests inside modules one by one. The other two pass there and guard
+  what already worked: `files_with_any_name_can_be_copied_moved_renamed_and_deleted` and
+  `a_cancel_among_many_items_leaves_each_moved_or_untouched`. For 9, whose test needs a seam that isn't there, the
   review's probe did it (an `LD_PRELOAD` library that makes `link` fail).
 - **[observed]** 18 runs of a job of 600 small files killed at a random moment (copy, move and delete,
   while copying and while removing), then resumed: nothing lost, and no original gone that the journal
-  on disk didn't say was being removed.
+  on disk didn't say was being removed. (These runs looked for hidden files only in the Trash. The check
+  found one left after a copy or a move now and then: round 1, 2.)
 - **[observed]** A 2 MB drive (a tmpfs in a private namespace): a copy and a move of 8 MB stop at once,
   every original stays, and what arrived is in Undo.
 - **[observed]** Live, the release build in the brief's private setup (own home, bus and headless
@@ -133,3 +140,64 @@ downloaded. fm-core has no `unsafe`, and the standard library has no safe call f
 - **[read]** Undo of a copy from an administrator location to the user's own folder trashes the copy
   through `admin://`, which has no trash.
 - **[read]** GNU sparse files in a tar are still left out as special files.
+
+## Round 1 of the check (Dec 24, evening)
+
+The reviewing session found that all 19 hold, and five smaller problems
+(`../gimbal-files-prompts/review-dec24/REVIEW-DEC24-fixes-r1.md`). Kyle: "Fix them first". One local
+commit each, **not pushed, not released**.
+
+| # | Commit | Was | Now |
+| --- | --- | --- | --- |
+| r1 1 | `cfed34b` | Clean Up took a finished copy that was waiting for its group for half-done, and removed its empty folders: a copied git repository no longer opened | An empty folder goes only when its original isn't empty, a hidden name only when the original has no such file. The group is settled before a big item, so "N of M items finished" is right |
+| r1 2 | `47f153a` | A job killed between giving a file its final name and removing the hidden one left both for good | The hidden name goes whenever the resume finds the file under its final name |
+| r1 3 | `e23e6df` | A key that did nothing replaced "1 failed" for good, with its details | The other message has its four seconds, then the failure line is back |
+| r1 4 | `36100aa` | Stop and Close threw away the partial copy of the file it was on | It stays with its note when 8 MiB or more were written, and the resume continues it |
+| r1 5 | `aa03bcf` | After a quit that was called off, every later cancel kept its journal | Only the job that was running is kept. The next one that starts takes the mark back |
+
+### Checked
+
+- **[observed]** `scripts/check.sh` three times in a row on `aa03bcf`: "all checks passed", 1,549 tests,
+  `headless.sh: private Broadway`, no `gtk4-broadwayd` left.
+- **[observed]** Each new test fails on `eb8d88e`, in a scratch copy. The test that kills jobs part way
+  counts hidden files after a copy and a move too: 14 of 24 runs failed on `eb8d88e`, none of 24 now
+  (four at a time).
+- **[observed]** The check's own probes: `p1_`, `p2_` and `p3_` (the small file's original is gone after
+  43 ms instead of after the whole job), `q1_`, `q2_` with the call the window makes now, and
+  `r1_killed_jobs.rs`: 36 jobs killed, then cleaned up or killed again and resumed, with nothing lost,
+  broken or hidden, and no journal or Trash name left.
+- **[observed]** Live, the release build in the private setup:
+  - **3:** "Copied 0 of 1: 1 failed", then Delete with nothing selected and a paste that couldn't be
+    read: each said why, and the failure line came back both times.
+  - **4:** Quit and Stop and Close 5.9 GB into a 19 GB file. The next launch's Resume logged "continuing
+    … from 5905580032 bytes", and the file is identical.
+  - **1:** the app killed during a big file after a git repository: "1 of 2 items finished". Clean Up
+    with the repository's record set back to `copying`: all its folders stay, git opens it, and the
+    partial file is gone.
+- Not tried live: Cancel in the unsaved-changes question (5). Its test runs the window's own Stop and
+  Close and then cancels a second job.
+
+### Decided along the way
+
+- **1:** Clean Up doesn't compare file contents. It only ever removes hidden names and empty folders, so
+  asking of each empty folder whether its original is empty is enough to leave a whole copy alone.
+- **2:** the hidden name goes too when the finished file and its original no longer match: the file is
+  reported as before, and the hidden one is of no use to anybody.
+- **3:** it's in the status line itself, not only for a refused key and a paste, so no message can wipe a
+  failure line any more. While the other message shows, a click still opens the failure's details.
+- **4:** the same for a delete from another drive, whose copy is made in `Trash/.gimbal-part`: that copy
+  and its reserved name stay when the app is closing. Before, its item started over.
+- **5:** window tests still never write journals, except this one, which names a scratch folder
+  (`GIMBAL_TEST_JOBS`, read only in test builds).
+
+### Found, not fixed
+
+- **[observed]** Two items with one name in one move between drives, the second answered Replace: the
+  first one's copy is trashed while it still waits for its group, so the first is reported as "the
+  original didn't match the copy, so both are kept". Nothing is lost (its original stays, and its copy is
+  in the Trash), but before the groups (11) it was simply moved. Settling the group before a Replace
+  would fix it (probe `q3_`).
+- **[read]** `folder/view.rs` writes "too large to drag" into the status line by itself, past the rule
+  of 3.
+- **[read]** A folder that holds both `a.txt` and somebody's own `.a.txt.gimbal-part`: copying `a.txt`
+  may remove the copy of the other. A move then keeps the originals.
