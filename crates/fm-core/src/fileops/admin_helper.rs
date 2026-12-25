@@ -189,15 +189,25 @@ fn helper_user() -> Option<HelperUser> {
     Some(HelperUser { uid, gid, home })
 }
 
-/// Why the helper won't delete or take over `path`, or `None`. The path must
-/// be absolute; the guard rails are checked with links resolved, as the
-/// window does.
-pub fn refusal(path: &Path, home: &Path, mount_roots: &[PathBuf]) -> Option<String> {
+/// The item the helper deletes or takes over when asked for `path`, or why it
+/// won't. The path must be absolute. The guard rails are checked with links
+/// resolved, as the window does, and the path that was checked is the one
+/// that's returned: the jobs in [`tree`] follow no link after this.
+pub fn item(path: &Path, home: &Path, mount_roots: &[PathBuf]) -> Result<PathBuf, String> {
     if !path.is_absolute() {
-        return Some(format!("{} isn't a full path.", path.display()));
+        return Err(format!("{} isn't a full path.", path.display()));
     }
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    access::admin_refusal(&resolved, home, mount_roots)
+    let item = tree::resolve_item(path)
+        .map_err(|error| format!("{} can't be found: {error}", path.display()))?;
+    // A link is judged by where it leads too, though only the link is changed.
+    let leads_to = std::fs::canonicalize(&item).unwrap_or_else(|_| item.clone());
+    match [&item, &leads_to]
+        .iter()
+        .find_map(|path| access::admin_refusal(path, home, mount_roots))
+    {
+        Some(refusal) => Err(refusal),
+        None => Ok(item),
+    }
 }
 
 /// Where the helper copies to when asked for `target`, or why it won't: a new
@@ -274,13 +284,13 @@ pub fn session_main(input: impl Read + Send + 'static, out: &mut dyn Write) -> u
     while let Ok(line) = orders.recv() {
         let order = match Order::parse(&line) {
             None => Err("Gimbal sent an order the helper doesn't know.".to_string()),
-            Some(order @ (Order::Delete(_) | Order::Own(_))) => {
-                let (Order::Delete(path) | Order::Own(path) | Order::Copy(_, path)) = &order;
-                refusal(path, &user.home, &roots).map_or(Ok(order), Err)
-            }
-            Some(Order::Copy(from, to)) => {
-                copy_target(&to, user.uid).map(|to| Order::Copy(from, to))
-            }
+            Some(Order::Delete(path)) => item(&path, &user.home, &roots).map(Order::Delete),
+            Some(Order::Own(path)) => item(&path, &user.home, &roots).map(Order::Own),
+            Some(Order::Copy(from, to)) => copy_target(&to, user.uid).and_then(|to| {
+                tree::resolve_item(&from)
+                    .map(|from| Order::Copy(from, to))
+                    .map_err(|error| format!("{} can't be found: {error}", from.display()))
+            }),
         };
         let order = match order {
             Ok(order) => order,
@@ -611,19 +621,24 @@ mod tests {
             "/home",
             "/mnt/WD-Blue-SSD",
         ] {
-            assert!(
-                refusal(Path::new(refused), home, &roots).is_some(),
-                "{refused}"
-            );
+            assert!(item(Path::new(refused), home, &roots).is_err(), "{refused}");
         }
-        assert_eq!(
-            refusal(
-                Path::new("/mnt/WD-Blue-SSD/01.) Cosmic OS Backup"),
-                home,
-                &roots
-            ),
-            None
-        );
+
+        // What was checked is what's returned, with the links on the way
+        // resolved; a link itself stays the item, judged by where it leads.
+        let dir = scratch("item");
+        let real = std::fs::canonicalize(&dir).unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("here")).unwrap();
+        std::os::unix::fs::symlink("/etc", dir.join("etc")).unwrap();
+        for path in ["folder", "here/folder", "here"] {
+            let wanted = real.join(path.trim_start_matches("here/"));
+            assert_eq!(item(&dir.join(path), home, &roots), Ok(wanted));
+        }
+        for path in ["etc", "etc/hostname", "here/etc/hostname"] {
+            assert!(item(&dir.join(path), home, &roots).is_err(), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

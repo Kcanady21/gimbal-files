@@ -5803,8 +5803,9 @@ fn delete_tree_reporting(
 ) -> Result<(), String> {
     let base_done = reporter.bytes_done;
     let base_total = reporter.bytes_total.unwrap_or(0);
+    let path = tree::resolve_item(path).map_err(|error| error.to_string())?;
     let outcome = tree::delete_tree(
-        path,
+        &path,
         tree::worker_threads(),
         true,
         &|| cancellable.is_cancelled(),

@@ -8,16 +8,31 @@
 //! is removed, never followed, and with `one_drive` nothing on another drive
 //! (a mount inside the folder) is entered or removed.
 //!
+//! The administrator helper runs these as root in folders the user can change
+//! at any moment. So each job holds the item open and reaches everything in it
+//! from there ([`Top`]), never through a link: with a folder swapped for a
+//! link between the listing and the work, the work fails there instead of
+//! happening somewhere else.
+//!
 //! Copies and moves stay one file at a time: they are limited by the drive,
 //! not the processor, and several writers on one drive slow a hard disk or
 //! SATA SSD down and would break the per-file resume journal (P2bn).
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, ResolveFlags, Stat, Uid, chownat, fstat,
+    mkdirat, openat, openat2, readlinkat, statat, symlinkat, unlinkat,
+};
+use rustix::io::Errno;
 
 /// How often a running walk or delete reports.
 pub const REPORT_EVERY: Duration = Duration::from_millis(100);
@@ -85,9 +100,109 @@ struct Queue {
     busy: usize,
 }
 
-/// List `root` with `threads` threads. `found` counts entries as they are
-/// found, for a caller that reports while this runs. A root that isn't a
-/// folder (a file or a link) is the only entry. `None` when `stop` said so.
+/// `path` with every link resolved except the item itself: what the jobs here
+/// must be given. They never follow a link, so one that takes a folder's place
+/// afterwards stops them instead of leading them somewhere else.
+pub fn resolve_item(path: &Path) -> std::io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => Ok(fs::canonicalize(folder)?.join(name)),
+        _ => fs::canonicalize(path),
+    }
+}
+
+/// The item a job works on, held open. Everything in it is reached from here,
+/// through folders only: a folder that was swapped for a link since it was
+/// listed can't lead the job (which may run as root) out of the item.
+struct Top<'a> {
+    root: &'a Path,
+    /// The folder the item is in.
+    outside: OwnedFd,
+    /// The item itself, when it's a folder.
+    inside: Option<OwnedFd>,
+    drive: u64,
+    one_drive: bool,
+}
+
+const FOLDER: OFlags = OFlags::DIRECTORY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+/// Only a place to act from: it needs no permission to read the folder.
+const PLACE: OFlags = FOLDER.union(OFlags::PATH);
+
+impl<'a> Top<'a> {
+    /// Open `root`, whose path must be resolved ([`resolve_item`]).
+    fn open(root: &'a Path, one_drive: bool) -> std::io::Result<Self> {
+        let (Some(folder), Some(name)) = (root.parent(), root.file_name()) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let outside = open_beneath(CWD, folder, PLACE, ResolveFlags::NO_SYMLINKS)?;
+        let found = statat(&outside, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let inside = match FileType::from_raw_mode(found.st_mode) {
+            FileType::Directory => Some(openat(&outside, name, PLACE, Mode::empty())?),
+            _ => None,
+        };
+        let drive = match &inside {
+            Some(inside) => fstat(inside)?.st_dev,
+            None => found.st_dev,
+        };
+        Ok(Self {
+            root,
+            outside,
+            inside,
+            drive,
+            one_drive,
+        })
+    }
+
+    /// Open a folder of the item (or the item) by its full path.
+    fn folder(&self, path: &Path, flags: OFlags) -> std::io::Result<OwnedFd> {
+        let below = path
+            .strip_prefix(self.root)
+            .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        let inside = self
+            .inside
+            .as_ref()
+            .ok_or(std::io::ErrorKind::NotADirectory)?;
+        let mut resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+        if self.one_drive {
+            resolve |= ResolveFlags::NO_XDEV;
+        }
+        let below = match below.as_os_str().is_empty() {
+            true => Path::new("."),
+            false => below,
+        };
+        open_beneath(inside, below, flags, resolve)
+    }
+
+    /// The folder that holds the entry `path` of the item, or the item itself.
+    fn holder(&self, folder: &Path) -> std::io::Result<OwnedFd> {
+        if Some(folder) == self.root.parent() {
+            return self.outside.try_clone();
+        }
+        self.folder(folder, PLACE)
+    }
+}
+
+fn open_beneath(
+    from: impl AsFd,
+    path: &Path,
+    flags: OFlags,
+    resolve: ResolveFlags,
+) -> std::io::Result<OwnedFd> {
+    openat2(from, path, flags, Mode::empty(), resolve).map_err(|error| match error {
+        // It was a folder when it was listed: a link on the way there (LOOP),
+        // in its place (NOTDIR), or another drive (XDEV).
+        Errno::LOOP | Errno::NOTDIR | Errno::XDEV => {
+            std::io::Error::other("it was replaced meanwhile")
+        }
+        error => error.into(),
+    })
+}
+
+/// List `root` (a resolved path, [`resolve_item`]) with `threads` threads.
+/// `found` counts entries as they are found, for a caller that reports while
+/// this runs. A root that isn't a folder (a file or a link) is the only entry.
+/// `None` when `stop` said so.
 pub fn list_tree(
     root: &Path,
     threads: usize,
@@ -95,19 +210,30 @@ pub fn list_tree(
     stop: Stop<'_>,
     found: &AtomicU64,
 ) -> Option<Listing> {
+    match Top::open(root, one_drive) {
+        Ok(top) => list_top(&top, threads, stop, found),
+        Err(error) => {
+            let mut listing = Listing::default();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                listing
+                    .unreadable
+                    .push((root.to_path_buf(), plain_error(&error)));
+            }
+            Some(listing)
+        }
+    }
+}
+
+fn list_top(top: &Top<'_>, threads: usize, stop: Stop<'_>, found: &AtomicU64) -> Option<Listing> {
     let mut listing = Listing::default();
-    let Ok(meta) = fs::symlink_metadata(root) else {
-        return Some(listing);
-    };
     found.fetch_add(1, Ordering::Relaxed);
-    if !meta.is_dir() {
-        listing.files.push(root.to_path_buf());
+    if top.inside.is_none() {
+        listing.files.push(top.root.to_path_buf());
         return Some(listing);
     }
-    listing.folders.push((0, root.to_path_buf()));
-    let drive = meta.dev();
+    listing.folders.push((0, top.root.to_path_buf()));
     let queue = Mutex::new(Queue {
-        folders: vec![(0, root.to_path_buf())],
+        folders: vec![(0, top.root.to_path_buf())],
         busy: 0,
     });
     let wake = Condvar::new();
@@ -141,34 +267,10 @@ pub fn list_tree(
                             return part;
                         }
                         let mut found_here = Vec::new();
-                        match fs::read_dir(&folder) {
-                            Ok(children) => {
-                                for child in children {
-                                    let child = match child {
-                                        Ok(child) => child.path(),
-                                        Err(error) => {
-                                            part.unreadable
-                                                .push((folder.clone(), error.to_string()));
-                                            continue;
-                                        }
-                                    };
-                                    found.fetch_add(1, Ordering::Relaxed);
-                                    match fs::symlink_metadata(&child) {
-                                        Ok(meta) if meta.is_dir() => {
-                                            if one_drive && meta.dev() != drive {
-                                                part.other_drive.push(child);
-                                            } else {
-                                                part.folders.push((depth + 1, child.clone()));
-                                                found_here.push((depth + 1, child));
-                                            }
-                                        }
-                                        // A file, a link (never followed) or an
-                                        // entry gone since it was listed.
-                                        _ => part.files.push(child),
-                                    }
-                                }
-                            }
-                            Err(error) => part.unreadable.push((folder.clone(), error.to_string())),
+                        if let Err(error) =
+                            list_folder(top, depth, &folder, &mut part, &mut found_here, found)
+                        {
+                            part.unreadable.push((folder, plain_error(&error)));
                         }
                         let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
                         queue.folders.extend(found_here);
@@ -193,6 +295,45 @@ pub fn list_tree(
         listing.unreadable.extend(part.unreadable);
     }
     Some(listing)
+}
+
+/// Add what is in `folder` to `part`, and its folders to `inside` too.
+fn list_folder(
+    top: &Top<'_>,
+    depth: usize,
+    folder: &Path,
+    part: &mut Listing,
+    inside: &mut Vec<(usize, PathBuf)>,
+    found: &AtomicU64,
+) -> std::io::Result<()> {
+    let open = top.folder(folder, FOLDER)?;
+    for entry in Dir::read_from(&open)? {
+        let entry = entry?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name == "." || name == ".." {
+            continue;
+        }
+        found.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(name);
+        let is_folder = matches!(entry.file_type(), FileType::Directory | FileType::Unknown);
+        // A file, a link (never followed) or an entry gone since it was
+        // listed needs no closer look.
+        let metadata = is_folder
+            .then(|| statat(&open, name, AtFlags::SYMLINK_NOFOLLOW).ok())
+            .flatten()
+            .filter(|found| FileType::from_raw_mode(found.st_mode) == FileType::Directory);
+        match metadata {
+            Some(found) if top.one_drive && found.st_dev != top.drive => {
+                part.other_drive.push(path);
+            }
+            Some(_) => {
+                part.folders.push((depth + 1, path.clone()));
+                inside.push((depth + 1, path));
+            }
+            None => part.files.push(path),
+        }
+    }
+    Ok(())
 }
 
 /// Walk `root` on `threads` threads. `visit` sees each entry with its own
@@ -266,11 +407,170 @@ pub fn walk_parallel<A: Default + Send>(
     })
 }
 
-/// Delete `root` and everything in it with `threads` threads: files and links
-/// first, then folders deepest first. `progress` is called on this thread
-/// about every [`REPORT_EVERY`]. Nothing is retried; a failure is named and
-/// the rest goes on, so whatever can go does. `stop` is asked between
-/// entries; what is gone stays gone.
+/// Entries of one folder, a share of the work for one thread.
+struct Share<'a> {
+    folder: &'a Path,
+    names: Vec<&'a OsStr>,
+}
+
+/// The most entries of one folder a thread takes at a time.
+const SHARE: usize = 128;
+
+/// Split `entries` into shares, keeping their order. A listing has the entries
+/// of one folder together, so most of them need no folder opened.
+fn shares<'a>(entries: impl Iterator<Item = &'a Path>) -> Vec<Share<'a>> {
+    let mut shares: Vec<Share<'a>> = Vec::new();
+    for entry in entries {
+        let (Some(folder), Some(name)) = (entry.parent(), entry.file_name()) else {
+            continue;
+        };
+        match shares.last_mut() {
+            Some(share) if share.folder == folder && share.names.len() < SHARE => {
+                share.names.push(name);
+            }
+            _ => shares.push(Share {
+                folder,
+                names: vec![name],
+            }),
+        }
+    }
+    shares
+}
+
+/// One job over the entries of an item, on several threads.
+struct Work<'a> {
+    top: &'a Top<'a>,
+    threads: usize,
+    stop: Stop<'a>,
+    done: AtomicU64,
+    cancelled: AtomicBool,
+    failures: Failures,
+}
+
+/// What a job does to one entry: the open folder it's in, its name there, and
+/// its path for a message. `Err(None)` is a failure that needs no words.
+type Act<'a> = &'a (dyn Fn(&OwnedFd, &OsStr, &Path) -> Result<(), Option<String>> + Sync);
+
+impl<'a> Work<'a> {
+    fn new(top: &'a Top<'a>, threads: usize, stop: Stop<'a>, listing: &Listing) -> Self {
+        let failures = Failures::default();
+        failures.add_listing(listing);
+        Self {
+            top,
+            threads,
+            stop,
+            done: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            failures,
+        }
+    }
+
+    /// Do `act` to every entry. `tick` is called on this thread meanwhile.
+    fn run<'e>(
+        &self,
+        entries: impl Iterator<Item = &'e Path>,
+        act: Act<'_>,
+        tick: &mut dyn FnMut(u64),
+    ) {
+        let shares = shares(entries);
+        let next = AtomicUsize::new(0);
+        let running = AtomicUsize::new(self.threads);
+        std::thread::scope(|scope| {
+            for _ in 0..self.threads {
+                scope.spawn(|| {
+                    while let Some(share) = shares.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if !self.run_share(share, act) {
+                            break;
+                        }
+                    }
+                    running.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            while running.load(Ordering::Relaxed) > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+                tick(self.done.load(Ordering::Relaxed));
+            }
+        });
+    }
+
+    /// `false` when the job was stopped.
+    fn run_share(&self, share: &Share<'_>, act: Act<'_>) -> bool {
+        let folder = match self.top.holder(share.folder) {
+            Ok(folder) => folder,
+            Err(error) => {
+                self.failures.add(format!(
+                    "couldn't open {}: {}",
+                    share.folder.display(),
+                    plain_error(&error)
+                ));
+                self.failures.count_more(share.names.len() as u64 - 1);
+                return true;
+            }
+        };
+        for name in &share.names {
+            if (self.stop)() || self.cancelled.load(Ordering::Relaxed) {
+                self.cancelled.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match act(&folder, name, &share.folder.join(name)) {
+                Ok(()) => {
+                    self.done.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(Some(message)) => self.failures.add(message),
+                Err(None) => self.failures.count_more(1),
+            }
+        }
+        true
+    }
+
+    fn into_outcome(self) -> TreeOutcome {
+        let done = self.done.load(Ordering::Relaxed);
+        let cancelled = self.cancelled.load(Ordering::Relaxed);
+        self.failures.into_outcome(done, cancelled)
+    }
+}
+
+/// Open `root` and list it on `threads` threads while reporting the count.
+/// `Err` holds the outcome of a job that ends there.
+fn begin<'a>(
+    root: &'a Path,
+    threads: usize,
+    one_drive: bool,
+    stop: Stop<'_>,
+    progress: &mut dyn FnMut(TreeProgress),
+) -> Result<(Top<'a>, Listing), TreeOutcome> {
+    let failures = Failures::default();
+    let top = match Top::open(root, one_drive) {
+        Ok(top) => top,
+        Err(error) => {
+            failures.add(format!(
+                "couldn't open {}: {}",
+                root.display(),
+                plain_error(&error)
+            ));
+            return Err(failures.into_outcome(0, false));
+        }
+    };
+    let found = AtomicU64::new(0);
+    let listing = std::thread::scope(|scope| {
+        let walk = scope.spawn(|| list_top(&top, threads, stop, &found));
+        while !walk.is_finished() {
+            std::thread::sleep(REPORT_EVERY.min(Duration::from_millis(20)));
+            progress(TreeProgress::Counting(found.load(Ordering::Relaxed)));
+        }
+        walk.join().unwrap_or(None)
+    });
+    match listing {
+        Some(listing) => Ok((top, listing)),
+        None => Err(failures.into_outcome(0, true)),
+    }
+}
+
+/// Delete `root` (a resolved path, [`resolve_item`]) and everything in it with
+/// `threads` threads: files and links first, then folders deepest first.
+/// `progress` is called on this thread while it runs. Nothing is retried; a
+/// failure is named and the rest goes on, so whatever can go does. `stop` is
+/// asked between entries; what is gone stays gone.
 pub fn delete_tree(
     root: &Path,
     threads: usize,
@@ -278,148 +578,50 @@ pub fn delete_tree(
     stop: Stop<'_>,
     progress: &mut dyn FnMut(TreeProgress),
 ) -> TreeOutcome {
-    let mut outcome = TreeOutcome::default();
     let threads = threads.max(1);
-
-    // 1. List, reporting the count as it grows.
-    let found = AtomicU64::new(0);
-    let listing = std::thread::scope(|scope| {
-        let walk = scope.spawn(|| list_tree(root, threads, one_drive, stop, &found));
-        while !walk.is_finished() {
-            std::thread::sleep(REPORT_EVERY);
-            progress(TreeProgress::Counting(found.load(Ordering::Relaxed)));
-        }
-        walk.join().unwrap_or(None)
-    });
-    let Some(listing) = listing else {
-        outcome.cancelled = true;
-        return outcome;
+    let (top, listing) = match begin(root, threads, one_drive, stop, progress) {
+        Ok(begun) => begun,
+        Err(outcome) => return outcome,
     };
-    let failures = Mutex::new(Vec::new());
-    let failed = AtomicU64::new(0);
-    let fail = |message: String| {
-        failed.fetch_add(1, Ordering::Relaxed);
-        let mut failures = failures.lock().unwrap_or_else(|e| e.into_inner());
-        if failures.len() < KEEP_FAILURES {
-            failures.push(message);
-        }
-    };
-    for folder in &listing.other_drive {
-        fail(format!(
-            "{} is on another drive, so it was left alone",
-            folder.display()
-        ));
-    }
-    for (folder, error) in &listing.unreadable {
-        fail(format!("couldn't open {}: {error}", folder.display()));
-    }
-
-    // 2. Delete: files, then each depth of folders, deepest first.
+    let work = Work::new(&top, threads, stop, &listing);
     let total = listing.entries();
-    let deleted = AtomicU64::new(0);
-    let cancelled = AtomicBool::new(false);
+    let mut tick = |done| progress(TreeProgress::Working { done, total });
+    let delete = |flags: AtFlags| {
+        move |folder: &OwnedFd, name: &OsStr, path: &Path| {
+            unlinkat(folder, name, flags).map_err(|error| {
+                // A folder left non-empty by an earlier failure is not a
+                // second problem worth naming.
+                (error != Errno::NOTEMPTY).then(|| {
+                    format!(
+                        "couldn't delete {}: {}",
+                        path.display(),
+                        plain_error(&error.into())
+                    )
+                })
+            })
+        }
+    };
+    work.run(
+        listing.files.iter().map(PathBuf::as_path),
+        &delete(AtFlags::empty()),
+        &mut tick,
+    );
+    // Then each depth of folders, deepest first.
     let mut folders = listing.folders;
     folders.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
-    let mut stages: Vec<Vec<&Path>> = vec![listing.files.iter().map(PathBuf::as_path).collect()];
-    let mut start = 0;
-    while start < folders.len() {
-        let depth = folders[start].0;
-        let end = folders[start..]
-            .iter()
-            .position(|(d, _)| *d != depth)
-            .map_or(folders.len(), |offset| start + offset);
-        stages.push(
-            folders[start..end]
-                .iter()
-                .map(|(_, p)| p.as_path())
-                .collect(),
-        );
-        start = end;
-    }
-    let remove_folders = AtomicBool::new(false);
-    for (index, stage) in stages.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
+    for level in folders.chunk_by(|(one, _), (other, _)| one == other) {
+        if work.cancelled.load(Ordering::Relaxed) {
             break;
         }
-        remove_folders.store(index > 0, Ordering::Relaxed);
-        let next = AtomicUsize::new(0);
-        let running = AtomicUsize::new(threads);
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    loop {
-                        if stop() {
-                            cancelled.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        let at = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(path) = stage.get(at) else {
-                            break;
-                        };
-                        let result = if remove_folders.load(Ordering::Relaxed) {
-                            fs::remove_dir(path)
-                        } else {
-                            fs::remove_file(path)
-                        };
-                        match result {
-                            Ok(()) => {
-                                deleted.fetch_add(1, Ordering::Relaxed);
-                            }
-                            // A folder left non-empty by an earlier failure is
-                            // not a second problem worth naming.
-                            Err(error)
-                                if remove_folders.load(Ordering::Relaxed)
-                                    && error.raw_os_error() == Some(39) =>
-                            {
-                                failed.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(error) => fail(format!(
-                                "couldn't delete {}: {}",
-                                path.display(),
-                                plain_error(&error)
-                            )),
-                        }
-                    }
-                    running.fetch_sub(1, Ordering::Relaxed);
-                });
-            }
-            while running.load(Ordering::Relaxed) > 0 {
-                std::thread::sleep(REPORT_EVERY.min(Duration::from_millis(20)));
-                progress(TreeProgress::Working {
-                    done: deleted.load(Ordering::Relaxed),
-                    total,
-                });
-            }
-        });
+        work.run(
+            level.iter().map(|(_, path)| path.as_path()),
+            &delete(AtFlags::REMOVEDIR),
+            &mut tick,
+        );
     }
-    progress(TreeProgress::Working {
-        done: deleted.load(Ordering::Relaxed),
-        total,
-    });
-    outcome.done = deleted.load(Ordering::Relaxed);
-    outcome.failed = failed.load(Ordering::Relaxed);
-    outcome.failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
-    outcome.cancelled = cancelled.load(Ordering::Relaxed);
+    let outcome = work.into_outcome();
+    tick(outcome.done);
     outcome
-}
-
-/// List `root` on `threads` threads while reporting the count.
-fn list_reporting(
-    root: &Path,
-    threads: usize,
-    one_drive: bool,
-    stop: Stop<'_>,
-    progress: &mut dyn FnMut(TreeProgress),
-) -> Option<Listing> {
-    let found = AtomicU64::new(0);
-    std::thread::scope(|scope| {
-        let walk = scope.spawn(|| list_tree(root, threads, one_drive, stop, &found));
-        while !walk.is_finished() {
-            std::thread::sleep(REPORT_EVERY);
-            progress(TreeProgress::Counting(found.load(Ordering::Relaxed)));
-        }
-        walk.join().unwrap_or(None)
-    })
 }
 
 /// Collects failures from any thread: a count, and the first
@@ -437,6 +639,11 @@ impl Failures {
         if kept.len() < KEEP_FAILURES {
             kept.push(message);
         }
+    }
+
+    /// Failures there is nothing more to say about.
+    fn count_more(&self, count: u64) {
+        self.count.fetch_add(count, Ordering::Relaxed);
     }
 
     fn add_listing(&self, listing: &Listing) {
@@ -461,10 +668,11 @@ impl Failures {
     }
 }
 
-/// Make Mine (P2bt): give every entry of `root` to `uid`:`gid` and add the
-/// owner's read and write (and search on folders) to its mode, on `threads`
-/// threads. A link's own owner changes; its target never does. With
-/// `one_drive`, nothing on another drive is entered or changed.
+/// Make Mine (P2bt): give every entry of `root` (a resolved path,
+/// [`resolve_item`]) to `uid`:`gid` and add the owner's read and write (and
+/// search on folders) to its mode, on `threads` threads. A link's own owner
+/// changes; its target never does. With `one_drive`, nothing on another drive
+/// is entered or changed.
 pub fn own_tree(
     root: &Path,
     uid: u32,
@@ -475,84 +683,71 @@ pub fn own_tree(
     progress: &mut dyn FnMut(TreeProgress),
 ) -> TreeOutcome {
     let threads = threads.max(1);
-    let Some(listing) = list_reporting(root, threads, one_drive, stop, progress) else {
-        return Failures::default().into_outcome(0, true);
+    let (top, listing) = match begin(root, threads, one_drive, stop, progress) {
+        Ok(begun) => begun,
+        Err(outcome) => return outcome,
     };
-    let failures = Failures::default();
-    failures.add_listing(&listing);
-    let entries: Vec<&Path> = listing
-        .folders
-        .iter()
-        .map(|(_, path)| path.as_path())
-        .chain(listing.files.iter().map(PathBuf::as_path))
-        .collect();
-    let total = entries.len() as u64;
-    let done = AtomicU64::new(0);
-    let cancelled = AtomicBool::new(false);
-    let next = AtomicUsize::new(0);
-    let running = AtomicUsize::new(threads);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    if stop() {
-                        cancelled.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let Some(path) = entries.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    match own_one(path, uid, gid) {
-                        Ok(()) => {
-                            done.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(error) => failures.add(error),
-                    }
-                }
-                running.fetch_sub(1, Ordering::Relaxed);
-            });
-        }
-        while running.load(Ordering::Relaxed) > 0 {
-            std::thread::sleep(Duration::from_millis(20));
-            progress(TreeProgress::Working {
-                done: done.load(Ordering::Relaxed),
-                total,
-            });
-        }
-    });
-    let done = done.load(Ordering::Relaxed);
-    progress(TreeProgress::Working { done, total });
-    failures.into_outcome(done, cancelled.load(Ordering::Relaxed))
+    let work = Work::new(&top, threads, stop, &listing);
+    let total = listing.entries();
+    let mut tick = |done| progress(TreeProgress::Working { done, total });
+    let entries = listing.folders.iter().map(|(_, path)| path.as_path());
+    let entries = entries.chain(listing.files.iter().map(PathBuf::as_path));
+    let own = |folder: &OwnedFd, name: &OsStr, path: &Path| {
+        own_one(folder, name, uid, gid).map_err(|error| {
+            Some(format!(
+                "couldn't change the owner of {}: {}",
+                path.display(),
+                plain_error(&error)
+            ))
+        })
+    };
+    work.run(entries, &own, &mut tick);
+    let outcome = work.into_outcome();
+    tick(outcome.done);
+    outcome
 }
 
-fn own_one(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
-    let failed = |error: std::io::Error| {
-        format!(
-            "couldn't change the owner of {}: {}",
-            path.display(),
-            plain_error(&error)
-        )
-    };
-    std::os::unix::fs::lchown(path, Some(uid), Some(gid)).map_err(failed)?;
-    let meta = fs::symlink_metadata(path).map_err(failed)?;
-    if meta.file_type().is_symlink() {
+fn own_one(folder: &OwnedFd, name: &OsStr, uid: u32, gid: u32) -> std::io::Result<()> {
+    // The entry itself, whatever it is, and the same one for both steps.
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let entry = openat(folder, name, flags, Mode::empty())?;
+    give(&entry, uid, gid)?;
+    let found = fstat(&entry)?;
+    let kind = FileType::from_raw_mode(found.st_mode);
+    if kind == FileType::Symlink {
         return Ok(());
     }
-    let mode = meta.mode() & 0o7777;
-    let wanted = super::access::with_owner_bits(mode, meta.is_dir());
+    let mode = found.st_mode & 0o7777;
+    let wanted = super::access::with_owner_bits(mode, kind == FileType::Directory);
     if wanted != mode {
-        fs::set_permissions(path, fs::Permissions::from_mode(wanted)).map_err(failed)?;
+        // The kernel changes no mode through a place-only descriptor, but
+        // this name leads to exactly the file it holds.
+        let held = format!("/proc/self/fd/{}", entry.as_raw_fd());
+        fs::set_permissions(held, fs::Permissions::from_mode(wanted))?;
     }
     Ok(())
+}
+
+/// Change the owner of what `entry` holds, a link itself included.
+fn give(entry: &OwnedFd, uid: u32, gid: u32) -> std::io::Result<()> {
+    let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+    Ok(chownat(
+        entry,
+        "",
+        Some(uid),
+        Some(gid),
+        AtFlags::EMPTY_PATH,
+    )?)
 }
 
 /// Copy as Administrator (P2bt): copy `source` to `target` (which must not
 /// exist yet) as this process, then give every copy to `uid`:`gid` with the
 /// owner's read and write added, keeping the other mode bits and the
-/// modification times. Links are copied as links. Devices, pipes and sockets
-/// are left out and named. One file at a time: a copy is limited by the
-/// drive, not the processor. `done` counts bytes. On stop, the half-written
-/// file is removed; what was copied before stays.
+/// modification times. Both are resolved paths ([`resolve_item`]), and the
+/// target's folder must belong to `uid`. Links are copied as links. Devices,
+/// pipes and sockets are left out and named. One file at a time: a copy is
+/// limited by the drive, not the processor. `done` counts bytes. On stop, the
+/// half-written file is removed; what was copied before stays.
 pub fn copy_tree_owned(
     source: &Path,
     target: &Path,
@@ -562,21 +757,18 @@ pub fn copy_tree_owned(
     progress: &mut dyn FnMut(TreeProgress),
 ) -> TreeOutcome {
     let failures = Failures::default();
-    if fs::symlink_metadata(target).is_ok() {
-        failures.add(format!("{} already exists", target.display()));
-        return failures.into_outcome(0, false);
-    }
-    let Some(listing) = list_reporting(source, worker_threads(), false, stop, progress) else {
-        return failures.into_outcome(0, true);
+    let (from, listing) = match begin(source, worker_threads(), false, stop, progress) {
+        Ok(begun) => begun,
+        Err(outcome) => return outcome,
     };
-    failures.add_listing(&listing);
-    let to_target = |path: &Path| -> PathBuf {
-        match path.strip_prefix(source) {
-            Ok(rest) if rest.as_os_str().is_empty() => target.to_path_buf(),
-            Ok(rest) => target.join(rest),
-            Err(_) => target.to_path_buf(),
+    let mut to = match Target::open(target, uid) {
+        Ok(to) => to,
+        Err(why) => {
+            failures.add(why);
+            return failures.into_outcome(0, false);
         }
     };
+    failures.add_listing(&listing);
     let total: u64 = listing
         .files
         .iter()
@@ -604,91 +796,81 @@ pub fn copy_tree_owned(
         if stop() {
             return failures.into_outcome(copied, true);
         }
-        let to = to_target(folder);
-        match fs::create_dir(&to) {
-            Ok(()) => made.push((folder.clone(), to)),
+        let below = folder.strip_prefix(source).unwrap_or(Path::new(""));
+        match to.make_folder(below) {
+            Ok(()) => made.push((folder, below)),
             Err(error) => failures.add(format!(
                 "couldn't create {}: {}",
-                to.display(),
+                target.join(below).display(),
                 plain_error(&error)
             )),
         }
     }
 
-    for file in &listing.files {
-        if stop() {
-            return failures.into_outcome(copied, true);
-        }
-        let to = to_target(file);
-        let Ok(meta) = fs::symlink_metadata(file) else {
-            failures.add(format!("{} is gone", file.display()));
-            continue;
-        };
-        let kind = meta.file_type();
-        if kind.is_symlink() {
-            let result = fs::read_link(file)
-                .and_then(|link| std::os::unix::fs::symlink(link, &to))
-                .and_then(|()| std::os::unix::fs::lchown(&to, Some(uid), Some(gid)));
-            if let Err(error) = result {
+    for share in shares(listing.files.iter().map(PathBuf::as_path)) {
+        let below = share.folder.strip_prefix(source).ok();
+        let open = from
+            .holder(share.folder)
+            .and_then(|reading| Ok((reading, to.holder(below)?)));
+        let (reading, writing) = match open {
+            Ok(open) => open,
+            Err(error) => {
                 failures.add(format!(
-                    "couldn't copy the link {}: {}",
-                    file.display(),
+                    "couldn't open {}: {}",
+                    share.folder.display(),
                     plain_error(&error)
                 ));
+                failures.count_more(share.names.len() as u64 - 1);
+                continue;
             }
-            continue;
-        }
-        if !kind.is_file() {
-            failures.add(format!(
-                "{} is a device, pipe or socket, so it wasn't copied",
-                file.display()
-            ));
-            continue;
-        }
-        match copy_file_owned(file, &to, &meta, uid, gid, stop, &mut |bytes| {
-            copied += bytes;
-            report(copied, false, progress);
-        }) {
-            Ok(()) => {}
-            Err(None) => {
-                let _ = fs::remove_file(&to);
+        };
+        for name in &share.names {
+            if stop() {
                 return failures.into_outcome(copied, true);
             }
-            Err(Some(error)) => {
-                let _ = fs::remove_file(&to);
-                failures.add(format!(
+            // The item itself gets the target's name.
+            let new_name = match below {
+                Some(_) => name,
+                None => to.name,
+            };
+            let copy = CopyOne {
+                reading: &reading,
+                name,
+                writing: &writing,
+                new_name,
+                uid,
+                gid,
+            };
+            match copy.run(stop, &mut |bytes| {
+                copied += bytes;
+                report(copied, false, progress);
+            }) {
+                Ok(()) => {}
+                Err(CopyFailure::Stopped) => return failures.into_outcome(copied, true),
+                Err(CopyFailure::Special) => failures.add(format!(
+                    "{} is a device, pipe or socket, so it wasn't copied",
+                    share.folder.join(name).display()
+                )),
+                Err(CopyFailure::Failed(error)) => failures.add(format!(
                     "couldn't copy {}: {}",
-                    file.display(),
+                    share.folder.join(name).display(),
                     plain_error(&error)
-                ));
+                )),
             }
         }
     }
 
     // Folder owners, modes and times last, deepest first, so filling a
     // folder doesn't change its time again.
-    for (folder, to) in made.iter().rev() {
-        let Ok(meta) = fs::symlink_metadata(folder) else {
-            continue;
-        };
-        let result = std::os::unix::fs::lchown(to, Some(uid), Some(gid))
-            .and_then(|()| {
-                fs::set_permissions(
-                    to,
-                    fs::Permissions::from_mode(super::access::with_owner_bits(
-                        meta.mode() & 0o7777,
-                        true,
-                    )),
-                )
-            })
-            .and_then(|()| match meta.modified() {
-                Ok(time) => fs::File::open(to)?.set_times(fs::FileTimes::new().set_modified(time)),
-                Err(_) => Ok(()),
-            });
-        if let Err(error) = result {
+    for (folder, below) in made.iter().rev() {
+        let finished = from
+            .folder(folder, PLACE)
+            .and_then(|folder| Ok(fstat(&folder)?))
+            .and_then(|found| to.finish_folder(below, &found, uid, gid));
+        if let Err(error) = finished {
             failures.add(format!(
                 "couldn't finish {}: {}",
-                to.display(),
+                target.join(below).display(),
                 plain_error(&error)
             ));
         }
@@ -697,55 +879,184 @@ pub fn copy_tree_owned(
     failures.into_outcome(copied, false)
 }
 
-/// Copy one regular file to a new `to`, then give it to `uid`:`gid` with the
-/// owner bits added and the source's modification time. `Err(None)` when
-/// `stop` said so part-way.
-fn copy_file_owned(
-    from: &Path,
-    to: &Path,
-    meta: &fs::Metadata,
+/// The new item a copy makes, held open like a [`Top`].
+struct Target<'a> {
+    /// The user's folder it goes into.
+    outside: OwnedFd,
+    name: &'a OsStr,
+    /// The copy itself, once its folder is made.
+    inside: Option<OwnedFd>,
+}
+
+impl<'a> Target<'a> {
+    fn open(target: &'a Path, uid: u32) -> Result<Self, String> {
+        let shown = target.display();
+        let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+            return Err(format!("{shown} has no folder"));
+        };
+        let open = open_beneath(CWD, folder, PLACE, ResolveFlags::NO_SYMLINKS)
+            .and_then(|outside| Ok((fstat(&outside)?, outside)));
+        let (found, outside) =
+            open.map_err(|error| format!("couldn't open {}: {error}", folder.display()))?;
+        if found.st_uid != uid {
+            return Err(format!("{} isn't yours", folder.display()));
+        }
+        if statat(&outside, name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            return Err(format!("{shown} already exists"));
+        }
+        Ok(Self {
+            outside,
+            name,
+            inside: None,
+        })
+    }
+
+    /// The folder `below` the copy, or `None` for the one the copy goes into.
+    fn holder(&self, below: Option<&Path>) -> std::io::Result<OwnedFd> {
+        let Some(below) = below else {
+            return self.outside.try_clone();
+        };
+        let inside = self.inside.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
+        if below.as_os_str().is_empty() {
+            return inside.try_clone();
+        }
+        let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
+        open_beneath(inside, below, PLACE, resolve)
+    }
+
+    fn make_folder(&mut self, below: &Path) -> std::io::Result<()> {
+        let mode = Mode::from_raw_mode(0o755);
+        let Some(name) = below.file_name() else {
+            mkdirat(&self.outside, self.name, mode)?;
+            self.inside = Some(openat(&self.outside, self.name, PLACE, Mode::empty())?);
+            return Ok(());
+        };
+        let folder = self.holder(below.parent())?;
+        Ok(mkdirat(&folder, name, mode)?)
+    }
+
+    fn finish_folder(&self, below: &Path, found: &Stat, uid: u32, gid: u32) -> std::io::Result<()> {
+        let place = self.holder(Some(below))?;
+        let folder = fs::File::from(openat(&place, ".", FOLDER, Mode::empty())?);
+        std::os::unix::fs::fchown(&folder, Some(uid), Some(gid))?;
+        folder.set_permissions(fs::Permissions::from_mode(super::access::with_owner_bits(
+            found.st_mode & 0o7777,
+            true,
+        )))?;
+        match modified(found) {
+            Some(time) => folder.set_times(fs::FileTimes::new().set_modified(time)),
+            None => Ok(()),
+        }
+    }
+}
+
+fn modified(found: &Stat) -> Option<SystemTime> {
+    let nanos = Duration::from_nanos(found.st_mtime_nsec);
+    let seconds = Duration::from_secs(found.st_mtime.unsigned_abs());
+    match found.st_mtime < 0 {
+        true => UNIX_EPOCH.checked_sub(seconds)?.checked_add(nanos),
+        false => UNIX_EPOCH.checked_add(seconds)?.checked_add(nanos),
+    }
+}
+
+enum CopyFailure {
+    /// `stop` said so part-way.
+    Stopped,
+    Special,
+    Failed(std::io::Error),
+}
+
+impl<E: Into<std::io::Error>> From<E> for CopyFailure {
+    fn from(error: E) -> Self {
+        CopyFailure::Failed(error.into())
+    }
+}
+
+/// One file or link to copy, from an open folder to a new name in another.
+struct CopyOne<'a> {
+    reading: &'a OwnedFd,
+    name: &'a OsStr,
+    writing: &'a OwnedFd,
+    new_name: &'a OsStr,
     uid: u32,
     gid: u32,
-    stop: Stop<'_>,
-    copied: &mut dyn FnMut(u64),
-) -> Result<(), Option<std::io::Error>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let input = fs::File::open(from).map_err(Some)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to)
-        .map_err(Some)?;
-    // `io::copy` between files uses the kernel's copy (`copy_file_range`,
-    // which btrfs and XFS can turn into a shared-extent clone), in pieces so
-    // a big file still moves the bar and can stop part-way.
-    loop {
-        if stop() {
-            return Err(None);
+}
+
+impl CopyOne<'_> {
+    fn run(&self, stop: Stop<'_>, copied: &mut dyn FnMut(u64)) -> Result<(), CopyFailure> {
+        let found = statat(self.reading, self.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match FileType::from_raw_mode(found.st_mode) {
+            FileType::Symlink => {
+                let link = readlinkat(self.reading, self.name, Vec::new())?;
+                symlinkat(&link, self.writing, self.new_name)?;
+                let owner = (Uid::from_raw(self.uid), Gid::from_raw(self.gid));
+                Ok(chownat(
+                    self.writing,
+                    self.new_name,
+                    Some(owner.0),
+                    Some(owner.1),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )?)
+            }
+            FileType::RegularFile => {
+                let flags = OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::EXCL
+                    | OFlags::NOFOLLOW
+                    | OFlags::CLOEXEC;
+                let mode = Mode::from_raw_mode(0o600);
+                let output = fs::File::from(openat(self.writing, self.new_name, flags, mode)?);
+                let result = self.file(output, stop, copied);
+                if result.is_err() {
+                    let _ = unlinkat(self.writing, self.new_name, AtFlags::empty());
+                }
+                result
+            }
+            _ => Err(CopyFailure::Special),
         }
-        let piece = std::io::copy(&mut (&input).take(COPY_PIECE), &mut output).map_err(Some)?;
-        if piece == 0 {
-            break;
-        }
-        copied(piece);
     }
-    std::os::unix::fs::fchown(&output, Some(uid), Some(gid)).map_err(Some)?;
-    output
-        .set_permissions(fs::Permissions::from_mode(super::access::with_owner_bits(
+
+    /// Copy one regular file to the new `output`, then give it to the user with
+    /// the owner bits added and the source's modification time.
+    fn file(
+        &self,
+        mut output: fs::File,
+        stop: Stop<'_>,
+        copied: &mut dyn FnMut(u64),
+    ) -> Result<(), CopyFailure> {
+        use std::io::Read;
+        // NONBLOCK, so a pipe that took its place can't hold the job up.
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let input = fs::File::from(openat(self.reading, self.name, flags, Mode::empty())?);
+        let meta = input.metadata()?;
+        if !meta.is_file() {
+            return Err(CopyFailure::Special);
+        }
+        // `io::copy` between files uses the kernel's copy (`copy_file_range`,
+        // which btrfs and XFS can turn into a shared-extent clone), in pieces so
+        // a big file still moves the bar and can stop part-way.
+        loop {
+            if stop() {
+                return Err(CopyFailure::Stopped);
+            }
+            let piece = std::io::copy(&mut (&input).take(COPY_PIECE), &mut output)?;
+            if piece == 0 {
+                break;
+            }
+            copied(piece);
+        }
+        std::os::unix::fs::fchown(&output, Some(self.uid), Some(self.gid))?;
+        output.set_permissions(fs::Permissions::from_mode(super::access::with_owner_bits(
             meta.mode() & 0o7777,
             false,
-        )))
-        .map_err(Some)?;
-    if let Ok(time) = meta.modified() {
-        output
-            .set_times(fs::FileTimes::new().set_modified(time))
-            .map_err(Some)?;
+        )))?;
+        if let Ok(time) = meta.modified() {
+            output.set_times(fs::FileTimes::new().set_modified(time))?;
+        }
+        // No fsync per file: Files flushes the whole drive once per copied item
+        // (P2bn's `durable::flush`), which is far faster for many small files.
+        Ok(())
     }
-    // No fsync per file: Files flushes the whole drive once per copied item
-    // (P2bn's `durable::flush`), which is far faster for many small files.
-    Ok(())
 }
 
 /// "Permission denied" rather than "Permission denied (os error 13)".
@@ -911,10 +1222,7 @@ mod tests {
 
     /// This test process's user and group, as a new file gets them.
     fn me() -> (u32, u32) {
-        let probe = std::env::temp_dir().join(format!("gimbal-p2bt-me-{}", std::process::id()));
-        fs::write(&probe, "x").unwrap();
-        let meta = fs::metadata(&probe).unwrap();
-        let _ = fs::remove_file(&probe);
+        let meta = fs::metadata("/proc/self").unwrap();
         (meta.uid(), meta.gid())
     }
 
@@ -997,6 +1305,120 @@ mod tests {
             &mut |_| {},
         );
         assert!(stopped.cancelled);
+    }
+
+    /// `picked/{sub/notes.txt, 300 fillers}` and `outside/notes.txt`, a private
+    /// file. The folder `sub` is swapped for a link to `outside` as soon as the
+    /// job has listed both folders.
+    fn swapped(scratch: &Scratch, job: &dyn Fn(&Path, Stop<'_>) -> TreeOutcome) -> TreeOutcome {
+        let (picked, outside) = (scratch.0.join("picked"), scratch.0.join("outside"));
+        fs::create_dir_all(picked.join("sub")).unwrap();
+        fs::create_dir(&outside).unwrap();
+        for n in 0..300 {
+            fs::write(picked.join(format!("filler{n}")), "x").unwrap();
+        }
+        fs::write(picked.join("sub/notes.txt"), "picked").unwrap();
+        fs::write(outside.join("notes.txt"), "outside").unwrap();
+        fs::set_permissions(outside.join("notes.txt"), fs::Permissions::from_mode(0o400)).unwrap();
+        let (asked, away) = (AtomicU64::new(0), scratch.0.join("moved-away"));
+        // `stop` is asked once for each folder listed, then for each entry.
+        let outcome = job(&picked, &|| {
+            if asked.fetch_add(1, Ordering::SeqCst) == 2 {
+                fs::rename(picked.join("sub"), &away).unwrap();
+                symlink(&outside, picked.join("sub")).unwrap();
+            }
+            false
+        });
+        assert!(away.is_dir(), "the swap was made");
+        let kept = outside.join("notes.txt");
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "outside");
+        assert_eq!(fs::metadata(&kept).unwrap().mode() & 0o777, 0o400);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        outcome
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_link_never_leads_a_job_outside() {
+        let (uid, gid) = me();
+        // With one thread the folder is always reached after the swap; with
+        // more it may be open already, and is then still the picked one.
+        let named = |threads: usize, outcome: &TreeOutcome| {
+            let words = outcome.failures.join("\n");
+            let replaced = words.contains("it was replaced meanwhile");
+            assert!(replaced || threads > 1, "{words}");
+        };
+        for threads in [1, 4] {
+            let scratch = Scratch::new("swap-delete");
+            let outcome = swapped(&scratch, &|picked, stop| {
+                delete_tree(picked, threads, true, stop, &mut |_| {})
+            });
+            named(threads, &outcome);
+            let scratch = Scratch::new("swap-own");
+            let outcome = swapped(&scratch, &|picked, stop| {
+                own_tree(picked, uid, gid, threads, true, stop, &mut |_| {})
+            });
+            named(threads, &outcome);
+        }
+        // A copy as administrator could have read a private file.
+        let scratch = Scratch::new("swap-copy");
+        let target = scratch.0.join("copy");
+        swapped(&scratch, &|picked, stop| {
+            copy_tree_owned(picked, &target, uid, gid, stop, &mut |_| {})
+        });
+        if let Ok(copied) = fs::read_to_string(target.join("sub/notes.txt")) {
+            assert_eq!(copied, "picked");
+        }
+        assert!(target.join("filler299").is_file(), "the rest was copied");
+    }
+
+    /// The folders a copy makes are in the user's own folder, so they can be
+    /// swapped too.
+    #[test]
+    fn a_new_folder_swapped_for_a_link_never_leads_a_copy_outside() {
+        let (uid, gid) = me();
+        let scratch = Scratch::new("swap-target");
+        let (tree, _) = tree(&scratch);
+        let (outside, target) = (scratch.0.join("outside"), scratch.0.join("copy"));
+        fs::create_dir(&outside).unwrap();
+        let swapped = AtomicBool::new(false);
+        let outcome = copy_tree_owned(
+            &tree,
+            &target,
+            uid,
+            gid,
+            &|| {
+                let made = target.join("a/b");
+                if made.is_dir() && !swapped.swap(true, Ordering::SeqCst) {
+                    fs::rename(target.join("a"), scratch.0.join("moved-away")).unwrap();
+                    symlink(&outside, target.join("a")).unwrap();
+                }
+                false
+            },
+            &mut |_| {},
+        );
+        assert!(swapped.load(Ordering::SeqCst));
+        assert!(outcome.failed > 0);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(target.join("one.txt").is_file(), "the rest was copied");
+    }
+
+    /// A link on the way is resolved before a job begins; one that appears
+    /// afterwards stops it.
+    #[test]
+    fn a_job_starts_only_from_a_resolved_path() {
+        let scratch = Scratch::new("resolved");
+        let (tree, outside) = tree(&scratch);
+        symlink(&tree, scratch.0.join("way")).unwrap();
+        let through = scratch.0.join("way/a");
+        assert_eq!(resolve_item(&through).unwrap(), tree.join("a"));
+        assert_eq!(
+            resolve_item(&tree.join("a/link")).unwrap(),
+            tree.join("a/link"),
+            "the item itself may be a link"
+        );
+        let outcome = delete_tree(&through, 1, true, NEVER, &mut |_| {});
+        assert_eq!((outcome.done, outcome.failed), (0, 1));
+        assert!(tree.join("a/two.txt").exists() && outside.exists());
     }
 
     #[test]
