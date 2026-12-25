@@ -22,6 +22,7 @@ bzip2.workspace = true
 ruzstd.workspace = true
 sevenz-rust2.workspace = true
 zeroize.workspace = true
+rustix.workspace = true
 
 [lints]
 workspace = true

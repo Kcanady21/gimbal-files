@@ -2,7 +2,8 @@
 //! Copies that survive the computer shutting off (P2bn; Kyle, Dec 9, 2026).
 //!
 //! Every regular file a job writes for the user goes to a hidden name beside
-//! its final one, `.<name>.gimbal-part`, in 8 MiB chunks, gets the source's
+//! its final one, `.<name>.gimbal-part`, in 8 MiB pieces the kernel copies
+//! (btrfs shares them on one drive, and holes stay holes), gets the source's
 //! metadata, and only then is linked to its final name, never over an
 //! existing file. A file of 1 MiB or more is flushed (`sync_all`) before it's
 //! placed. Smaller ones aren't, one by one: on btrfs a flush per file made
@@ -22,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use gio::prelude::*;
 use super::Reporter;
 use super::journal::{PartialNote, SourceStamp};
 
-/// The chunk each read and write moves, and how often a cancel is noticed.
+/// The piece the kernel copies at a time, and how often a cancel is noticed.
 const CHUNK: usize = 8 << 20;
 /// Files this size or larger are flushed one by one before they're placed.
 pub const SYNC_EACH: u64 = 1 << 20;
@@ -180,23 +181,78 @@ fn copy_into_part(
         }
         OpenOptions::new().write(true).create_new(true).open(part)?
     };
-    let mut buffer = vec![0u8; CHUNK];
-    loop {
-        if is_cancelled(cancellable) {
-            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
-        }
-        let read = input.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        output.write_all(&buffer[..read])?;
-        reporter.bytes_done += read as u64;
-        reporter.report();
-    }
+    copy_pieces(&mut input, &mut output, start, reporter, cancellable)?;
     if length >= SYNC_EACH {
         output.sync_all()?;
     }
     Ok((output, stamp))
+}
+
+/// Copy everything from `position` on, with both files there. The kernel moves
+/// each piece itself (`io::copy` between files is `copy_file_range`), so on
+/// btrfs and XFS a copy on one drive shares the original's data: no time and
+/// no space, whatever its size. In pieces, so the bar moves and a cancel is
+/// noticed. The holes of a sparse file, such as a virtual machine's disk, stay
+/// holes.
+fn copy_pieces(
+    input: &mut File,
+    output: &mut File,
+    mut position: u64,
+    reporter: &mut Reporter<'_>,
+    cancellable: Option<&gio::Cancellable>,
+) -> io::Result<()> {
+    let metadata = input.metadata()?;
+    // `blocks` counts 512 bytes each. A compressed file has few of them too,
+    // and no holes: asking costs it nothing.
+    let sparse = metadata.blocks().saturating_mul(512) < metadata.len();
+    loop {
+        if is_cancelled(cancellable) {
+            return Err(io::Error::new(ErrorKind::Interrupted, "cancelled"));
+        }
+        let mut piece = CHUNK as u64;
+        let mut from = position;
+        if sparse {
+            match next_data(input, position)? {
+                Some((data, end)) => {
+                    from = data;
+                    piece = piece.min(end - data);
+                }
+                // Only a hole is left, up to the end of the file.
+                None => {
+                    let end = input.metadata()?.len().max(position);
+                    output.set_len(end)?;
+                    reporter.bytes_done += end - position;
+                    reporter.report();
+                    return Ok(());
+                }
+            }
+            input.seek(SeekFrom::Start(from))?;
+            output.seek(SeekFrom::Start(from))?;
+        }
+        let copied = io::copy(&mut (&*input).take(piece), output)?;
+        if copied == 0 {
+            return Ok(());
+        }
+        reporter.bytes_done += from - position + copied;
+        reporter.report();
+        position = from + copied;
+    }
+}
+
+/// Where the next data at or after `position` begins, and where it ends; `None`
+/// when there is only a hole left, or nothing. A filesystem that can't tell
+/// calls all of it data.
+fn next_data(file: &File, position: u64) -> io::Result<Option<(u64, u64)>> {
+    use rustix::fs::{SeekFrom, seek};
+    use rustix::io::Errno;
+    let data = match seek(file, SeekFrom::Data(position)) {
+        Ok(data) => data,
+        Err(Errno::NXIO) => return Ok(None),
+        Err(Errno::INVAL) => return Ok(Some((position, u64::MAX))),
+        Err(error) => return Err(error.into()),
+    };
+    let end = seek(file, SeekFrom::Hole(data))?;
+    Ok(Some((data, end)))
 }
 
 /// How much of an existing partial file can be kept: its length, when that
@@ -428,6 +484,7 @@ pub(super) fn sync_folder(folder: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn partial_names_are_hidden_and_recognised() {
@@ -580,6 +637,55 @@ mod tests {
         fs::write(&part, [&data[..], b"extra"].concat()).unwrap();
         assert_eq!(resumable_length(&mut input, &part, data.len() as u64), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Holes at the start, between data and at the end, from any position.
+    #[test]
+    fn a_sparse_file_keeps_its_holes() {
+        let dir = scratch("sparse");
+        let source = dir.join("vm.img");
+        let mut file = File::create(&source).unwrap();
+        for (at, text) in [(40u64 << 20, "one"), (70 << 20, "two")] {
+            file.seek(SeekFrom::Start(at)).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        }
+        file.set_len(200 << 20).unwrap();
+        drop(file);
+        let blocks = fs::metadata(&source).unwrap().blocks();
+        assert!(blocks < 1000, "/tmp keeps holes");
+
+        // To another filesystem, where nothing can be shared.
+        let far = PathBuf::from("/dev/shm").join(dir.file_name().unwrap());
+        fs::create_dir(&far).unwrap();
+        for start in [0u64, 50 << 20, 70 << 20, 90 << 20] {
+            for folder in [&dir, &far] {
+                let target = folder.join(format!("copy-{start}"));
+                let mut done = 0;
+                let mut progress = |progress: super::super::Progress| done = progress.bytes_done;
+                let mut reporter = super::super::Reporter {
+                    progress: &mut progress,
+                    items_total: 1,
+                    items_done: 0,
+                    bytes_done: start,
+                    bytes_total: None,
+                    no_space: false,
+                    counted: None,
+                    partial_note: None,
+                };
+                let mut input = File::open(&source).unwrap();
+                let mut output = File::create(&target).unwrap();
+                io::copy(&mut (&input).take(start), &mut output).unwrap();
+                let before = output.metadata().unwrap().blocks();
+                input.seek(SeekFrom::Start(start)).unwrap();
+                copy_pieces(&mut input, &mut output, start, &mut reporter, None).unwrap();
+                assert_eq!(done, 200 << 20, "the bar reaches the end");
+                assert!(same_content(&source, &target).unwrap());
+                let after = output.metadata().unwrap().blocks();
+                assert!(after - before < 1000, "{} filled up", target.display());
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&far).unwrap();
     }
 
     #[test]

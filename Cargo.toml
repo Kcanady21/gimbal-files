@@ -48,6 +48,11 @@ ruzstd = { version = "=0.9.1", default-features = false, features = ["std"] }
 # P2bi adds `aes256` (aes, cbc, getrandom and sha2, already in the tree) so a
 # password-protected 7z, including one with an encrypted header, can be read.
 sevenz-rust2 = { version = "=0.27.0", default-features = false, features = ["compress", "aes256"] }
+# The kernel's file calls the standard library has no safe name for, so fm-core
+# stays free of `unsafe`: where a sparse file's holes are, and (review of Dec
+# 24) acting relative to an open folder in the administrator helper. It was in
+# Cargo.lock already.
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs"] }
 fm-core = { path = "crates/fm-core" }
 fm-ui = { path = "crates/fm-ui" }
 fm-agent = { path = "crates/fm-agent" }

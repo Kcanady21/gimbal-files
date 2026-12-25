@@ -1186,3 +1186,83 @@ fn a_cancel_among_many_items_leaves_each_moved_or_untouched() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// 12. Copies on btrfs aren't instant, and sparse files fill up
+// ---------------------------------------------------------------------------
+
+/// The bytes `path` doesn't share with another file, from btrfs itself; `None`
+/// on another filesystem or without its tools.
+fn exclusive_bytes(path: &Path) -> Option<u64> {
+    let output = Command::new("btrfs")
+        .args(["filesystem", "du", "--raw"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let line = text.lines().nth(1)?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[test]
+fn a_copy_on_one_btrfs_drive_shares_its_data() {
+    isolated("a_copy_on_one_btrfs_drive_shares_its_data", |dirs| {
+        let big = dirs.near.join("big.bin");
+        // Contents btrfs can't compress away.
+        let mut state = 1u64;
+        let noise: Vec<u8> = (0..(100u64 << 20) / 8)
+            .flat_map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state.to_le_bytes()
+            })
+            .collect();
+        fs::write(&big, &noise).unwrap();
+        fs::File::open(&big).unwrap().sync_all().unwrap();
+        fs::create_dir(dirs.near.join("to")).unwrap();
+        succeed(
+            &mut FileOperations::new(),
+            &copy(vec![big.clone()], &dirs.near.join("to")),
+        );
+        let copied = dirs.near.join("to/big.bin");
+        assert!(fs::read(&copied).unwrap() == noise);
+        match exclusive_bytes(&copied) {
+            Some(exclusive) => assert_eq!(exclusive, 0, "bytes of its own"),
+            None => eprintln!("skipped: /tmp isn't btrfs, or its tools aren't here"),
+        }
+        // To another drive it is a copy, byte for byte.
+        succeed(&mut FileOperations::new(), &copy(vec![big], &dirs.far));
+        assert!(fs::read(dirs.far.join("big.bin")).unwrap() == noise);
+    });
+}
+
+#[test]
+fn a_sparse_file_stays_sparse_on_the_same_and_another_drive() {
+    isolated(
+        "a_sparse_file_stays_sparse_on_the_same_and_another_drive",
+        |dirs| {
+            for (from, to) in [
+                (&dirs.near, dirs.near.join("to")),
+                (&dirs.near, dirs.far.clone()),
+                (&dirs.far, dirs.near.join("back")),
+            ] {
+                fs::create_dir_all(&to).unwrap();
+                let image = from.join("vm.img");
+                let file = fs::File::create(&image).unwrap();
+                file.set_len(3 << 30).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, b"boot", 1 << 30).unwrap();
+                drop(file);
+                succeed(&mut FileOperations::new(), &copy(vec![image], &to));
+                let copied = fs::metadata(to.join("vm.img")).unwrap();
+                assert_eq!(copied.len(), 3 << 30);
+                assert!(copied.blocks() * 512 < 2 * MIB, "{}", copied.blocks());
+                let mut boot = [0; 4];
+                let file = fs::File::open(to.join("vm.img")).unwrap();
+                std::os::unix::fs::FileExt::read_exact_at(&file, &mut boot, 1 << 30).unwrap();
+                assert_eq!(&boot, b"boot");
+                fs::remove_file(to.join("vm.img")).unwrap();
+            }
+        },
+    );
+}

@@ -348,6 +348,7 @@ dependencies = [
  "glib",
  "lzma-rust2",
  "minisign-verify",
+ "rustix",
  "ruzstd",
  "sevenz-rust2",
  "tar",
