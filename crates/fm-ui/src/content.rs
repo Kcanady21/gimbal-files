@@ -417,6 +417,11 @@ impl Content {
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn status_text_for_tests(&self) -> String {
+        self.status.text_for_tests()
+    }
+
     pub fn show_nothing_to_undo(&self) {
         self.show_summary("Nothing to undo", None);
     }

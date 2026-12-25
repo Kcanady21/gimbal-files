@@ -5908,6 +5908,25 @@ impl Process {
         }
     }
 
+    /// A paste that did nothing: an agent's job hears why, and so does the
+    /// person who pressed the key.
+    fn paste_failed(
+        self: &Rc<Self>,
+        window: WindowId,
+        caller: Caller,
+        reserved: &Option<String>,
+        message: String,
+    ) {
+        crate::log!("fileops", "paste: {message}");
+        if let Some(token) = reserved {
+            crate::agent::fail_job(self, token, message);
+        } else if matches!(caller, Caller::Ui | Caller::Hotkey)
+            && let Some(ui) = self.window(window)
+        {
+            ui.show_summary(&format!("Nothing was pasted: {message}"), None);
+        }
+    }
+
     fn paste(self: &Rc<Self>, window: WindowId, caller: Caller, command: &CheckedCommand) {
         let authorization = if caller == Caller::Agent {
             self.take_pending_authorization()
@@ -5919,12 +5938,7 @@ impl Process {
         } else {
             None
         };
-        let fail = |message: String| {
-            if let Some(token) = &reserved {
-                crate::agent::fail_job(self, token, message.clone());
-            }
-            crate::log!("fileops", "paste: {message}");
-        };
+        let fail = |message: String| self.paste_failed(window, caller, &reserved, message);
 
         let folder = argument_path(command, "in").or_else(|| {
             if matches!(caller, Caller::Ui | Caller::Hotkey) {
@@ -5958,12 +5972,8 @@ impl Process {
                 let Some(process) = weak.upgrade() else {
                     return;
                 };
-                let fail = |message: String| {
-                    if let Some(token) = &reserved {
-                        crate::agent::fail_job(&process, token, message.clone());
-                    }
-                    crate::log!("fileops", "paste: {message}");
-                };
+                let fail =
+                    |message: String| process.paste_failed(window, caller, &reserved, message);
                 // A callback from an earlier enable cycle has no authority,
                 // even if it arrived after another On.
                 if !crate::agent::clipboard_callback_allowed(&authorization) {
@@ -8883,6 +8893,60 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        ui.window().close();
+    }
+
+    #[test]
+    fn a_paste_that_does_nothing_says_why() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "app::tests::a_paste_that_does_nothing_says_why_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .expect("the owned paste widget process");
+        assert!(
+            output.status.success(),
+            "the paste regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process through the subprocess widget regression"]
+    fn a_paste_that_does_nothing_says_why_inner() {
+        let _guard = gtk_test_lock();
+        gtk::init().expect("the paste regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+        let application = adw::Application::builder()
+            .application_id("org.gimbal.Files.PasteWidgetTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        application
+            .register(None::<&gio::Cancellable>)
+            .expect("register the owned non-unique test application");
+        let scratch = search_scratch("paste-fails");
+        let folder = scratch.root.join("home");
+        let process = gtk_search_process(
+            &scratch,
+            &application,
+            Rc::new(crate::search::SearchRuntime::production()),
+        );
+        let window = seed_gtk_window(&process, folder);
+        let ui = process.window(window).expect("real window");
+        // The test process's clipboard reader always answers with an error.
+        process.dispatch_for_window(
+            window,
+            Caller::Hotkey,
+            Invocation::new("file.paste", Vec::new()),
+        );
+        assert_eq!(
+            ui.content().status_text_for_tests(),
+            "Nothing was pasted: the routing test has no clipboard"
+        );
         ui.window().close();
     }
 

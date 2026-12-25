@@ -128,6 +128,11 @@ impl StatusLine {
         self.root.add_css_class(on);
     }
 
+    #[cfg(test)]
+    pub(crate) fn text_for_tests(&self) -> String {
+        self.primary.text().to_string()
+    }
+
     pub fn end_summary(&self) {
         let status = self.cache.borrow_mut().release();
         self.root.remove_css_class("notify-a");

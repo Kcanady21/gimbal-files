@@ -236,29 +236,56 @@ pub fn display_has_files(display: &gdk::Display) -> bool {
     formats_have_files(mimes.iter().map(String::as_str))
 }
 
+/// One read from the clipboard's stream.
+const READ_PIECE: usize = 64 * 1024;
+/// The most text a paste reads. A path is at most 4 KiB, so this holds any
+/// selection a person makes; more is refused, never cut off.
+const MAX_TEXT: usize = 64 << 20;
+
+const UNREADABLE: &str = "the clipboard could not be read";
+
 fn read_text<F>(clipboard: &gdk::Clipboard, mime: &'static str, done: F)
 where
-    F: FnOnce(Option<String>) + 'static,
+    F: FnOnce(Result<String, String>) + 'static,
 {
-    let clipboard = clipboard.clone();
     clipboard.read_async(
         &[mime],
         glib::Priority::DEFAULT,
         None::<&gio::Cancellable>,
-        move |result| {
-            let Ok((stream, _)) = result else {
-                done(None);
-                return;
-            };
-            stream.read_bytes_async(
-                64 * 1024,
-                glib::Priority::DEFAULT,
-                None::<&gio::Cancellable>,
-                move |result| match result {
-                    Ok(bytes) => done(Some(String::from_utf8_lossy(bytes.as_ref()).into_owned())),
-                    Err(_) => done(None),
-                },
-            );
+        move |result| match result {
+            Ok((stream, _)) => read_to_end(stream, Vec::new(), MAX_TEXT, done),
+            Err(_) => done(Err(UNREADABLE.to_string())),
+        },
+    );
+}
+
+/// Read `stream` to its end, one piece at a time. Another program's clipboard
+/// arrives through a pipe, so one read returns only what is there so far: the
+/// text is complete only when a read returns nothing.
+fn read_to_end<F>(stream: gio::InputStream, mut text: Vec<u8>, limit: usize, done: F)
+where
+    F: FnOnce(Result<String, String>) + 'static,
+{
+    let next = stream.clone();
+    stream.read_bytes_async(
+        READ_PIECE,
+        glib::Priority::DEFAULT,
+        None::<&gio::Cancellable>,
+        move |result| match result {
+            Ok(bytes) if bytes.is_empty() => {
+                done(Ok(String::from_utf8_lossy(&text).into_owned()));
+            }
+            Ok(bytes) if text.len() + bytes.len() > limit => {
+                done(Err(format!(
+                    "the clipboard holds more than {} MB of file names",
+                    limit >> 20
+                )));
+            }
+            Ok(bytes) => {
+                text.extend_from_slice(&bytes);
+                read_to_end(next, text, limit, done);
+            }
+            Err(_) => done(Err(UNREADABLE.to_string())),
         },
     );
 }
@@ -304,22 +331,20 @@ where
     // Gimbal's own archive rows win over every foreign format.
     if formats.contain_mime_type(ARCHIVE_ENTRIES) {
         read_text(&clipboard, ARCHIVE_ENTRIES, move |text| {
-            done(match text {
-                Some(text) => parse_archive_entries(&text).map(|uris| ClipboardPayload {
+            done(text.and_then(|text| {
+                parse_archive_entries(&text).map(|uris| ClipboardPayload {
                     mode: ClipboardMode::Copy,
                     uris,
                     archive_entries: true,
-                }),
-                None => Err("the clipboard could not be read".to_string()),
-            });
+                })
+            }));
         });
         return;
     }
 
     if has_gnome {
-        read_text(&clipboard, GNOME, move |text| match text {
-            Some(text) => done(parse_gnome_copied_files(&text)),
-            None => done(Err("the clipboard could not be read".to_string())),
+        read_text(&clipboard, GNOME, move |text| {
+            done(text.and_then(|text| parse_gnome_copied_files(&text)));
         });
         return;
     }
@@ -327,32 +352,30 @@ where
     if has_kde {
         let clip = clipboard.clone();
         read_text(&clipboard, KDE, move |flag| {
-            let cut = flag.as_deref().is_some_and(parse_kde_cut_selection);
-            let clip = clip.clone();
+            let cut = flag.is_ok_and(|flag| parse_kde_cut_selection(&flag));
             read_text(&clip, URI_LIST, move |text| {
-                let uris = text.map(|text| parse_uri_list(&text)).unwrap_or_default();
-                if uris.is_empty() {
-                    done(Err("the clipboard holds no files".to_string()));
-                } else {
-                    done(Ok(dolphin_payload(uris, cut)));
-                }
+                done(listed_files(text).map(|uris| dolphin_payload(uris, cut)));
             });
         });
         return;
     }
 
     read_text(&clipboard, URI_LIST, move |text| {
-        let uris = text.map(|text| parse_uri_list(&text)).unwrap_or_default();
-        if uris.is_empty() {
-            done(Err("the clipboard holds no files".to_string()));
-        } else {
-            done(Ok(ClipboardPayload {
-                mode: decide_mode(None, None),
-                uris,
-                archive_entries: false,
-            }));
-        }
+        done(listed_files(text).map(|uris| ClipboardPayload {
+            mode: decide_mode(None, None),
+            uris,
+            archive_entries: false,
+        }));
     });
+}
+
+/// The URIs of a `text/uri-list`, which must name something.
+fn listed_files(text: Result<String, String>) -> Result<Vec<String>, String> {
+    let uris = parse_uri_list(&text?);
+    if uris.is_empty() {
+        return Err("the clipboard holds no files".to_string());
+    }
+    Ok(uris)
 }
 
 #[cfg(test)]
@@ -510,5 +533,93 @@ mod tests {
     fn a_cut_clears_the_clipboard_after_its_paste() {
         assert!(clear_after_cut(ClipboardMode::Cut));
         assert!(!clear_after_cut(ClipboardMode::Copy));
+    }
+
+    /// Run the default main context until `slot` is filled.
+    fn wait<T>(slot: &std::rc::Rc<std::cell::RefCell<Option<T>>>) -> T {
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(value) = slot.borrow_mut().take() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the clipboard never answered"
+            );
+            context.iteration(true);
+        }
+    }
+
+    fn run_inner(inner: &str) {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", inner, "--ignored", "--nocapture"])
+            .output()
+            .expect("the owned clipboard process");
+        assert!(
+            output.status.success(),
+            "{inner} failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn a_paste_receives_every_file_of_a_big_selection() {
+        run_inner("fileops::clipboard::tests::a_paste_receives_every_file_inner");
+    }
+
+    #[test]
+    #[ignore = "runs in its own process: gtk::init owns the default main context"]
+    fn a_paste_receives_every_file_inner() {
+        gtk::init().expect("the clipboard regression needs a GTK display");
+        let display = gdk::Display::default().expect("a display");
+        let deep = "/home/kyle/Documents/03.) Code-Projects/gimbal-files/docs/research/captures";
+        // 660 short names pass 64 KiB, once the end of the one read.
+        for folder in ["/home/kyle/Pictures/2026", deep] {
+            let paths: Vec<PathBuf> = (0..2000)
+                .map(|n| PathBuf::from(format!("{folder}/IMG_20261224_{n:06}.jpg")))
+                .collect();
+            write(&display, ClipboardMode::Cut, &paths).expect("written");
+            let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let slot = got.clone();
+            read(&display, move |result| *slot.borrow_mut() = Some(result));
+            let payload = wait(&got).expect("a payload");
+            assert_eq!(payload.mode, ClipboardMode::Cut);
+            let received: Vec<PathBuf> = payload
+                .uris
+                .iter()
+                .filter_map(|uri| gio::File::for_uri(uri).path())
+                .collect();
+            assert!(
+                received == paths,
+                "{} of {} arrived",
+                received.len(),
+                paths.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_past_the_limit_is_refused_never_cut() {
+        run_inner("fileops::clipboard::tests::a_text_past_the_limit_is_refused_inner");
+    }
+
+    #[test]
+    #[ignore = "runs in its own process: it runs the default main context"]
+    fn a_text_past_the_limit_is_refused_inner() {
+        let text = "x".repeat(3 << 20);
+        for (limit, whole) in [(3 << 20, true), ((3 << 20) - 1, false)] {
+            let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(text.as_bytes()));
+            let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let slot = got.clone();
+            read_to_end(stream.upcast(), Vec::new(), limit, move |result| {
+                *slot.borrow_mut() = Some(result)
+            });
+            match wait(&got) {
+                Ok(read) => assert!(whole && read == text),
+                Err(why) => assert!(!whole && why.contains("more than 2 MB"), "{why}"),
+            }
+        }
     }
 }
