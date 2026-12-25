@@ -1455,3 +1455,55 @@ fn compress_and_extract_work_without_hard_links() {
         }
     }
 }
+
+/// What Windows Explorer writes: names in the old code page, without the
+/// flag that says UTF-8.
+#[test]
+fn a_zip_from_windows_has_readable_names() {
+    let scratch = Scratch::new("windows-zip");
+    let archive = scratch.join("win.zip");
+    let mut writer = ZipWriter::new(File::create(&archive).unwrap());
+    for name in ["CafX.txt", "FotosY/BildZ.jpg", "caf\u{e9}.txt"] {
+        writer
+            .start_file(name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"text").unwrap();
+    }
+    writer.finish().unwrap();
+    // Patch the bytes Explorer would have written, in the local headers and in
+    // the central directory: e and a with their marks in code pages 437 and 850.
+    let mut bytes = read(&archive);
+    for (from, to) in [
+        (&b"CafX"[..], &b"Caf\x82"[..]),
+        (b"FotosY", b"Fotos\x84"),
+        (b"BildZ", b"Bild\x84"),
+    ] {
+        let found: Vec<usize> = (0..bytes.len() - from.len())
+            .filter(|at| &bytes[*at..at + from.len()] == from)
+            .collect();
+        assert_eq!(found.len(), 2);
+        for at in found {
+            bytes[at..at + to.len()].copy_from_slice(to);
+        }
+    }
+    fs::write(&archive, bytes).unwrap();
+
+    let index = index_of(&archive);
+    let mut listed = names(&index, "");
+    listed.sort();
+    assert_eq!(listed, ["Caf\u{e9}.txt", "Fotos\u{e4}", "caf\u{e9}.txt"]);
+    let out = scratch.join("out");
+    fs::create_dir(&out).unwrap();
+    extract(
+        &archive,
+        &[],
+        &out,
+        ConflictPolicy::Skip,
+        &ReadOptions::new(ArchiveLimits::default()),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(read(&out.join("Caf\u{e9}.txt")), b"text");
+    assert_eq!(read(&out.join("Fotos\u{e4}/Bild\u{e4}.jpg")), b"text");
+}

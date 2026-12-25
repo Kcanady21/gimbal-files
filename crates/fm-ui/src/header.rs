@@ -20,6 +20,7 @@ use gtk::{gdk, gio, glib, pango};
 
 use crate::dnd;
 use crate::fileops::keys::entry_focused;
+use crate::fileops::menu::path_arg;
 use crate::frame::WindowUi;
 use crate::look::motion;
 use crate::look::tokens::*;
@@ -2141,10 +2142,7 @@ impl Header {
         };
         ui.dispatch(
             Caller::Ui,
-            Invocation::new(
-                "nav.go",
-                vec![("path".to_string(), target.to_string_lossy().into_owned())],
-            ),
+            Invocation::with_paths("nav.go", vec![path_arg("path", &target)]),
         );
         self.path_entry.set_text(&shown.display().to_string());
     }

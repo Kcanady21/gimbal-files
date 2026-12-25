@@ -31,6 +31,7 @@ use crate::folder::archive::{
 };
 
 use crate::file_icon::{self, FileIcon};
+use crate::fileops::menu::path_arg;
 use crate::frame::WindowUi;
 use crate::look::icons::{self, MockupIcon};
 use crate::look::tokens::{GAP_M, GAP_S, SEARCH_W, scaled};
@@ -509,10 +510,7 @@ fn archive_opener(ui: &Rc<WindowUi>) -> Rc<dyn Fn(&Path)> {
     Rc::new(move |path: &Path| {
         ui.dispatch(
             fm_core::command::Caller::Ui,
-            fm_core::command::Invocation::new(
-                "tab.new",
-                vec![("path".to_string(), path.to_string_lossy().into_owned())],
-            ),
+            fm_core::command::Invocation::with_paths("tab.new", vec![path_arg("path", path)]),
         );
     })
 }
@@ -965,11 +963,11 @@ fn add_location(grid: &gtk::Grid, row: i32, ui: &Rc<WindowUi>, folder: &Path) {
     link.set_halign(gtk::Align::Start);
     link.set_tooltip_text(Some("Open this folder in a new tab"));
     let ui = ui.clone();
-    let path = text.clone();
+    let path = folder.to_path_buf();
     link.connect_activate_link(move |_| {
         ui.dispatch(
             fm_core::command::Caller::Ui,
-            fm_core::command::Invocation::new("tab.new", vec![("path".to_string(), path.clone())]),
+            fm_core::command::Invocation::with_paths("tab.new", vec![path_arg("path", &path)]),
         );
         glib::Propagation::Stop
     });
@@ -1067,13 +1065,13 @@ fn add_disk(grid: &gtk::Grid, row: i32, ui: &Rc<WindowUi>, fact: &Facts, scope: 
         }));
         usage.update_property(&[gtk::accessible::Property::Label("Disk Usage")]);
         let ui_usage = ui.clone();
-        let folder = fact.path.to_string_lossy().into_owned();
+        let folder = fact.path.clone();
         usage.connect_clicked(move |_| {
             ui_usage.dispatch(
                 fm_core::command::Caller::Ui,
-                fm_core::command::Invocation::new(
+                fm_core::command::Invocation::with_paths(
                     "app.disk-usage",
-                    vec![("path".to_string(), folder.clone())],
+                    vec![path_arg("path", &folder)],
                 ),
             );
         });

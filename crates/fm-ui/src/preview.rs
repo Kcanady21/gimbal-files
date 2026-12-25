@@ -1325,9 +1325,13 @@ impl PreviewPanel {
         self.schedule_render();
     }
 
-    fn dispatch(&self, name: &str, arguments: Vec<(String, String)>) {
+    fn dispatch(&self, name: &str, arguments: Vec<(String, std::ffi::OsString)>) {
         if let Some(process) = self.process.upgrade() {
-            process.dispatch_for_window(self.window, Caller::Ui, Invocation::new(name, arguments));
+            process.dispatch_for_window(
+                self.window,
+                Caller::Ui,
+                Invocation::with_paths(name, arguments),
+            );
         }
     }
 
@@ -2975,42 +2979,38 @@ impl PreviewPanel {
         ui.begin_dialog();
         let weak = Rc::downgrade(self);
         let weak_ui = Rc::downgrade(&ui);
-        dialog.save(Some(ui.window()), None::<&gio::Cancellable>, move |result| {
-            if let Some(ui) = weak_ui.upgrade() {
-                ui.end_dialog();
-            }
-            let Some(panel) = weak.upgrade() else {
-                return;
-            };
-            match result {
-                Ok(file) => {
-                    let Some(path) = file.path() else {
-                        panel.cancel_save_as_request(request.id);
-                        panel.set_status("That location has no local path.", true);
-                        return;
-                    };
-                    let Some(path_text) = path.to_str() else {
-                        panel.cancel_save_as_request(request.id);
-                        panel.set_status(
-                            "Save As needs a UTF-8 path for the command argument; choose another name.",
-                            true,
-                        );
-                        return;
-                    };
-                    panel.chooser_reply.set(Some(request.id));
-                    panel.dispatch(
-                        "preview.save-as",
-                        vec![("path".to_string(), path_text.to_string())],
-                    );
+        dialog.save(
+            Some(ui.window()),
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.end_dialog();
                 }
-                Err(error) => {
-                    panel.cancel_save_as_request(request.id);
-                    if !error.matches(gio::IOErrorEnum::Cancelled) {
-                        panel.set_status(&format!("Save As was not opened: {error}"), true);
+                let Some(panel) = weak.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(file) => {
+                        let Some(path) = file.path() else {
+                            panel.cancel_save_as_request(request.id);
+                            panel.set_status("That location has no local path.", true);
+                            return;
+                        };
+                        panel.chooser_reply.set(Some(request.id));
+                        panel.dispatch(
+                            "preview.save-as",
+                            vec![crate::fileops::menu::path_arg("path", &path)],
+                        );
+                    }
+                    Err(error) => {
+                        panel.cancel_save_as_request(request.id);
+                        if !error.matches(gio::IOErrorEnum::Cancelled) {
+                            panel.set_status(&format!("Save As was not opened: {error}"), true);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     fn cancel_save_as_request(&self, id: u64) {

@@ -417,6 +417,12 @@ impl Content {
         );
     }
 
+    /// Counts the messages the status line has shown, so a caller can tell
+    /// whether one came up meanwhile.
+    pub fn messages_shown(&self) -> u64 {
+        self.summary_gen.get()
+    }
+
     #[cfg(test)]
     pub(crate) fn status_text_for_tests(&self) -> String {
         self.status.text_for_tests()

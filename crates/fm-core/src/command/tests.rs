@@ -1298,8 +1298,26 @@ fn tokens_parse_into_a_command_and_arguments() {
     assert_eq!(invocation.name(), "nav.go");
     assert_eq!(
         invocation.arguments(),
-        &[("path".to_string(), "/home/kyle".to_string())]
+        &[("path".to_string(), "/home/kyle".into())]
     );
+}
+
+/// The window's commands work on any file name; everything that isn't a path
+/// is text.
+#[test]
+fn a_path_argument_may_be_any_file_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"/tmp/Caf\x82.txt");
+    let check = |name: &str, key: &str| {
+        let arguments = vec![(key.to_string(), odd.to_os_string())];
+        Registry::new().validate(Caller::Ui, &Invocation::with_paths(name, arguments))
+    };
+    let trash = check("file.trash", "paths").unwrap();
+    assert_eq!(trash.get("paths"), Some(&Value::Paths(vec![odd.into()])));
+    let go = check("nav.go", "path").unwrap();
+    assert_eq!(go.get("path"), Some(&Value::Path(odd.into())));
+    let error = check("group.rename", "name").unwrap_err();
+    assert!(error.to_string().contains("expected UTF-8 text"), "{error}");
 }
 
 #[test]

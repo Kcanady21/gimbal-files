@@ -8,6 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use zip::read::ZipFileEntry;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipReadOptions, ZipWriter};
@@ -52,7 +53,7 @@ impl Format for ZipFormat {
             } else {
                 EntryKind::File
             };
-            let placement = path::place(entry.name_raw(), NameRules::WindowsLike);
+            let placement = path::place(&stored_name(&entry)?, NameRules::WindowsLike);
             let link_target = if kind == EntryKind::Symlink && !entry.encrypted() {
                 symlink_target(path, &mut archive, index)?
             } else {
@@ -139,6 +140,23 @@ impl Format for ZipFormat {
         }
         Ok(())
     }
+}
+
+/// The entry's name as bytes. A name that says it's UTF-8, or simply is, stays
+/// as it is stored. Any other one was written in an old code page, as Windows
+/// Explorer does; the zip crate reads it as code page 437, whose accented
+/// letters most Western code pages share.
+fn stored_name(entry: &ZipFileEntry<'_>) -> Result<Vec<u8>, ArchiveError> {
+    // The language encoding flag (EFS), general purpose bit 11.
+    const NAME_IS_UTF8: u16 = 1 << 11;
+    let raw = entry.name_raw();
+    if entry.flags().as_u16() & NAME_IS_UTF8 != 0 || std::str::from_utf8(raw).is_ok() {
+        return Ok(raw.to_vec());
+    }
+    let name = entry.name().map_err(|error| {
+        ArchiveError::damaged(format!("an entry's name could not be read ({error})"))
+    })?;
+    Ok(name.into_owned().into_bytes())
 }
 
 /// Reads a zip symlink's target, which the crate stores as the entry's data.

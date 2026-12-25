@@ -640,6 +640,10 @@ impl WindowUi {
         }
     }
 
+    pub fn messages_shown(&self) -> u64 {
+        self.content.messages_shown()
+    }
+
     pub fn show_summary(&self, text: &str, failures: Option<String>) {
         self.content.show_summary(text, failures);
     }

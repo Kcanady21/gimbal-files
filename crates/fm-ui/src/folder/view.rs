@@ -28,6 +28,7 @@ use fm_core::workspace::{FileSelection, TabId, WindowId};
 use crate::app::Process;
 use crate::dnd::{self, DragItem};
 use crate::file_icon::{self, FileIcon};
+use crate::fileops::menu::path_arg;
 use crate::folder::archive as folder_archive;
 use crate::folder::{
     ClickRequest, GridKey, KeyboardFocus, NavMode, RubberRect, SelectionEntry, StatusLine, cell_at,
@@ -3513,19 +3514,14 @@ impl FolderView {
         if let Some(entry) = self.archive_entry(&info) {
             if entry.is_folder() {
                 process.nav_go_path(self.window, path);
-            } else if let Some(path) = path.to_str() {
+            } else {
                 process.dispatch_for_window(
                     self.window,
                     fm_core::command::Caller::Ui,
-                    fm_core::command::Invocation::new(
+                    fm_core::command::Invocation::with_paths(
                         "file.open",
-                        vec![("paths".to_string(), path.to_string())],
+                        vec![path_arg("paths", &path)],
                     ),
-                );
-            } else if let Some(ui) = process.window(self.window) {
-                ui.show_summary(
-                    "This entry's name isn't valid UTF-8, so Gimbal can't open it.",
-                    None,
                 );
             }
             return;

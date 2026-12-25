@@ -5,7 +5,7 @@
 //! these values into buttons and runs the command, so a menu can never drift
 //! away from the hotkeys.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -18,7 +18,7 @@ pub use crate::look::icons::ADMIN_LOCK_ICON;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuAction {
     /// Dispatch this command with these arguments.
-    Command(Vec<(String, String)>),
+    Command(Vec<(String, OsString)>),
     /// Open the rename popover for one item.
     Rename { path: PathBuf },
     /// Open the new-folder popover in this folder.
@@ -63,11 +63,14 @@ pub struct ItemInfo {
     pub owner_uid: Option<u32>,
 }
 
-fn path_args(paths: &[PathBuf]) -> Vec<(String, String)> {
-    paths
-        .iter()
-        .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned()))
-        .collect()
+/// One `paths` argument per path, whatever bytes its name holds.
+pub fn path_args(paths: &[PathBuf]) -> Vec<(String, OsString)> {
+    paths.iter().map(|path| path_arg("paths", path)).collect()
+}
+
+/// A path as the argument `key`.
+pub fn path_arg(key: &str, path: &Path) -> (String, OsString) {
+    (key.to_string(), path.as_os_str().to_os_string())
 }
 
 fn item(label: &str, command: &'static str, action: MenuAction) -> MenuItem {
@@ -207,10 +210,7 @@ pub fn item_menu_for(
         menu.push(item(
             "Browse Contents",
             "nav.go",
-            MenuAction::Command(vec![(
-                "path".to_string(),
-                items[0].path.to_string_lossy().into_owned(),
-            )]),
+            MenuAction::Command(vec![path_arg("path", &items[0].path)]),
         ));
     }
 
@@ -223,18 +223,18 @@ pub fn item_menu_for(
     }
 
     if single_folder == Some(true) {
-        let folder = items[0].path.to_string_lossy().into_owned();
+        let folder = path_arg("path", &items[0].path);
         menu.push(item(
             "Open in New Tab",
             "tab.new",
-            MenuAction::Command(vec![("path".to_string(), folder.clone())]),
+            MenuAction::Command(vec![folder.clone()]),
         ));
         // Kyle (Nov 17): a folder's own menu opens that folder in a new
         // window; the empty-space menu's New Window opens home instead.
         menu.push(item(
             "Open in New Window",
             "window.new",
-            MenuAction::Command(vec![("path".to_string(), folder.clone())]),
+            MenuAction::Command(vec![folder.clone()]),
         ));
         if !in_admin
             && items[0]
@@ -245,7 +245,7 @@ pub fn item_menu_for(
             let mut admin = item(
                 "Open as Administrator",
                 "tab.open-as-admin",
-                MenuAction::Command(vec![("path".to_string(), folder)]),
+                MenuAction::Command(vec![folder]),
             );
             admin.icon = Some(ADMIN_LOCK_ICON);
             menu.push(admin);
@@ -311,11 +311,11 @@ pub fn item_menu_for(
     ));
 
     if single_folder == Some(true) {
-        let folder = items[0].path.to_string_lossy().into_owned();
+        let folder = path_arg("path", &items[0].path);
         menu.push(item(
             "Pin",
             "pins.add",
-            MenuAction::Command(vec![("path".to_string(), folder.clone())]),
+            MenuAction::Command(vec![folder.clone()]),
         ));
 
         // P2af: Disk Usage is next to Properties, for exactly one folder. It
@@ -323,7 +323,7 @@ pub fn item_menu_for(
         let mut usage = item(
             "Disk Usage",
             "app.disk-usage",
-            MenuAction::Command(vec![("path".to_string(), folder)]),
+            MenuAction::Command(vec![folder]),
         );
         usage.enabled = baobab;
         usage.tooltip = (!baobab).then_some(BAOBAB_MISSING);
@@ -339,10 +339,7 @@ pub fn item_menu_for(
             menu.push(item(
                 "Install with Gimbal Manager…",
                 "app.install-with-manager",
-                MenuAction::Command(vec![(
-                    "path".to_string(),
-                    items[0].path.to_string_lossy().into_owned(),
-                )]),
+                MenuAction::Command(vec![path_arg("path", &items[0].path)]),
             ));
         }
     } else if items.len() == 1
@@ -356,10 +353,7 @@ pub fn item_menu_for(
         menu.push(item(
             "Install with Gimbal Manager…",
             "app.install-with-manager",
-            MenuAction::Command(vec![(
-                "path".to_string(),
-                items[0].path.to_string_lossy().into_owned(),
-            )]),
+            MenuAction::Command(vec![path_arg("path", &items[0].path)]),
         ));
     }
 
@@ -404,14 +398,14 @@ pub fn background_menu_in_scope(
     in_admin: bool,
     show_hidden: bool,
 ) -> Vec<MenuItem> {
-    let folder_text = folder.to_string_lossy().into_owned();
+    let folder_arg = path_arg("path", folder);
     let mut menu = Vec::new();
 
     if !in_admin && folder_needs_admin {
         let mut admin = item(
             "Open as Administrator",
             "tab.open-as-admin",
-            MenuAction::Command(vec![("path".to_string(), folder_text.clone())]),
+            MenuAction::Command(vec![folder_arg.clone()]),
         );
         admin.icon = Some(ADMIN_LOCK_ICON);
         menu.push(admin);
@@ -457,7 +451,7 @@ pub fn background_menu_in_scope(
     let mut paste = item(
         "Paste",
         "file.paste",
-        MenuAction::Command(vec![("in".to_string(), folder_text.clone())]),
+        MenuAction::Command(vec![path_arg("in", folder)]),
     );
     paste.enabled = clipboard_has_files;
     menu.push(paste);
@@ -467,7 +461,7 @@ pub fn background_menu_in_scope(
     menu.push(item(
         "Pin This Folder",
         "pins.add",
-        MenuAction::Command(vec![("path".to_string(), folder_text.clone())]),
+        MenuAction::Command(vec![folder_arg.clone()]),
     ));
     menu.push(item(
         "Refresh",
@@ -478,7 +472,7 @@ pub fn background_menu_in_scope(
     let mut usage = item(
         "Disk Usage",
         "app.disk-usage",
-        MenuAction::Command(vec![("path".to_string(), folder_text.clone())]),
+        MenuAction::Command(vec![folder_arg.clone()]),
     );
     usage.enabled = baobab;
     usage.tooltip = (!baobab).then_some(BAOBAB_MISSING);
@@ -487,7 +481,7 @@ pub fn background_menu_in_scope(
     menu.push(item(
         "Properties",
         "file.properties",
-        MenuAction::Command(vec![("paths".to_string(), folder_text)]),
+        MenuAction::Command(vec![path_arg("paths", folder)]),
     ));
 
     // P2aj: the same app-wide switch as Ctrl+H and the Settings row. The
@@ -602,10 +596,7 @@ pub fn archive_background_menu(
         item(
             "Properties",
             "file.properties",
-            MenuAction::Command(vec![(
-                "paths".to_string(),
-                archive.to_string_lossy().into_owned(),
-            )]),
+            MenuAction::Command(vec![path_arg("paths", archive)]),
         ),
     ]
 }
@@ -758,7 +749,7 @@ mod tests {
         assert_eq!(browse.command, "nav.go");
         assert_eq!(
             browse.action,
-            MenuAction::Command(vec![("path".to_string(), "/tmp/report.docx".to_string())])
+            MenuAction::Command(vec![("path".to_string(), "/tmp/report.docx".into())])
         );
 
         let zip = item_menu(&[archive_file("a.zip")], Some(CURRENT_UID));
@@ -848,7 +839,7 @@ mod tests {
             .expect("the Open With entry");
         assert_eq!(
             entry.action,
-            MenuAction::Command(vec![("paths".to_string(), "/tmp/a.txt".to_string())])
+            MenuAction::Command(vec![("paths".to_string(), "/tmp/a.txt".into())])
         );
 
         let many = item_menu(
@@ -878,10 +869,7 @@ mod tests {
         assert_eq!(admin.icon, Some(ADMIN_LOCK_ICON));
         assert_eq!(
             admin.action,
-            MenuAction::Command(vec![(
-                "paths".to_string(),
-                "/tmp/root-owned.txt".to_string()
-            )])
+            MenuAction::Command(vec![("paths".to_string(), "/tmp/root-owned.txt".into())])
         );
     }
 
@@ -906,7 +894,7 @@ mod tests {
         assert_eq!(entry.icon, Some(ADMIN_LOCK_ICON));
         assert_eq!(
             entry.action,
-            MenuAction::Command(vec![("path".to_string(), "/tmp/root-docs".to_string())])
+            MenuAction::Command(vec![("path".to_string(), "/tmp/root-docs".into())])
         );
         assert!(
             !item_menu_in_scope(&[folder("root-docs")], Some(CURRENT_UID), true, true, false)
@@ -989,7 +977,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             new_window.action,
-            MenuAction::Command(vec![("path".to_string(), "/tmp/docs".to_string())])
+            MenuAction::Command(vec![("path".to_string(), "/tmp/docs".into())])
         );
         assert!(labels.contains(&"Pin"));
         assert!(labels.contains(&"Disk Usage"));
@@ -997,7 +985,7 @@ mod tests {
         let new_tab = menu.iter().find(|item| item.command == "tab.new").unwrap();
         assert_eq!(
             new_tab.action,
-            MenuAction::Command(vec![("path".to_string(), "/tmp/docs".to_string())])
+            MenuAction::Command(vec![("path".to_string(), "/tmp/docs".into())])
         );
     }
 
@@ -1036,7 +1024,7 @@ mod tests {
         assert_eq!(usage.tooltip, Some(BAOBAB_MISSING));
         assert_eq!(
             usage.action,
-            MenuAction::Command(vec![("path".to_string(), "/tmp/docs".to_string())])
+            MenuAction::Command(vec![("path".to_string(), "/tmp/docs".into())])
         );
     }
 
@@ -1051,9 +1039,9 @@ mod tests {
         assert_eq!(
             entry.action,
             MenuAction::Command(vec![
-                ("paths".to_string(), "/tmp/a".to_string()),
-                ("paths".to_string(), "/tmp/b".to_string()),
-                ("paths".to_string(), "/tmp/c".to_string()),
+                ("paths".to_string(), "/tmp/a".into()),
+                ("paths".to_string(), "/tmp/b".into()),
+                ("paths".to_string(), "/tmp/c".into()),
             ])
         );
     }
@@ -1324,7 +1312,7 @@ mod tests {
         assert_eq!(properties.label, "Properties");
         assert_eq!(
             properties.action,
-            MenuAction::Command(vec![("paths".to_string(), "/tmp".to_string())])
+            MenuAction::Command(vec![("paths".to_string(), "/tmp".into())])
         );
     }
 
@@ -1433,7 +1421,7 @@ mod tests {
             .expect("Properties");
         assert_eq!(
             properties.action,
-            MenuAction::Command(vec![("paths".to_string(), "/tmp/a.zip".to_string())])
+            MenuAction::Command(vec![("paths".to_string(), "/tmp/a.zip".into())])
         );
     }
 

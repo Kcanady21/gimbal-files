@@ -76,7 +76,7 @@ pub fn show_submenu(ui: &Rc<WindowUi>, anchor: &gtk::Widget, paths: Vec<PathBuf>
             take_down(&popover_click);
             ui_click.dispatch(
                 Caller::Ui,
-                Invocation::new("file.open-with", open_arguments(&app_id, &paths_click)),
+                Invocation::with_paths("file.open-with", open_arguments(&app_id, &paths_click)),
             );
         });
         menu.append(&button);
@@ -434,7 +434,7 @@ fn open_selected(
         process.dispatch_with_outcome(
             ui.id,
             Caller::Ui,
-            &Invocation::new("file.open-with", open_arguments(app_id, paths)),
+            &Invocation::with_paths("file.open-with", open_arguments(app_id, paths)),
         )
     });
     if matches!(outcome, Some(Outcome::Done))
@@ -444,13 +444,9 @@ fn open_selected(
     }
 }
 
-fn open_arguments(app_id: &str, paths: &[PathBuf]) -> Vec<(String, String)> {
-    let mut arguments = vec![("app".to_string(), app_id.to_string())];
-    arguments.extend(
-        paths
-            .iter()
-            .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned())),
-    );
+fn open_arguments(app_id: &str, paths: &[PathBuf]) -> Vec<(String, std::ffi::OsString)> {
+    let mut arguments = vec![("app".to_string(), app_id.into())];
+    arguments.extend(crate::fileops::menu::path_args(paths));
     arguments
 }
 

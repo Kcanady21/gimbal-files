@@ -4,6 +4,7 @@
 //! Errors name the command, the argument and the problem. A misspelled
 //! command also gets the closest name when the edit distance is 2 or less.
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -14,14 +15,29 @@ use super::{
 use crate::fileops::TrashUri;
 
 /// A command name and its `key=value` tokens, already split by the caller.
+///
+/// A value is a file system string, because a path argument is any file name
+/// the window can show. The CLI and the agent socket carry text, so theirs are
+/// always UTF-8; every argument that isn't a path must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     name: String,
-    arguments: Vec<(String, String)>,
+    arguments: Vec<(String, OsString)>,
 }
 
 impl Invocation {
     pub fn new(name: impl Into<String>, arguments: Vec<(String, String)>) -> Self {
+        Self::with_paths(
+            name,
+            arguments
+                .into_iter()
+                .map(|(key, value)| (key, value.into()))
+                .collect(),
+        )
+    }
+
+    /// An invocation from the window, whose paths may be any file name.
+    pub fn with_paths(name: impl Into<String>, arguments: Vec<(String, OsString)>) -> Self {
         Self {
             name: name.into(),
             arguments,
@@ -47,7 +63,7 @@ impl Invocation {
             if key.is_empty() {
                 return Err(CommandError::empty_argument_name(name, token));
             }
-            arguments.push((key.to_string(), value.to_string()));
+            arguments.push((key.to_string(), value.into()));
         }
 
         Ok(Self {
@@ -60,7 +76,7 @@ impl Invocation {
         &self.name
     }
 
-    pub fn arguments(&self) -> &[(String, String)] {
+    pub fn arguments(&self) -> &[(String, OsString)] {
         &self.arguments
     }
 }
@@ -412,20 +428,32 @@ pub(super) fn validate(
             .arguments()
             .iter()
             .filter(|(key, _)| key == argument.name)
-            .map(|(_, value)| value.as_str());
+            .map(|(_, value)| value.as_os_str());
+        // Only a path may be anything but text.
+        let text = |value: &OsStr| {
+            value.to_str().map(str::to_string).ok_or_else(|| {
+                CommandError::bad_value(
+                    name,
+                    argument.name,
+                    &value.to_string_lossy(),
+                    "expected UTF-8 text",
+                )
+            })
+        };
 
         let value = if matches!(argument.kind, ArgKind::Paths | ArgKind::TrashItems) {
-            let values: Vec<&str> = supplied.collect();
+            let values: Vec<&OsStr> = supplied.collect();
             if values.is_empty() {
                 None
             } else if argument.kind == ArgKind::TrashItems {
                 let mut items = Vec::with_capacity(values.len());
                 for value in values {
-                    items.push(TrashUri::parse(value).map_err(|error| {
+                    let value = text(value)?;
+                    items.push(TrashUri::parse(&value).map_err(|error| {
                         CommandError::bad_value(
                             name,
                             argument.name,
-                            value,
+                            &value,
                             format!("expected a trash item URI: {error}"),
                         )
                     })?);
@@ -440,7 +468,10 @@ pub(super) fn validate(
             }
         } else {
             match supplied.next() {
-                Some(value) => Some(parse_value(name, argument, value)?),
+                Some(value) if argument.kind == ArgKind::Path => {
+                    Some(Value::Path(parse_path(name, argument, value)?))
+                }
+                Some(value) => Some(parse_value(name, argument, &text(value)?)?),
                 None => None,
             }
         };
@@ -475,23 +506,25 @@ pub(super) fn validate(
     })
 }
 
-fn parse_path(command: &str, argument: &ArgSpec, text: &str) -> Result<PathBuf, CommandError> {
-    if text.is_empty() || !Path::new(text).is_absolute() {
+fn parse_path(command: &str, argument: &ArgSpec, path: &OsStr) -> Result<PathBuf, CommandError> {
+    if !Path::new(path).is_absolute() {
         Err(CommandError::bad_value(
             command,
             argument.name,
-            text,
+            &path.to_string_lossy(),
             "must be an absolute path",
         ))
     } else {
-        Ok(PathBuf::from(text))
+        Ok(PathBuf::from(path))
     }
 }
 
 fn parse_value(command: &str, argument: &ArgSpec, text: &str) -> Result<Value, CommandError> {
     match argument.kind {
-        ArgKind::Path => parse_path(command, argument, text).map(Value::Path),
-        ArgKind::Paths => parse_path(command, argument, text).map(|path| Value::Paths(vec![path])),
+        ArgKind::Path => parse_path(command, argument, text.as_ref()).map(Value::Path),
+        ArgKind::Paths => {
+            parse_path(command, argument, text.as_ref()).map(|path| Value::Paths(vec![path]))
+        }
         ArgKind::TrashItems => TrashUri::parse(text)
             .map(|uri| Value::TrashItems(vec![uri]))
             .map_err(|error| {

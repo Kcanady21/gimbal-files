@@ -37,6 +37,7 @@ use std::sync::Arc;
 
 use crate::commands;
 use crate::dnd::{self, DropIntent};
+use crate::fileops::menu::{path_arg, path_args};
 use crate::fileops::{self, FileOps, ProgressView, clipboard, dialogs, menu as menus, progress};
 use crate::folder::{ClickRequest, FolderView, is_hidden_name};
 use crate::frame::WindowUi;
@@ -1551,8 +1552,19 @@ impl Process {
         caller: Caller,
         invocation: Invocation,
     ) {
+        let ui = self.window(window);
+        let messages = ui.as_ref().map(|ui| ui.messages_shown());
         let outcome = self.dispatch_with_outcome(window, caller, &invocation);
         log_outcome(&invocation, &outcome);
+        // A menu entry or a key that did nothing says why, unless the handler
+        // already did.
+        if matches!(caller, Caller::Ui | Caller::Hotkey)
+            && let Some(ui) = ui
+            && Some(ui.messages_shown()) == messages
+            && let Some(why) = refusal_words(&outcome)
+        {
+            ui.show_summary(&why, None);
+        }
     }
 
     /// The same production path as [`Self::dispatch_for_window`], returning
@@ -2023,19 +2035,11 @@ impl Process {
             return;
         }
         for folder in folders {
-            let Some(path) = folder.to_str() else {
-                crate::log!(
-                    "dnd",
-                    "cannot pin the non-UTF-8 folder {}",
-                    folder.display()
-                );
-                continue;
-            };
             crate::log!("dnd", "pin {}", folder.display());
             self.dispatch_for_window(
                 window,
                 Caller::Ui,
-                Invocation::new("pins.add", vec![("path".to_string(), path.to_string())]),
+                Invocation::with_paths("pins.add", vec![path_arg("path", &folder)]),
             );
         }
     }
@@ -2277,8 +2281,6 @@ impl Process {
             crate::portal::picker::open_path(self, window, path);
             return;
         }
-        // A non-UTF-8 archive path cannot travel as a command argument. Enter
-        // it directly; the archive worker and model both carry PathBufs.
         // P2bq: only a plain archive (or an archive with no known type) is
         // entered; a `.docx` and other zip-based documents launch their app.
         if !self.focused_admin(window) && fm_core::archive::opens_as_folder(&path) {
@@ -2287,26 +2289,18 @@ impl Process {
         }
         match decision(path.is_dir(), path.is_file()) {
             OpenDecision::Navigate => {
-                if let Some(path) = path.to_str() {
-                    self.dispatch_for_window(
-                        window,
-                        Caller::Ui,
-                        Invocation::new("nav.go", vec![("path".to_string(), path.to_string())]),
-                    );
-                } else {
-                    self.nav_go_path(window, path);
-                }
+                self.dispatch_for_window(
+                    window,
+                    Caller::Ui,
+                    Invocation::with_paths("nav.go", vec![path_arg("path", &path)]),
+                );
             }
             OpenDecision::Launch => {
-                if let Some(path) = path.to_str() {
-                    self.dispatch_for_window(
-                        window,
-                        Caller::Ui,
-                        Invocation::new("file.open", vec![("paths".to_string(), path.to_string())]),
-                    );
-                } else {
-                    let _ = self.launch_file(&path);
-                }
+                self.dispatch_for_window(
+                    window,
+                    Caller::Ui,
+                    Invocation::with_paths("file.open", vec![path_arg("paths", &path)]),
+                );
             }
             OpenDecision::Missing => {
                 crate::log!("open", "{} is gone; nothing to open", path.display())
@@ -4322,6 +4316,17 @@ impl Process {
             .window_snapshot(window)
             .and_then(|window| window.tab(window.focused_tab).map(|tab| tab.folder.clone()))
             .unwrap_or_else(|| self.home());
+        // config.toml is text, so a pin's path has to be.
+        if command.name() == "pins.add"
+            && argument_path(command, "path")
+                .unwrap_or_else(|| current.clone())
+                .to_str()
+                .is_none()
+        {
+            return Outcome::Failed(
+                "this folder can't be pinned: its name has letters that can't be read".to_string(),
+            );
+        }
         let change = {
             let config = self.config.borrow();
             config::change_for(command, config.config(), &current)
@@ -4666,7 +4671,7 @@ impl Process {
                     .filter(|paths| !paths.is_empty())
                     .unwrap_or_else(|| self.selected_paths(window));
                 if paths.is_empty() {
-                    return Outcome::Failed("file.properties has nothing selected".to_string());
+                    return Outcome::Failed(NOTHING_SELECTED.to_string());
                 }
                 let Some(ui) = self.window(window) else {
                     return Outcome::Failed("file.properties has no window".to_string());
@@ -4767,7 +4772,7 @@ impl Process {
                 .filter(|paths| !paths.is_empty())
                 .unwrap_or_else(|| self.selected_paths(window));
             if paths.is_empty() {
-                return Outcome::Failed("file.open has nothing selected".to_string());
+                return Outcome::Failed(NOTHING_SELECTED.to_string());
             }
             let admin_tab = self.focused_admin(window);
             // Entering an archive is a normal tab action. A picker keeps
@@ -4859,7 +4864,7 @@ impl Process {
                 .filter(|paths| !paths.is_empty())
                 .unwrap_or_else(|| self.selected_paths(window));
             if paths.is_empty() {
-                return Outcome::Failed("file.open-with has nothing selected".to_string());
+                return Outcome::Failed(NOTHING_SELECTED.to_string());
             }
             let archive_entries: Vec<PathBuf> = paths
                 .iter()
@@ -5458,21 +5463,20 @@ impl Process {
         window: WindowId,
         caller: Caller,
         command: &CheckedCommand,
-    ) -> Result<Invocation, String> {
-        let mut arguments: Vec<(String, String)> = Vec::new();
+    ) -> Invocation {
+        let mut arguments: Vec<(String, OsString)> = Vec::new();
         for argument in command.arguments() {
             match &argument.value {
                 Value::Paths(paths) => {
-                    for path in paths {
-                        arguments.push((argument.name.to_string(), utf8_path(path)?));
-                    }
+                    arguments.extend(paths.iter().map(|path| path_arg(argument.name, path)));
                 }
                 Value::TrashItems(items) => {
                     for item in items {
-                        arguments.push((argument.name.to_string(), item.as_str().to_string()));
+                        arguments.push((argument.name.to_string(), item.as_str().into()));
                     }
                 }
-                value => arguments.push((argument.name.to_string(), value.to_string())),
+                Value::Path(path) => arguments.push(path_arg(argument.name, path)),
+                value => arguments.push((argument.name.to_string(), value.to_string().into())),
             }
         }
 
@@ -5484,30 +5488,28 @@ impl Process {
                 | "file.cut"
                 | "file.copy-to-clipboard" => {
                     if command.get("paths").is_none() {
-                        for path in self.selected_paths(window) {
-                            arguments.push(("paths".to_string(), utf8_path(&path)?));
-                        }
+                        arguments.extend(path_args(&self.selected_paths(window)));
                     }
                 }
                 "file.rename" => {
                     if command.get("path").is_none()
                         && let Some(path) = self.selected_paths(window).first()
                     {
-                        arguments.push(("path".to_string(), utf8_path(path)?));
+                        arguments.push(path_arg("path", path));
                     }
                 }
                 "file.new-folder" | "file.new-file" | "file.paste" => {
                     if command.get("in").is_none()
                         && let Some(folder) = self.current_folder(window)
                     {
-                        arguments.push(("in".to_string(), utf8_path(&folder)?));
+                        arguments.push(path_arg("in", &folder));
                     }
                 }
                 _ => {}
             }
         }
 
-        Ok(Invocation::new(command.name(), arguments))
+        Invocation::with_paths(command.name(), arguments)
     }
 
     fn request_from_command(
@@ -5516,11 +5518,17 @@ impl Process {
         caller: Caller,
         command: &CheckedCommand,
     ) -> Result<Option<Request>, String> {
-        let invocation = self.filled_invocation(window, caller, command)?;
+        let invocation = self.filled_invocation(window, caller, command);
         let checked = Registry::new()
             .validate(caller, &invocation)
             .map_err(|error| error.to_string())?;
-        let request = fm_core::fileops::request_for(&checked).map_err(|error| error.to_string())?;
+        let request = fm_core::fileops::request_for(&checked).map_err(|error| match error {
+            // Only the selection fills these, so there is none.
+            fm_core::fileops::RequestError::MissingArgument("path" | "paths") => {
+                NOTHING_SELECTED.to_string()
+            }
+            error => error.to_string(),
+        })?;
         // The tab a file operation acts on owns its access. A move or copy
         // started here names a destination elsewhere, which stays the user's
         // own path unless the operation is a paste into this tab.
@@ -5853,7 +5861,7 @@ impl Process {
                 }
             });
         if paths.is_empty() {
-            return Outcome::Failed(format!("{} has nothing selected", command.name()));
+            return Outcome::Failed(NOTHING_SELECTED.to_string());
         }
         let Some(ui) = self.window(window) else {
             return Outcome::Failed("the target window is gone".to_string());
@@ -6663,19 +6671,15 @@ impl Process {
         choice: fm_core::fileops::access::Choice,
     ) {
         use fm_core::fileops::access::Choice;
-        let paths_args = |paths: &[PathBuf]| -> Vec<(String, String)> {
-            paths
-                .iter()
-                .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned()))
-                .collect()
-        };
         let all = dialogs::request_paths(&blocked.request);
         let invocation = match (choice, &blocked.request) {
-            (Choice::DeleteAsAdmin, _) => Invocation::new("file.delete-as-admin", paths_args(&all)),
+            (Choice::DeleteAsAdmin, _) => {
+                Invocation::with_paths("file.delete-as-admin", path_args(&all))
+            }
             (Choice::CopyAsAdmin, Request::Copy { to, .. }) => {
-                let mut arguments = paths_args(&all);
-                arguments.push(("to".to_string(), to.to_string_lossy().into_owned()));
-                Invocation::new("file.copy-as-admin", arguments)
+                let mut arguments = path_args(&all);
+                arguments.push(path_arg("to", to));
+                Invocation::with_paths("file.copy-as-admin", arguments)
             }
             (Choice::MakeMine, request) => {
                 // The items without a problem go now, as asked; the others
@@ -6690,15 +6694,15 @@ impl Process {
                         None,
                     );
                 }
-                let mut arguments = paths_args(&blocked.blocked_paths());
+                let mut arguments = path_args(&blocked.blocked_paths());
                 match request {
                     Request::Move { to, .. } => {
-                        arguments.push(("then".to_string(), "move".to_string()));
-                        arguments.push(("to".to_string(), to.to_string_lossy().into_owned()));
+                        arguments.push(("then".to_string(), "move".into()));
+                        arguments.push(path_arg("to", to));
                     }
-                    _ => arguments.push(("then".to_string(), "trash".to_string())),
+                    _ => arguments.push(("then".to_string(), "trash".into())),
                 }
-                Invocation::new("file.take-ownership", arguments)
+                Invocation::with_paths("file.take-ownership", arguments)
             }
             _ => return,
         };
@@ -6856,6 +6860,22 @@ fn split_direction(name: &str) -> fm_core::workspace::FocusDir {
     }
 }
 
+/// A command that needs a selection and found none.
+const NOTHING_SELECTED: &str = "nothing is selected";
+
+/// Why a command did nothing, as the status line says it, or `None` when it
+/// did something.
+fn refusal_words(outcome: &Outcome) -> Option<String> {
+    let why = match outcome {
+        Outcome::Error(error) => error.to_string(),
+        Outcome::Failed(message) => message.trim_start_matches("refused: ").to_string(),
+        Outcome::Done | Outcome::DryRun(_) => return None,
+    };
+    let mut letters = why.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
+}
+
 fn log_outcome(invocation: &Invocation, outcome: &Outcome) {
     match outcome {
         Outcome::Error(error) => crate::log!("command", "{error}"),
@@ -6910,15 +6930,6 @@ pub(crate) fn picker_refusal(name: &str) -> Option<String> {
     } else {
         Some(format!("{name} is not available in the file chooser"))
     }
-}
-
-fn utf8_path(path: &Path) -> Result<String, String> {
-    path.to_str().map(str::to_string).ok_or_else(|| {
-        format!(
-            "a command argument cannot hold the non-UTF-8 name {}",
-            path.display()
-        )
-    })
 }
 
 /// The desktop entry fields that decide an application's administrator URL.
@@ -8947,6 +8958,150 @@ mod tests {
             ui.content().status_text_for_tests(),
             "Nothing was pasted: the routing test has no clipboard"
         );
+        ui.window().close();
+    }
+
+    #[test]
+    fn the_windows_commands_work_on_any_file_name() {
+        let scratch = search_scratch("odd-names-outer");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "app::tests::the_windows_commands_work_on_any_file_name_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("XDG_DATA_HOME", scratch.root.join("data"))
+            .output()
+            .expect("the owned commands widget process");
+        assert!(
+            output.status.success(),
+            "the file name regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Cut, copy, rename and delete, from a key and from the menu, on a name
+    /// that isn't UTF-8 (an old zip's, or an old drive's).
+    #[test]
+    #[ignore = "runs in its own process through the subprocess widget regression"]
+    fn the_windows_commands_work_on_any_file_name_inner() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = gtk_test_lock();
+        gtk::init().expect("the file name regression needs a GTK display");
+        adw::init().expect("libadwaita init");
+        let data = gtk::glib::user_data_dir();
+        let shown = data.display().to_string();
+        assert!(shown.starts_with("/tmp/gimbal-search-ui-odd-names-outer"));
+        let application = adw::Application::builder()
+            .application_id("org.gimbal.Files.NamesWidgetTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        application
+            .register(None::<&gio::Cancellable>)
+            .expect("register the owned non-unique test application");
+        let scratch = search_scratch("odd-names");
+        let folder = scratch.root.join("home");
+        let odd = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let process = gtk_search_process(
+            &scratch,
+            &application,
+            Rc::new(crate::search::SearchRuntime::production()),
+        );
+        let window = seed_gtk_window(&process, folder.clone());
+        let ui = process.window(window).expect("real window");
+        let fileops = process.fileops().expect("file operation worker");
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !done() {
+                let _ = fileops.poll_for_tests();
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: {}",
+                    ui.content().status_text_for_tests()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let select = |names: &[OsString]| {
+            let events = process.workspace.borrow_mut().selection_all(names);
+            process.apply_events(&events.expect("a selection"));
+        };
+
+        // A key with nothing selected says so.
+        process.dispatch_for_window(
+            window,
+            Caller::Hotkey,
+            Invocation::new("file.trash", Vec::new()),
+        );
+        assert_eq!(ui.content().status_text_for_tests(), "Nothing is selected");
+
+        // A key, on a selection where one name is odd.
+        let (one, plain) = (odd(b"Caf\x82.txt"), OsString::from("plain.txt"));
+        for name in [&one, &plain] {
+            std::fs::write(folder.join(name), "text").expect("a file");
+        }
+        select(&[one.clone(), plain.clone()]);
+        for command in ["file.cut", "file.copy-to-clipboard"] {
+            let outcome = process.dispatch_with_outcome(
+                window,
+                Caller::Hotkey,
+                &Invocation::new(command, Vec::new()),
+            );
+            assert_eq!(outcome, Outcome::Done, "{command}");
+        }
+        process.dispatch_for_window(
+            window,
+            Caller::Hotkey,
+            Invocation::new("file.trash", Vec::new()),
+        );
+        wait_for("both files go to the Trash", &|| {
+            !folder.join(&one).exists() && !folder.join(&plain).exists()
+        });
+        assert!(data.join("Trash/files").join(&one).is_file());
+
+        // The menu's own arguments: rename, then delete.
+        std::fs::write(folder.join(&one), "text").expect("a file");
+        let path = folder.join(&one);
+        process.dispatch_for_window(
+            window,
+            Caller::Ui,
+            Invocation::with_paths(
+                "file.rename",
+                vec![
+                    path_arg("path", &path),
+                    ("name".to_string(), "Caf\u{e9}.txt".into()),
+                ],
+            ),
+        );
+        wait_for("the rename", &|| folder.join("Caf\u{e9}.txt").is_file());
+
+        std::fs::write(&path, "text").expect("a file");
+        let menu = menus::item_menu(
+            &[menus::ItemInfo {
+                path: path.clone(),
+                is_dir: false,
+                is_file: true,
+                is_archive: false,
+                browse_contents: false,
+                owner_uid: None,
+            }],
+            None,
+        );
+        let delete = menu
+            .iter()
+            .find(|entry| entry.command == "file.trash")
+            .expect("Move to Trash");
+        let menus::MenuAction::Command(arguments) = &delete.action else {
+            panic!("a command");
+        };
+        process.dispatch_for_window(
+            window,
+            Caller::Ui,
+            Invocation::with_paths("file.trash", arguments.clone()),
+        );
+        wait_for("the menu's delete", &|| !path.exists());
         ui.window().close();
     }
 

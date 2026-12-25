@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(bound[0].1.name(), "view.set-opacity");
         assert_eq!(
             bound[0].1.arguments(),
-            &[("opacity".to_string(), "0.9".to_string())]
+            &[("opacity".to_string(), "0.9".into())]
         );
         assert_eq!(bound[1].0, "<Control>equal");
         assert_eq!(bound[1].1.name(), "view.zoom-in");

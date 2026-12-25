@@ -628,7 +628,12 @@ fn run_command(
             window,
             tab,
             command: invocation.name().to_string(),
-            arguments: invocation.arguments().to_vec(),
+            // The tokens were text, so nothing is lost.
+            arguments: invocation
+                .arguments()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.to_string_lossy().into_owned()))
+                .collect(),
             wait,
         },
     );

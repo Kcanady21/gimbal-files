@@ -15,7 +15,7 @@ use fm_core::fileops::{Decision, compress_file_name, default_compress_stem, is_v
 use gtk::{gdk, gio, glib};
 
 use crate::fileops::conflict::ConflictFlow;
-use crate::fileops::menu::{MenuAction, MenuItem};
+use crate::fileops::menu::{MenuAction, MenuItem, path_arg, path_args};
 use crate::frame::WindowUi;
 use crate::look::tokens::{DEFAULT_H, scaled};
 
@@ -124,7 +124,10 @@ pub fn show_menu(
 fn run_action(ui: &Rc<WindowUi>, anchor: &gtk::Widget, item: &MenuItem, at: Option<(f64, f64)>) {
     match &item.action {
         MenuAction::Command(arguments) => {
-            ui.dispatch(Caller::Ui, Invocation::new(item.command, arguments.clone()));
+            ui.dispatch(
+                Caller::Ui,
+                Invocation::with_paths(item.command, arguments.clone()),
+            );
         }
         MenuAction::Rename { path } => open_rename(ui, anchor, path),
         MenuAction::NewFolder { folder } => open_new_folder(ui, anchor, folder, at),
@@ -139,14 +142,6 @@ fn run_action(ui: &Rc<WindowUi>, anchor: &gtk::Widget, item: &MenuItem, at: Opti
 /// Rename through a small entry popover that pre-selects the name without its
 /// extension.
 pub fn open_rename(ui: &Rc<WindowUi>, anchor: &gtk::Widget, path: &Path) {
-    let Some(path_text) = path.to_str() else {
-        crate::log!(
-            "fileops",
-            "cannot rename a non-UTF-8 name: {}",
-            path.display()
-        );
-        return;
-    };
     let popover = gtk::Popover::new();
     popover.set_parent(anchor);
     let box_ = vbox(&["gl-menu"]);
@@ -167,7 +162,7 @@ pub fn open_rename(ui: &Rc<WindowUi>, anchor: &gtk::Widget, path: &Path) {
     let ui_rename = ui.clone();
     let popover_rename = popover.clone();
     let entry_rename = entry.clone();
-    let path_rename = path_text.to_string();
+    let path_rename = path.to_path_buf();
     rename.connect_clicked(move |_| {
         let name = entry_rename.text().to_string();
         take_down(&popover_rename);
@@ -180,7 +175,7 @@ pub fn open_rename(ui: &Rc<WindowUi>, anchor: &gtk::Widget, path: &Path) {
 
     let ui_enter = ui.clone();
     let popover_enter = popover.clone();
-    let path_enter = path_text.to_string();
+    let path_enter = path.to_path_buf();
     let entry_enter = entry.clone();
     entry.connect_activate(move |_| {
         let name = entry_enter.text().to_string();
@@ -218,19 +213,22 @@ fn rename_prefill(path: &Path) -> (String, i32) {
     (name, selection)
 }
 
-fn dispatch_rename(ui: &Rc<WindowUi>, path: &str, name: String) {
+fn dispatch_rename(ui: &Rc<WindowUi>, path: &Path, name: String) {
     if name.is_empty() {
         crate::log!("fileops", "an empty rename was ignored");
         return;
     }
+    // A name that isn't UTF-8 is shown with stand-ins for what can't be read.
+    // Leaving it as shown keeps the name; it doesn't write the stand-ins.
+    if path.to_str().is_none() && name == rename_prefill(path).0 {
+        crate::log!("fileops", "an unchanged rename was ignored");
+        return;
+    }
     ui.dispatch(
         Caller::Ui,
-        Invocation::new(
+        Invocation::with_paths(
             "file.rename",
-            vec![
-                ("path".to_string(), path.to_string()),
-                ("name".to_string(), name),
-            ],
+            vec![path_arg("path", path), ("name".to_string(), name.into())],
         ),
     );
 }
@@ -285,11 +283,6 @@ fn open_name_form(
     at: Option<(f64, f64)>,
     kind: NameKind,
 ) {
-    let Some(folder_text) = folder.to_str() else {
-        crate::log!("fileops", "cannot create an item in a non-UTF-8 path");
-        ui.show_summary("This folder's path cannot be used to create an item.", None);
-        return;
-    };
     // Keep the menu's click position. Anchoring to the whole scroller can
     // put the entry popover against the edge of the window.
     let popover = popover_at(anchor, at);
@@ -309,7 +302,7 @@ fn open_name_form(
     let ui_create = ui.clone();
     let popover_create = popover.clone();
     let entry_create = entry.clone();
-    let folder_create = folder_text.to_owned();
+    let folder_create = folder.to_path_buf();
     create.connect_clicked(move |_| {
         let name = entry_create.text().trim().to_string();
         take_down(&popover_create);
@@ -323,7 +316,7 @@ fn open_name_form(
     let ui_enter = ui.clone();
     let popover_enter = popover.clone();
     let entry_enter = entry.clone();
-    let folder_enter = folder_text.to_owned();
+    let folder_enter = folder.to_path_buf();
     entry.connect_activate(move |_| {
         let name = entry_enter.text().trim().to_string();
         take_down(&popover_enter);
@@ -342,19 +335,16 @@ fn open_name_form(
     entry.grab_focus();
 }
 
-fn dispatch_new_name(ui: &Rc<WindowUi>, folder: &str, name: String, kind: NameKind) {
+fn dispatch_new_name(ui: &Rc<WindowUi>, folder: &Path, name: String, kind: NameKind) {
     if name.is_empty() {
         crate::log!("fileops", "{}", kind.empty_log());
         return;
     }
     ui.dispatch(
         Caller::Ui,
-        Invocation::new(
+        Invocation::with_paths(
             kind.command(),
-            vec![
-                ("name".to_string(), name),
-                ("in".to_string(), folder.to_string()),
-            ],
+            vec![("name".to_string(), name.into()), path_arg("in", folder)],
         ),
     );
 }
@@ -537,13 +527,13 @@ fn dispatch_compress(ui: &Rc<WindowUi>, paths: &[PathBuf], name: String, kind: A
         crate::log!("fileops", "an empty archive name was ignored");
         return;
     }
-    let mut arguments: Vec<(String, String)> = paths
-        .iter()
-        .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned()))
-        .collect();
-    arguments.push(("name".to_string(), name));
-    arguments.push(("format".to_string(), compress_format(kind).to_string()));
-    ui.dispatch(Caller::Ui, Invocation::new("file.compress", arguments));
+    let mut arguments = path_args(paths);
+    arguments.push(("name".to_string(), name.into()));
+    arguments.push(("format".to_string(), compress_format(kind).into()));
+    ui.dispatch(
+        Caller::Ui,
+        Invocation::with_paths("file.compress", arguments),
+    );
 }
 
 fn compress_format(kind: ArchiveKind) -> &'static str {
@@ -601,12 +591,9 @@ fn choose_folder(ui: &Rc<WindowUi>, command: &'static str, paths: &[PathBuf]) {
                 crate::log!("fileops", "{command}: the chosen folder has no path");
                 return;
             };
-            let mut arguments: Vec<(String, String)> = paths
-                .iter()
-                .map(|path| ("paths".to_string(), path.to_string_lossy().into_owned()))
-                .collect();
-            arguments.push(("to".to_string(), folder.to_string_lossy().into_owned()));
-            ui_ok.dispatch(Caller::Ui, Invocation::new(command, arguments));
+            let mut arguments = path_args(&paths);
+            arguments.push(path_arg("to", &folder));
+            ui_ok.dispatch(Caller::Ui, Invocation::with_paths(command, arguments));
         },
     );
 }

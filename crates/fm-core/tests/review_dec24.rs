@@ -929,3 +929,44 @@ fn everything_works_in_a_folder_opened_through_a_link() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// 10. Names that aren't UTF-8
+// ---------------------------------------------------------------------------
+
+#[test]
+fn files_with_any_name_can_be_copied_moved_renamed_and_deleted() {
+    use std::os::unix::ffi::OsStrExt;
+    isolated(
+        "files_with_any_name_can_be_copied_moved_renamed_and_deleted",
+        |dirs| {
+            let odd = std::ffi::OsStr::from_bytes(b"Caf\x82.txt");
+            let (here, there) = (dirs.near.join("here"), dirs.near.join("there"));
+            fs::create_dir_all(&there).unwrap();
+            fs::create_dir_all(&here).unwrap();
+            fs::write(here.join(odd), "text").unwrap();
+            let mut operations = FileOperations::new();
+            succeed(&mut operations, &copy(vec![here.join(odd)], &there));
+            succeed(&mut operations, &mv(vec![there.join(odd)], &dirs.far));
+            assert_eq!(read(&dirs.far.join(odd)), "text");
+            let rename = Request::Rename {
+                path: here.join(odd),
+                name: "Caf\u{e9}.txt".into(),
+                scope: Scope::User,
+            };
+            succeed(&mut operations, &rename);
+            assert_eq!(names(&here), ["Caf\u{e9}.txt"]);
+            undo(&mut operations);
+            assert_eq!(read(&here.join(odd)), "text");
+            let trash = Request::Trash {
+                paths: vec![here.join(odd), dirs.far.join(odd)],
+                scope: Scope::User,
+            };
+            succeed(&mut operations, &trash);
+            assert_eq!(dirs.trashed().len(), 2);
+            undo(&mut operations);
+            assert_eq!(read(&here.join(odd)), "text");
+            assert_eq!(read(&dirs.far.join(odd)), "text");
+        },
+    );
+}

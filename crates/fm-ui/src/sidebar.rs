@@ -23,6 +23,7 @@ use fm_core::workspace::WindowId;
 
 use crate::app::Process;
 use crate::dnd;
+use crate::fileops::menu::{path_arg, path_args};
 use crate::look::css::bar_class;
 use crate::look::motion;
 use crate::look::tokens::*;
@@ -532,14 +533,12 @@ impl Sidebar {
                 let window = self.window;
                 button.connect_clicked(move |_| {
                     popover_for_button.popdown();
-                    let Some(arguments) = group_arguments(&paths) else {
-                        return;
-                    };
+                    let arguments = path_args(&paths);
                     if let Some(process) = process.upgrade() {
                         process.dispatch_for_window(
                             window,
                             Caller::Ui,
-                            Invocation::new("group.open", arguments),
+                            Invocation::with_paths("group.open", arguments),
                         );
                     }
                 });
@@ -558,14 +557,12 @@ impl Sidebar {
                 let window = self.window;
                 button.connect_clicked(move |_| {
                     popover_for_button.popdown();
-                    let Some(arguments) = single_path_argument(&path) else {
-                        return;
-                    };
+                    let arguments = vec![path_arg("path", &path)];
                     if let Some(process) = process.upgrade() {
                         process.dispatch_for_window(
                             window,
                             Caller::Ui,
-                            Invocation::new("tab.new", arguments),
+                            Invocation::with_paths("tab.new", arguments),
                         );
                     }
                 });
@@ -1403,34 +1400,6 @@ fn menu_action(label: &str, accessible: &str) -> gtk::Button {
     button.set_child(Some(&gtk::Label::new(Some(label))));
     button.update_property(&[gtk::accessible::Property::Label(accessible)]);
     button
-}
-
-fn group_arguments(paths: &[PathBuf]) -> Option<Vec<(String, String)>> {
-    let mut arguments = Vec::with_capacity(paths.len());
-    for path in paths {
-        let Some(text) = path.to_str() else {
-            crate::log!(
-                "sidebar",
-                "cannot open a non-UTF-8 path in a group: {}",
-                path.display()
-            );
-            return None;
-        };
-        arguments.push(("paths".to_string(), text.to_string()));
-    }
-    Some(arguments)
-}
-
-fn single_path_argument(path: &Path) -> Option<Vec<(String, String)>> {
-    let Some(text) = path.to_str() else {
-        crate::log!(
-            "sidebar",
-            "cannot open a non-UTF-8 path: {}",
-            path.display()
-        );
-        return None;
-    };
-    Some(vec![("path".to_string(), text.to_string())])
 }
 
 fn removal_invocation(action: DriveAction, device: &str) -> Invocation {
@@ -2299,14 +2268,12 @@ impl PinnedList {
                 let window = self.window;
                 button.connect_clicked(move |_| {
                     popover_for_button.popdown();
-                    let Some(arguments) = group_arguments(&paths) else {
-                        return;
-                    };
+                    let arguments = path_args(&paths);
                     if let Some(process) = process.upgrade() {
                         process.dispatch_for_window(
                             window,
                             Caller::Ui,
-                            Invocation::new("group.open", arguments),
+                            Invocation::with_paths("group.open", arguments),
                         );
                     }
                 });
@@ -2323,15 +2290,14 @@ impl PinnedList {
                 let unpin_path = path.clone();
                 unpin.connect_clicked(move |_| {
                     popover_for_unpin.popdown();
-                    let Some(path) = unpin_path.to_str().map(str::to_string) else {
-                        crate::log!("pins", "cannot unpin a non-UTF-8 path");
-                        return;
-                    };
                     if let Some(process) = process.upgrade() {
                         process.dispatch_for_window(
                             window,
                             Caller::Ui,
-                            Invocation::new("pins.remove", vec![("path".to_string(), path)]),
+                            Invocation::with_paths(
+                                "pins.remove",
+                                vec![path_arg("path", &unpin_path)],
+                            ),
                         );
                     }
                 });
@@ -2347,14 +2313,12 @@ impl PinnedList {
                 let window = self.window;
                 new_tab.connect_clicked(move |_| {
                     popover_for_tab.popdown();
-                    let Some(arguments) = single_path_argument(&expanded) else {
-                        return;
-                    };
+                    let arguments = vec![path_arg("path", &expanded)];
                     if let Some(process) = process.upgrade() {
                         process.dispatch_for_window(
                             window,
                             Caller::Ui,
-                            Invocation::new("tab.new", arguments),
+                            Invocation::with_paths("tab.new", arguments),
                         );
                     }
                 });
