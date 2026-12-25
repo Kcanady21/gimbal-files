@@ -1266,3 +1266,35 @@ fn a_sparse_file_stays_sparse_on_the_same_and_another_drive() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// 13. A folder copied into itself through a link
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_folder_never_goes_into_itself_through_a_link() {
+    isolated("a_folder_never_goes_into_itself_through_a_link", |dirs| {
+        let (real, link) = (dirs.near.join("real"), dirs.near.join("link"));
+        write(&real.join("sub/f.txt"), "x");
+        symlink(&real, &link).unwrap();
+        symlink(real.join("sub"), dirs.near.join("deep")).unwrap();
+        for is_move in [false, true] {
+            for to in [&link, &link.join("sub"), &dirs.near.join("deep")] {
+                let request = copy_or_move(is_move, vec![real.clone()], to);
+                let report = run(&mut FileOperations::new(), &request, Decision::Cancel);
+                match &report.items[0].outcome {
+                    ItemOutcome::Refused(why) => assert!(why.contains("inside itself"), "{why}"),
+                    other => panic!("{}: {other:?}", to.display()),
+                }
+            }
+        }
+        assert_eq!(names(&real), ["sub"]);
+        assert_eq!(names(&real.join("sub")), ["f.txt"]);
+        // The link itself may go there, and so may a neighbour.
+        write(&dirs.near.join("real2/f.txt"), "x");
+        for source in [link.clone(), dirs.near.join("real2")] {
+            succeed(&mut FileOperations::new(), &copy(vec![source], &link));
+        }
+        assert_eq!(names(&real), ["link", "real2", "sub"]);
+    });
+}

@@ -3613,6 +3613,14 @@ fn same_folder(one: &Path, other: &Path) -> bool {
         )
 }
 
+/// Every folder `to` is in, and itself, by identity and with links resolved.
+fn enclosing(to: &Path) -> HashSet<FileId> {
+    let real = fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
+    real.ancestors()
+        .filter_map(|folder| Some(file_id(&fs::metadata(folder).ok()?)))
+        .collect()
+}
+
 /// Every folder that holds one of `sources`, by identity: the folders its path
 /// names (a link among them as itself, since the path runs through it) and
 /// the ones they really are.
@@ -4437,6 +4445,7 @@ fn plan_copy_or_move(
     // are looked at directly, not through an `admin://` request.
     let look = if helper { Scope::User } else { scope };
     let holders = holders(paths);
+    let enclosing = enclosing(to);
 
     for source in unique_paths(paths) {
         let facts = path_facts(&source, look);
@@ -4454,7 +4463,9 @@ fn plan_copy_or_move(
             conflict = Some(Conflict::MissingDestination);
         } else {
             let is_folder = facts.is_dir && !facts.is_symlink;
-            if is_folder && to.starts_with(&source) {
+            let holds_target =
+                || fs::symlink_metadata(&source).is_ok_and(|m| enclosing.contains(&file_id(&m)));
+            if is_folder && (to.starts_with(&source) || holds_target()) {
                 conflict = Some(Conflict::FolderIntoItself);
             } else if source
                 .parent()
