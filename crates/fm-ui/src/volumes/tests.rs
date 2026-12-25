@@ -2195,3 +2195,36 @@ fn a_throttled_refresh_runs_at_most_once_per_interval() {
     volumes.refresh_usage_throttled(JOB_USAGE_REFRESH);
     assert_eq!(backend.usage_calls() - before, 1);
 }
+
+#[test]
+fn drive_labels_are_read_as_people_wrote_them() {
+    let root = PathBuf::from(format!("/tmp/gimbal-labels-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("by-label")).unwrap();
+    // What udev names the links, and what the drives are called.
+    let labels = [
+        (r"NVME\x203", "NVME 3"),
+        (r"01.\x29\x20Backup", "01.) Backup"),
+        (r"Fotos\xc3\xa4", "Fotos\u{e4}"),
+        (r"back\x5cslash", r"back\slash"),
+        ("Nvme-Storage-1", "Nvme-Storage-1"),
+        ("Musik\u{fc}", "Musik\u{fc}"),
+        // Not something udev writes: left as it is.
+        (r"odd\x2", r"odd\x2"),
+        (r"odd\xzz\n", r"odd\xzz\n"),
+    ];
+    for (index, (link, _)) in labels.iter().enumerate() {
+        let device = root.join(format!("sd{index}"));
+        std::fs::write(&device, "").unwrap();
+        std::os::unix::fs::symlink(&device, root.join("by-label").join(link)).unwrap();
+    }
+    std::os::unix::fs::symlink("nowhere", root.join("by-label/gone")).unwrap();
+    let found = super::drive_labels_from(&root.join("by-label"));
+    let real = std::fs::canonicalize(&root).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(found.len(), labels.len());
+    for (index, (_, label)) in labels.iter().enumerate() {
+        let device = real.join(format!("sd{index}")).display().to_string();
+        assert_eq!(found.get(&device).map(String::as_str), Some(*label));
+    }
+}

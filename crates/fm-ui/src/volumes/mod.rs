@@ -13,6 +13,8 @@ pub(crate) mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -124,6 +126,32 @@ pub trait Backend {
     }
 }
 
+/// The label behind a by-label name. udev writes every byte that doesn't
+/// belong in a device name as `\xNN`, so "NVME 3" is `NVME\x203` there.
+fn decode_label(name: &OsStr) -> String {
+    let bytes = name.as_bytes();
+    let mut label = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&first, after)) = rest.split_first() {
+        let decoded = after
+            .strip_prefix(b"x")
+            .and_then(|digits| std::str::from_utf8(digits.get(..2)?).ok())
+            .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_hexdigit()))
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match decoded {
+            Some(byte) if first == b'\\' => {
+                label.push(byte);
+                rest = &after[3..];
+            }
+            _ => {
+                label.push(first);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&label).into_owned()
+}
+
 /// Reads one by-label directory: each entry's name is a filesystem label and
 /// the symlink target canonicalizes to the `/dev/…` node it labels. A link
 /// that resolves nowhere is no label. When two labels name one device, the
@@ -135,7 +163,7 @@ fn drive_labels_from(directory: &Path) -> BTreeMap<String, String> {
         return BTreeMap::new();
     };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = decode_label(&entry.file_name());
         if name.trim().is_empty() {
             continue;
         }
