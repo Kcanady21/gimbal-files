@@ -4232,8 +4232,8 @@ fn child_one_trash() {
         counted: None,
         partial_note: None,
     };
-    let error = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled)).unwrap_err();
-    assert!(error.contains("cancelled"), "{error}");
+    let stop = home_trash::trash_to_home(&folder, &mut reporter, Some(&cancelled)).unwrap_err();
+    assert!(stop.cancelled, "{stop:?}");
     assert!(folder.join("sub/b.bin").is_file());
     assert_eq!(names_in(&trash.join("files")), ["a.txt"]);
     assert_eq!(names_in(&trash.join("info")), ["a.txt.trashinfo"]);

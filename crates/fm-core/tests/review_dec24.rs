@@ -633,8 +633,8 @@ fn a_delete_that_leaves_something_out_deletes_nothing() {
 
 const MIB: u64 = 1 << 20;
 
-/// Run `request`, cancelling once `after` bytes are done. Returns the report
-/// and how many bytes were done at the end.
+/// Run `request`, with Replace for every question, cancelling once `after`
+/// bytes are done. Returns the report and how many bytes were done at the end.
 fn cancel_after(operations: &mut FileOperations, request: &Request, after: u64) -> (Report, u64) {
     let plan = operations.plan(request);
     let cancellable = gio::Cancellable::new();
@@ -642,7 +642,7 @@ fn cancel_after(operations: &mut FileOperations, request: &Request, after: u64) 
     let report = operations
         .execute(
             &plan,
-            &Decisions::from_plan(&plan),
+            &all(&plan, Decision::Replace),
             &cancellable,
             |progress| {
                 done = progress.bytes_done;
@@ -1829,5 +1829,85 @@ fn a_resumed_item_replaces_another_of_its_job() {
             assert_eq!(read(&to.join("a.bin")), "second", "{role}");
             assert!(items.iter().all(|item| item.exists() != is_move), "{role}");
         }
+    });
+}
+
+/// Cancel while a file is on its way between another drive and the Trash, for
+/// a Replace or an undo: cancelled, not "1 failed", and it's where it was.
+#[test]
+fn a_cancel_on_the_way_to_or_from_the_trash_is_a_cancel() {
+    isolated(
+        "a_cancel_on_the_way_to_or_from_the_trash_is_a_cancel",
+        |dirs| {
+            let (new, old) = (dirs.near.join("film.mkv"), dirs.far.join("film.mkv"));
+            let size = |path: &Path| fs::metadata(path).map(|metadata| metadata.len()).ok();
+            let cancel = |operations: &mut FileOperations, request: &Request| {
+                let (report, _) = cancel_after(operations, request, 16 * MIB);
+                assert!(report.cancelled, "{request:?}: {:?}", report.lines());
+                assert_eq!(report.items[0].outcome, ItemOutcome::Cancelled);
+            };
+            write(&new, "new");
+            fs::write(&old, vec![7u8; 64 << 20]).unwrap();
+            for is_move in [true, false] {
+                let request = copy_or_move(is_move, vec![new.clone()], &dirs.far);
+                cancel(&mut FileOperations::new(), &request);
+                assert_eq!((size(&new), size(&old)), (Some(3), Some(64 * MIB)));
+                assert!(dirs.trashed().is_empty());
+            }
+
+            // The undo of a delete, which brings it back to its drive.
+            let mut operations = FileOperations::new();
+            let paths = vec![old.clone()];
+            let scope = Scope::User;
+            succeed(&mut operations, &Request::Trash { paths, scope });
+            cancel(&mut operations, &Request::Undo);
+            assert_eq!((size(&old), dirs.trashed().len()), (None, 1));
+
+            // The undo of a copy, which puts the copy in the Trash.
+            fs::write(&new, vec![7u8; 64 << 20]).unwrap();
+            succeed(&mut operations, &copy(vec![new.clone()], &dirs.far));
+            cancel(&mut operations, &Request::Undo);
+            assert_eq!((size(&old), dirs.trashed().len()), (Some(64 * MIB), 1));
+        },
+    );
+}
+
+/// Stop and Close while a Replace is putting the old file in the Trash, and
+/// again while the resume does: the next resume still carries out the answer.
+#[test]
+fn a_replace_stopped_by_closing_is_resumed_next_time() {
+    let test = "a_replace_stopped_by_closing_is_resumed_next_time";
+    isolated(test, |dirs| {
+        let (new, old) = (dirs.near.join("film.mkv"), dirs.far.join("film.mkv"));
+        if let Some(role) = &dirs.role {
+            let request = match journal::interrupted_jobs(&dirs.jobs()).first() {
+                Some(job) => Request::ResumeJob {
+                    journal: job.path.clone(),
+                },
+                None => mv(vec![new], &dirs.far),
+            };
+            assert_eq!(
+                role == "again",
+                matches!(request, Request::ResumeJob { .. })
+            );
+            journal::keep_stopped_jobs();
+            let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+            let (report, _) = cancel_after(&mut operations, &request, 16 * MIB);
+            assert!(report.cancelled, "{:?}", report.lines());
+            return;
+        }
+        write(&new, "new");
+        fs::write(&old, vec![7u8; 64 << 20]).unwrap();
+        for role in ["first", "again"] {
+            let stopped = dirs.another_process(test, role);
+            assert!(stopped.status.success(), "{role}: {stopped:?}");
+            assert_eq!(fs::metadata(&old).unwrap().len(), 64 * MIB, "{role}");
+            assert!(new.exists() && dirs.trashed().is_empty(), "{role}");
+        }
+        let report = resume(dirs);
+        assert!(report.all_succeeded(), "{:?}", report.lines());
+        assert_eq!(read(&old), "new");
+        assert!(!new.exists());
+        assert_eq!(dirs.trashed(), ["film.mkv"]);
     });
 }

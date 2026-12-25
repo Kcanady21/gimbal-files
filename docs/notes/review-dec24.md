@@ -210,11 +210,12 @@ wrong in every Undo of such a job, on one drive as well and in 0.5.1. **Not push
 | --- | --- | --- |
 | r2 1 | Two items with one name in one job, the second answered Replace. Between drives, the first was compared with the item that had replaced it: "both are kept" | The first is finished before the Replace trashes it (`Batch::settle_before_replacing`), in a resumed job too |
 | r2 1 | Undo took what the Replace had trashed for something that was there before the job. After a move, the first item's old place got the second one's contents, the first stayed in the target folder, and the second "couldn't be moved". After a copy, an Extract or a restore, the first stayed behind | Undo knows what the job had put there itself (`RecordBuilder::replace`): a moved item goes back to where it came from. A copy, or an item restored from the Trash, is in the Trash already, where an undo puts it |
+| r2 2 | Cancel while a file was on its way between another drive and the Trash, for a Replace, a restore or an undo, said "1 failed … cancelled". Stop and Close at that moment lost the job it said "can be resumed next time" (4 and r1 4, not finished there) | Cancelled, everything is where it was, and the job is offered again. The functions that go to and from the Trash say whether Cancel stopped them (`CopyStop`) instead of only why |
 Nothing was lost before either: what a Replace takes away is in the Trash.
 
 ### Checked
 
-- **[observed]** `scripts/check.sh`: "all checks passed", 1,554 tests, `headless.sh: private Broadway`, no
+- **[observed]** `scripts/check.sh`: "all checks passed", 1,556 tests, `headless.sh: private Broadway`, no
   `gtk4-broadwayd` left. Each new test fails without its fix, in a scratch copy.
 - **[observed]** 48 jobs (move and copy; one drive, another drive, and between the two; files and folders;
   two and three with one name, with and without one there before): 48 of 48 done and undone right. On
@@ -229,6 +230,8 @@ Nothing was lost before either: what a Replace takes away is in the Trash.
 - **[observed]** 2,000 files that each replace one: the same time as before, to within a second.
 - **[observed]** Live, the release build in the private setup: two `report.txt` cut from two folders and pasted,
   Replace, "Moved 2 items", Ctrl+Z, both back with their own contents. On one drive and between two.
+- **[observed]** Live: Replace of a 20 GB file on another drive, Quit and Stop and Close while it went to the
+  Trash. Both files stayed, no part was left, and the next launch's Resume finished it.
 ### Found, not fixed
 
 - **[observed]** The question for two picked items with one name says "already exists in the target folder",

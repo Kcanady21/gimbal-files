@@ -120,22 +120,22 @@ pub(super) fn trash_to_home(
     path: &Path,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<PathBuf, String> {
-    let reserved = reserve_for(path)?;
+) -> Result<PathBuf, CopyStop> {
+    let reserved = reserve_for(path).map_err(CopyStop::failed)?;
     // The job's record doesn't know this name, so a resume can't continue it.
     let note = reporter.partial_note.take();
     let copied = reserved.copy(path, reporter, cancellable, false);
     reporter.partial_note = note;
-    match copied {
-        Ok(Copied::Renamed) => return Ok(reserved.entry),
-        Ok(Copied::Staged) => {}
-        Err(stop) => return Err(stop.why),
+    if copied? == Copied::Renamed {
+        return Ok(reserved.entry);
     }
     // P2bn: on disk before it's put in the Trash and the original goes.
     flush(&reserved.staging);
-    reserved.place(path)?;
+    reserved.place(path).map_err(CopyStop::failed)?;
     flush(&reserved.entry);
-    reserved.remove_original(path, true)?;
+    reserved
+        .remove_original(path, true)
+        .map_err(CopyStop::failed)?;
     Ok(reserved.entry)
 }
 
@@ -289,9 +289,7 @@ pub(super) fn resume_trash(
         if gone && let Some(entry) = super::trashed_entry(&item.source) {
             return Ok(Resumed::Done(entry));
         }
-        return trash_to_home(&item.source, reporter, cancellable)
-            .map(Resumed::Done)
-            .map_err(CopyStop::failed);
+        return trash_to_home(&item.source, reporter, cancellable).map(Resumed::Done);
     };
     let reserved = Reserved {
         entry: entry.clone(),

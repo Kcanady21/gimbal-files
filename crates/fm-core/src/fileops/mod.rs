@@ -2144,9 +2144,9 @@ impl FileOperations {
                             builder.trashed.push(trashed);
                             report.items.push(done_result(step, None));
                         }
-                        Err(error) => {
+                        Err(stop) => {
                             track.mark(index, journal::ItemState::Failed);
-                            report.items.push(failed_result(step, &error));
+                            report.items.push(failed_result(step, &stop.why));
                         }
                     }
                 }
@@ -2285,22 +2285,17 @@ impl FileOperations {
                 }
 
                 if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
-                    match trash_and_record(
+                    let Some(trashed) = make_way(
+                        step,
                         &target,
                         plan.target_scope,
                         &mut reporter,
-                        Some(cancellable),
-                    ) {
-                        Ok(trashed) => builder.replace(trashed, again),
-                        Err(error) => {
-                            report.items.push(failed_result(
-                                step,
-                                &format!("could not trash the existing target: {error}"),
-                            ));
-                            reporter.item_finished();
-                            continue;
-                        }
-                    }
+                        cancellable,
+                        &mut report,
+                    ) else {
+                        continue;
+                    };
+                    builder.replace(trashed, again);
                 }
 
                 // GVfs restores by a move with no fallback, which fails when
@@ -2313,7 +2308,10 @@ impl FileOperations {
                 });
                 let restored = match across {
                     Some(local) => restore_files(&local, &target, &mut reporter, Some(cancellable)),
-                    None => self.trash.restore(&identity, &target, cancellable),
+                    None => self
+                        .trash
+                        .restore(&identity, &target, cancellable)
+                        .map_err(CopyStop::failed),
                 };
                 match restored {
                     Ok(()) => {
@@ -2337,10 +2335,13 @@ impl FileOperations {
                         }
                         report.items.push(done_result(step, Some(target)));
                     }
-                    Err(error) => {
-                        report
-                            .items
-                            .push(result(step, Some(target), ItemOutcome::Failed(error)));
+                    Err(stop) if stop.cancelled => {
+                        report.cancelled = true;
+                        report.items.push(cancelled_result(step));
+                    }
+                    Err(stop) => {
+                        let outcome = ItemOutcome::Failed(stop.why);
+                        report.items.push(result(step, Some(target), outcome));
                     }
                 }
                 reporter.item_finished();
@@ -2546,22 +2547,17 @@ impl FileOperations {
                 if decision == Some(Decision::Replace)
                     && path_exists(&final_target, plan.target_scope)
                 {
-                    match trash_and_record(
+                    let Some(trashed) = make_way(
+                        step,
                         &final_target,
                         plan.target_scope,
                         &mut reporter,
-                        Some(cancellable),
-                    ) {
-                        Ok(trashed) => builder.replace(trashed, again),
-                        Err(error) => {
-                            report.items.push(failed_result(
-                                step,
-                                &format!("could not trash the existing target: {error}"),
-                            ));
-                            reporter.item_finished();
-                            continue;
-                        }
-                    }
+                        cancellable,
+                        &mut report,
+                    ) else {
+                        continue;
+                    };
+                    builder.replace(trashed, again);
                 }
 
                 // A whole archive with a wrap folder is one call: it keeps
@@ -2928,18 +2924,17 @@ impl FileOperations {
 
             if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
                 batch.settle_before_replacing(&target, &mut track, &mut report, &mut builder);
-                match trash_and_record(&target, plan.target_scope, &mut reporter, Some(cancellable))
-                {
-                    Ok(trashed) => builder.replace(trashed, again),
-                    Err(error) => {
-                        report.items.push(failed_result(
-                            step,
-                            &format!("could not trash the existing target: {error}"),
-                        ));
-                        reporter.item_finished();
-                        continue;
-                    }
-                }
+                let Some(trashed) = make_way(
+                    step,
+                    &target,
+                    plan.target_scope,
+                    &mut reporter,
+                    cancellable,
+                    &mut report,
+                ) else {
+                    continue;
+                };
+                builder.replace(trashed, again);
             }
 
             if step.action == Action::Copy {
@@ -3345,12 +3340,17 @@ impl FileOperations {
                 batch.settle_before_replacing(planned, &mut track, &mut report, &mut builder);
                 match resume_target(item, planned, &mut reporter, cancellable) {
                     Ok(chosen) => target = Some(chosen),
-                    Err(why) => {
+                    Err(stop) if stop.cancelled => {
+                        report.cancelled = true;
+                        report.items.push(cancelled_result(step));
+                        continue;
+                    }
+                    Err(stop) => {
                         track.mark(index, journal::ItemState::Failed);
                         report.items.push(result(
                             step,
                             item.target.clone(),
-                            ItemOutcome::Refused(why),
+                            ItemOutcome::Refused(stop.why),
                         ));
                         reporter.item_finished();
                         continue;
@@ -3492,6 +3492,10 @@ impl FileOperations {
                 Action::Restore => match (source, target) {
                     (Some(source), Some(target)) => {
                         restore_files(&source, &target, &mut reporter, Some(cancellable))
+                            .map_err(|stop| {
+                                stopped = stop.cancelled;
+                                stop.why
+                            })
                             .map(|()| Some(target))
                     }
                     _ => Err("the undo step is incomplete".to_string()),
@@ -3511,6 +3515,10 @@ impl FileOperations {
                                 set_folder_mode(&source, metadata.mode() & 0o7777 | 0o200);
                             }
                             trash_path(&source, plan.scope, &mut reporter, Some(cancellable))
+                                .map_err(|stop| {
+                                    stopped = stop.cancelled;
+                                    stop.why
+                                })
                                 .map(|()| None)
                         }
                     }
@@ -6474,10 +6482,11 @@ fn move_item(
             }
             // An administrator source keeps today's rule: its trash, through
             // GVfs. If it can't be trashed, both copies stay.
-            if let Err(error) = trash_path(src, scope, reporter, gio::Cancellable::NONE) {
+            if let Err(stop) = trash_path(src, scope, reporter, gio::Cancellable::NONE) {
                 return Err(CopyStop::kept_both(format!(
-                    "copied to {} but could not trash the source, so both copies remain: {error}",
-                    dst.display()
+                    "copied to {} but could not trash the source, so both copies remain: {}",
+                    dst.display(),
+                    stop.why
                 )));
             }
             Ok(())
@@ -6495,7 +6504,7 @@ fn resume_target(
     planned: &Path,
     reporter: &mut Reporter<'_>,
     cancellable: &gio::Cancellable,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, CopyStop> {
     if !path_exists(planned, Scope::User) {
         return Ok(planned.to_path_buf());
     }
@@ -6504,7 +6513,7 @@ fn resume_target(
         // With a question to it, something is at the target either way.
         return match item.answer {
             None => Ok(planned.to_path_buf()),
-            Some(_) => Err("the source is gone".to_string()),
+            Some(_) => Err(CopyStop::failed("the source is gone")),
         };
     }
     match item.answer {
@@ -6513,22 +6522,25 @@ fn resume_target(
             let name = item.source.file_name().or(planned.file_name());
             let base = planned.with_file_name(name.unwrap_or_default());
             let is_folder = path_facts(&item.source, Scope::User).is_dir;
-            free_copy_name(&base, &HashSet::new(), Scope::User, is_folder)
+            free_copy_name(&base, &HashSet::new(), Scope::User, is_folder).map_err(CopyStop::failed)
         }
         Some(journal::Answer::Replace) => {
             let conflict = target_conflict(planned, &holders(std::slice::from_ref(&item.source)));
             if !conflict.allows(Decision::Replace) {
-                return Err(conflict.text().to_string());
+                return Err(CopyStop::failed(conflict.text()));
             }
             trash_and_record(planned, Scope::User, reporter, Some(cancellable))
                 .map(|_| planned.to_path_buf())
-                .map_err(|error| format!("could not trash the existing target: {error}"))
+                .map_err(|stop| CopyStop {
+                    why: format!("could not trash the existing target: {}", stop.why),
+                    ..stop
+                })
         }
-        None => Err(format!(
+        None => Err(CopyStop::failed(format!(
             "{} is already there, and it isn't known whether to keep or replace it, so both \
              were left as they are",
             planned.display()
-        )),
+        ))),
     }
 }
 
@@ -6649,7 +6661,7 @@ fn trash_path(
     scope: Scope,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<(), String> {
+) -> Result<(), CopyStop> {
     trash_routed(path, scope, reporter, cancellable).map(|_| ())
 }
 
@@ -6659,13 +6671,13 @@ fn trash_routed(
     scope: Scope,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, CopyStop> {
     match home_trash::route(path, scope) {
         home_trash::Route::Home => home_trash::trash_to_home(path, reporter, cancellable).map(Some),
         home_trash::Route::Gio => gfile(path, scope)
             .trash(gio::Cancellable::NONE)
             .map(|()| None)
-            .map_err(|error| error.to_string()),
+            .map_err(|error| CopyStop::failed(error.to_string())),
     }
 }
 
@@ -6701,7 +6713,7 @@ fn trash_and_record(
     scope: Scope,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<Trashed, String> {
+) -> Result<Trashed, CopyStop> {
     let at = SystemTime::now();
     // A file with several names may be in the Trash under another one already.
     let id = fs::symlink_metadata(path)
@@ -6724,6 +6736,31 @@ fn trash_and_record(
         entry_dev: entry.as_ref().map(|entry| entry.dev),
         entry_ino: entry.as_ref().map(|entry| entry.ino),
     })
+}
+
+/// Put what is in the way of an item answered Replace in the Trash. When that
+/// doesn't work the item goes no further, and `report` says why.
+fn make_way(
+    step: &Step,
+    target: &Path,
+    scope: Scope,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+    report: &mut Report,
+) -> Option<Trashed> {
+    match trash_and_record(target, scope, reporter, Some(cancellable)) {
+        Ok(trashed) => return Some(trashed),
+        Err(stop) if stop.cancelled => {
+            report.cancelled = true;
+            report.items.push(cancelled_result(step));
+        }
+        Err(stop) => {
+            let why = format!("could not trash the existing target: {}", stop.why);
+            report.items.push(failed_result(step, &why));
+        }
+    }
+    reporter.item_finished();
+    None
 }
 
 impl Trashed {
@@ -6862,20 +6899,22 @@ fn restore_files(
     original: &Path,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<(), String> {
+) -> Result<(), CopyStop> {
     if fs::symlink_metadata(original).is_ok() {
-        return Err("the original path is taken".to_string());
+        return Err(CopyStop::failed("the original path is taken"));
     }
 
     let info = trash_info_for(files)
-        .ok_or_else(|| "the trash entry has no information file".to_string())?;
+        .ok_or_else(|| CopyStop::failed("the trash entry has no information file"))?;
 
     match rename_own(files, original) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             copy_back(files, original, reporter, cancellable)?;
         }
-        Err(error) => return Err(format!("could not move it back: {error}")),
+        Err(error) => {
+            return Err(CopyStop::failed(format!("could not move it back: {error}")));
+        }
     }
     let _ = fs::remove_file(info);
     Ok(())
@@ -6889,7 +6928,7 @@ fn copy_back(
     original: &Path,
     reporter: &mut Reporter<'_>,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<(), String> {
+) -> Result<(), CopyStop> {
     let copied = copy_tree(
         files,
         original,
@@ -6898,31 +6937,35 @@ fn copy_back(
         Scope::User,
         cancellable,
     )
-    .map_err(|stop| stop.why)
     .and_then(
         |()| match cancellable.is_some_and(|cancellable| cancellable.is_cancelled()) {
-            true => Err("cancelled".to_string()),
+            true => Err(CopyStop::cancelled(false)),
             false => Ok(()),
         },
     )
     .map(|()| durable::flush(original));
-    if let Err(error) = copied {
+    if let Err(stop) = copied {
         let _ = home_trash::remove_copy(original);
-        return Err(format!(
-            "could not copy it back, so it stays in the Trash: {error}"
-        ));
+        let why = format!(
+            "could not copy it back, so it stays in the Trash: {}",
+            stop.why
+        );
+        return Err(CopyStop {
+            cancelled: stop.cancelled,
+            ..CopyStop::failed(why)
+        });
     }
     match home_trash::remove_after_copy(files, original) {
         Ok(()) => Ok(()),
         Err(home_trash::Removal::Mismatch(why)) => {
             let _ = home_trash::remove_copy(original);
-            Err(format!(
+            Err(CopyStop::failed(format!(
                 "the copy didn't match the item in the Trash ({why}), so it stays in the Trash"
-            ))
+            )))
         }
-        Err(home_trash::Removal::Partial(why)) => Err(format!(
+        Err(home_trash::Removal::Partial(why)) => Err(CopyStop::failed(format!(
             "it was copied back, but part of it couldn't be removed from the Trash: {why}"
-        )),
+        ))),
     }
 }
 
