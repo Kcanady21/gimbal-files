@@ -78,12 +78,20 @@ pub(super) fn route_for(
 
 /// Where Delete puts `path`.
 pub(super) fn route(path: &Path, scope: Scope) -> Route {
+    let device = |path: &Path| fs::symlink_metadata(path).ok().map(|item| item.dev());
+    route_from(path, scope, device)
+}
+
+/// Where Delete puts what is in `folder`.
+pub(super) fn route_in(folder: &Path, scope: Scope) -> Route {
+    route_from(folder, scope, device_near)
+}
+
+fn route_from(path: &Path, scope: Scope, device: impl Fn(&Path) -> Option<u64>) -> Route {
     if scope != Scope::User {
         return Route::Gio;
     }
-    let item = fs::symlink_metadata(path)
-        .ok()
-        .map(|metadata| metadata.dev());
+    let item = device(path);
     let network = path.starts_with(glib::user_runtime_dir().join("gvfs"));
     route_for(
         scope,

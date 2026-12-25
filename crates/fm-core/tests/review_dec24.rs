@@ -1926,3 +1926,92 @@ fn a_replace_stopped_by_closing_is_resumed_next_time() {
         assert_eq!(dirs.trashed(), ["film.mkv"]);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Round 3: what a Replace takes to the Trash is counted, and a crash then
+// leaves nothing behind
+// ---------------------------------------------------------------------------
+
+/// Run `request`, with Replace for every question. The last progress it tells
+/// about, after checking that it never says more is done than there is.
+fn last_progress(operations: &mut FileOperations, request: &Request) -> (u64, Option<u64>) {
+    let plan = operations.plan(request);
+    let mut last = (0, None);
+    let report = operations
+        .execute(
+            &plan,
+            &all(&plan, Decision::Replace),
+            &gio::Cancellable::new(),
+            |progress| {
+                last = (progress.bytes_done, progress.bytes_total);
+                assert!(last.1.is_some_and(|total| last.0 <= total), "{last:?}");
+            },
+        )
+        .unwrap();
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    last
+}
+
+/// The old file a Replace takes from another drive to the Trash is counted, and
+/// so is an item of the job that a later one replaces.
+#[test]
+fn the_total_counts_what_a_replace_takes_to_the_trash() {
+    isolated(
+        "the_total_counts_what_a_replace_takes_to_the_trash",
+        |dirs| {
+            let big = |path: &Path, mib: usize| {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, vec![7u8; mib << 20]).unwrap();
+            };
+            for is_move in [false, true] {
+                let to = dirs.far.join(is_move.to_string());
+                let items = ["one", "two"].map(|place| dirs.near.join(place).join("a.bin"));
+                big(&items[0], 1);
+                big(&items[1], 2);
+                big(&to.join("a.bin"), 9);
+                let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+                let request = copy_or_move(is_move, items.to_vec(), &to);
+                let (done, total) = last_progress(&mut operations, &request);
+                // The two, the old one, and the first of the two.
+                assert_eq!((done, total), (13 * MIB, Some(13 * MIB)), "{is_move}");
+            }
+
+            // A resumed job counts the same way.
+            let (new, old) = (dirs.near.join("film.mkv"), dirs.far.join("film.mkv"));
+            big(&new, 1);
+            big(&old, 9);
+            let journal = killed_job(dirs, JobKind::Copy, &[new], &dirs.far);
+            let mut record = JobRecord::parse(&read(&journal)).unwrap();
+            record.items[0].state = ItemState::Pending;
+            record.items[0].answer = Some(journal::Answer::Replace);
+            fs::write(&journal, record.to_toml()).unwrap();
+            let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+            let resumed = last_progress(&mut operations, &Request::ResumeJob { journal });
+            assert_eq!(resumed, (10 * MIB, Some(10 * MIB)));
+        },
+    );
+}
+
+/// An item answered Skip isn't part of the total.
+#[test]
+fn the_total_leaves_out_what_is_skipped() {
+    isolated("the_total_leaves_out_what_is_skipped", |dirs| {
+        for name in ["a.bin", "b.bin"] {
+            fs::write(dirs.near.join(name), vec![7u8; 1 << 20]).unwrap();
+        }
+        fs::write(dirs.far.join("a.bin"), "there before").unwrap();
+        let items = ["a.bin", "b.bin"].map(|name| dirs.near.join(name));
+        let mut operations = FileOperations::new();
+        let plan = operations.plan(&copy(items.to_vec(), &dirs.far));
+        let mut last = (0, None);
+        operations
+            .execute(
+                &plan,
+                &all(&plan, Decision::Skip),
+                &gio::Cancellable::new(),
+                |progress| last = (progress.bytes_done, progress.bytes_total),
+            )
+            .unwrap();
+        assert_eq!(last, (MIB, Some(MIB)));
+    });
+}

@@ -31,7 +31,7 @@ pub mod tree;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
@@ -2047,7 +2047,7 @@ impl FileOperations {
         // sizing the sources as the user first would count them short.
         let sizes = match copy_helper {
             true => Vec::new(),
-            false => plan_sizes(plan),
+            false => plan_sizes(plan, decisions),
         };
         let mut reporter = Reporter {
             progress: &mut progress,
@@ -3299,11 +3299,17 @@ impl FileOperations {
         // A resumed job has no undo.
         let mut builder = RecordBuilder::default();
         log_event(&format!("resuming {}", path.display()));
+        let mut sizer = Sizer::new(Scope::User);
         let sizes: Vec<TreeSize> = items
             .iter()
-            .map(|item| match item.state.unfinished() {
-                true => tree_size(&item.source),
-                false => TreeSize::default(),
+            .map(|item| match (item.state.unfinished(), &item.target) {
+                (true, Some(target)) if kind != journal::JobKind::Trash => {
+                    let replaces = item.state == journal::ItemState::Pending
+                        && item.answer == Some(journal::Answer::Replace);
+                    sizer.item(&item.source, target, replaces)
+                }
+                (true, _) => tree_size(&item.source),
+                (false, _) => TreeSize::default(),
             })
             .collect();
         let mut reporter = Reporter {
@@ -3461,7 +3467,7 @@ impl FileOperations {
             items_total: plan.steps.len(),
             items_done: 0,
             bytes_done: 0,
-            bytes_total: total_bytes(&plan_sizes(plan)),
+            bytes_total: total_bytes(&plan_sizes(plan, &Decisions::from_plan(plan))),
             no_space: false,
             counted: None,
             partial_note: None,
@@ -5718,8 +5724,48 @@ struct TreeSize {
     entries: u64,
 }
 
-/// What each step of `plan` copies, in the plan's order.
-fn plan_sizes(plan: &Plan) -> Vec<TreeSize> {
+impl std::ops::Add for TreeSize {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            entries: self.entries + other.entries,
+        }
+    }
+}
+
+/// Adds up what a job of copies takes, item by item.
+struct Sizer<'a> {
+    scope: Scope,
+    /// What the job itself will have put at each target by then.
+    put: HashMap<&'a Path, TreeSize>,
+}
+
+impl<'a> Sizer<'a> {
+    fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            put: HashMap::new(),
+        }
+    }
+
+    /// `source`, copied to `target`. When it replaces what is there, that is
+    /// copied as well if it goes to the Trash from another drive.
+    fn item(&mut self, source: &Path, target: &'a Path, replaces: bool) -> TreeSize {
+        let mine = tree_size(source);
+        let there = self.put.insert(target, mine);
+        let far = |folder| home_trash::route_in(folder, self.scope) == home_trash::Route::Home;
+        match replaces && target.parent().is_some_and(far) {
+            true => mine + there.unwrap_or_else(|| tree_size(target)),
+            false => mine,
+        }
+    }
+}
+
+/// What each step of `plan` copies, in the plan's order, now that its questions
+/// are answered: nothing when it doesn't run.
+fn plan_sizes(plan: &Plan, decisions: &Decisions) -> Vec<TreeSize> {
     let copies = plan
         .steps
         .iter()
@@ -5727,19 +5773,35 @@ fn plan_sizes(plan: &Plan) -> Vec<TreeSize> {
     // A delete that copies items from other drives into the Trash on
     // the main drive shows their bytes (P2bm).
     let trashes = !copies && matches!(plan.request, Request::Trash { .. });
+    let mut sizer = Sizer::new(plan.target_scope);
     plan.steps
         .iter()
         .map(|step| {
             let Some(source) = step.source.as_deref() else {
                 return TreeSize::default();
             };
-            let copied = copies
-                || trashes
+            if !copies {
+                let copied = trashes
                     && step.conflict.is_none()
                     && home_trash::route(source, plan.scope) == home_trash::Route::Home;
-            match copied {
-                true => tree_size(source),
-                false => TreeSize::default(),
+                return match copied {
+                    true => tree_size(source),
+                    false => TreeSize::default(),
+                };
+            }
+            let answer = step
+                .decision_key()
+                .and_then(|key| decisions.decision_for(&key));
+            match (step.conflict, answer, step.target.as_deref()) {
+                (None, _, Some(target)) => sizer.item(source, target, false),
+                (Some(conflict), Some(Decision::Replace), Some(target))
+                    if conflict.allows(Decision::Replace) =>
+                {
+                    sizer.item(source, target, true)
+                }
+                // It goes to another name.
+                (Some(_), Some(Decision::KeepBoth), _) | (None, _, None) => tree_size(source),
+                _ => TreeSize::default(),
             }
         })
         .collect()

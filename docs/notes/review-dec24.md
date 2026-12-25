@@ -238,7 +238,7 @@ Nothing was lost before either: what a Replace takes away is in the Trash.
   though nothing is there yet. Replace then puts the first of the two in the Trash, which it doesn't say. **Fixed in
   round 3.**
 - **[observed]** While a Replace takes a big file on another drive to the Trash, that file counts as done but
-  not in the total: Quit said "10.3 GB of 13 bytes is done".
+  not in the total: Quit said "10.3 GB of 13 bytes is done". **Fixed in round 3.**
 - **[observed]** Killed (or a power cut) at that same moment, the part that was copied stays hidden in
   `Trash/.gimbal-part`, with its unused name in `Trash/info`. The resume does the Replace again, and nothing is
   lost, but nothing removes them either. 0.5.1 does the same.
@@ -252,3 +252,4 @@ Kyle, about the list just above: "Fix all three first". **Not pushed, not releas
 | # | Was | Now |
 | --- | --- | --- |
 | r3 1 | Two picked items with one name: the question said one "already exists in the target folder", with nothing there, and not that Replace puts the other picked one in the Trash | "More than one “report.txt”. Another item you're moving has this name too. Replace keeps the one from “two” and puts the other in the Trash." It follows the answers before it: with one there already, the first question is about that one, and only after a Replace is the second about the first item. The plan knows it (`Conflict::AnotherItem`), so a dry run says "another item of this job has the same name" |
+| r3 2 | "10.3 GB of 13 bytes is done" | What a Replace takes to the Trash from another drive is part of its item's size (`Sizer`), in a resumed job too, and a skipped item isn't counted. Finished copies don't wait for such a Replace any more either (r1 1) |
