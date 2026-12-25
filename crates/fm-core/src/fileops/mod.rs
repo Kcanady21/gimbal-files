@@ -1496,6 +1496,8 @@ impl std::error::Error for ExecuteError {}
 /// One item GIO put in the trash, and enough to find it again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Trashed {
+    /// Where an undo puts it: where it was trashed from, or where the same job
+    /// had moved it from just before ([`RecordBuilder::replace`]).
     original: PathBuf,
     at: SystemTime,
     /// The `files/<name>` path discovered just after trashing. The undo
@@ -2225,7 +2227,7 @@ impl FileOperations {
                         continue;
                     }
                 }
-                claimed.insert(target.clone());
+                let again = !claimed.insert(target.clone());
 
                 // Revalidate the exact identity after the human made any
                 // target decision. A changed item is refused, never deleted or
@@ -2289,7 +2291,7 @@ impl FileOperations {
                         &mut reporter,
                         Some(cancellable),
                     ) {
-                        Ok(trashed) => builder.replaced.push(trashed),
+                        Ok(trashed) => builder.replace(trashed, again),
                         Err(error) => {
                             report.items.push(failed_result(
                                 step,
@@ -2531,7 +2533,7 @@ impl FileOperations {
                         }
                     }
                 }
-                claimed.insert(final_target.clone());
+                let again = !claimed.insert(final_target.clone());
 
                 // Before a Replace trashes anything.
                 if !path_exists(&archive, plan.scope) {
@@ -2550,7 +2552,7 @@ impl FileOperations {
                         &mut reporter,
                         Some(cancellable),
                     ) {
-                        Ok(trashed) => builder.replaced.push(trashed),
+                        Ok(trashed) => builder.replace(trashed, again),
                         Err(error) => {
                             report.items.push(failed_result(
                                 step,
@@ -2880,7 +2882,7 @@ impl FileOperations {
                     }
                 }
             }
-            claimed.insert(target.clone());
+            let again = !claimed.insert(target.clone());
 
             if step.action == Action::NewFile {
                 match create_empty_file(&target, plan.target_scope) {
@@ -2925,9 +2927,10 @@ impl FileOperations {
             }
 
             if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
+                batch.settle_before_replacing(&target, &mut track, &mut report, &mut builder);
                 match trash_and_record(&target, plan.target_scope, &mut reporter, Some(cancellable))
                 {
-                    Ok(trashed) => builder.replaced.push(trashed),
+                    Ok(trashed) => builder.replace(trashed, again),
                     Err(error) => {
                         report.items.push(failed_result(
                             step,
@@ -3339,6 +3342,7 @@ impl FileOperations {
                 && item.state == journal::ItemState::Pending
                 && let Some(planned) = &item.target
             {
+                batch.settle_before_replacing(planned, &mut track, &mut report, &mut builder);
                 match resume_target(item, planned, &mut reporter, cancellable) {
                     Ok(chosen) => target = Some(chosen),
                     Err(why) => {
@@ -5176,6 +5180,33 @@ struct RecordBuilder {
 }
 
 impl RecordBuilder {
+    /// A Replace put `trashed` in the Trash. An undo puts it back, unless it was
+    /// an earlier item of this job, which went to the same place (`again`): one
+    /// that was moved goes back to where it came from, and a copy is in the
+    /// Trash already, where an undo puts it.
+    fn replace(&mut self, mut trashed: Trashed, again: bool) {
+        if again {
+            let place = trashed.original.clone();
+            if let Some(at) = self.move_pairs.iter().position(|(_, to)| *to == place) {
+                trashed.original = self.move_pairs.remove(at).0;
+            } else if self.forget(&place) {
+                return;
+            }
+        }
+        self.replaced.push(trashed);
+    }
+
+    /// Drop what this job copied or restored to `place`. Whether it had.
+    fn forget(&mut self, place: &Path) -> bool {
+        let made =
+            |record: &Self| record.copies.len() + record.arrived.len() + record.restored.len();
+        let before = made(self);
+        self.copies.retain(|copy| copy != place);
+        self.arrived.retain(|copy| copy != place);
+        self.restored.retain(|item| item.path != place);
+        made(self) < before
+    }
+
     fn into_record(
         self,
         request: &Request,

@@ -4,9 +4,10 @@
 //! Files picked one by one each cost two journal writes (about 17 ms) and a
 //! `sync --file-system` (about 6 ms), so 500 small files took 12 seconds. Now
 //! the job goes on copying while the finished copies wait in a [`Batch`], which
-//! is settled every [`BATCH_ITEMS`] items or [`BATCH_TIME`], and before an item
-//! that will take a while: one flush for all of them, one journal write, and
-//! only then are the originals removed. The rules of P2bn stay:
+//! is settled every [`BATCH_ITEMS`] items or [`BATCH_TIME`], before an item that
+//! will take a while, and before one that replaces a copy in it: one flush for
+//! all of them, one journal write, and only then are the originals removed. The
+//! rules of P2bn stay:
 //!
 //! - an item is `Copying` in the journal before anything is written at its
 //!   target ([`Track::begin`] writes that ahead for the items that follow);
@@ -218,6 +219,21 @@ impl Batch {
                 .since
                 .is_some_and(|since| since.elapsed() >= BATCH_TIME)
         {
+            self.settle(track, report, builder);
+        }
+    }
+
+    /// Settle the batch before a Replace puts what's at `target` in the Trash,
+    /// when that is a copy in it: two items of a job can have one name. Until
+    /// then the first one's original is still to be compared with its copy.
+    pub(super) fn settle_before_replacing(
+        &mut self,
+        target: &Path,
+        track: &mut Track,
+        report: &mut Report,
+        builder: &mut RecordBuilder,
+    ) {
+        if self.waiting.iter().any(|item| item.target == target) {
             self.settle(track, report, builder);
         }
     }

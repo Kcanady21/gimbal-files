@@ -132,6 +132,14 @@ fn restore_same_original_replace_applies_only_to_its_item() {
 }
 
 #[test]
+fn restore_same_original_replaced_by_the_next_is_undone() {
+    parent(
+        "restore-same-original-replaced",
+        "child_restore_same_original_replaced",
+    );
+}
+
+#[test]
 fn an_empty_keeps_later_entries_and_never_follows_a_symlink_out() {
     parent("empty-snapshot", "child_empty_snapshot_and_symlink");
 }
@@ -664,6 +672,47 @@ fn child_restore_same_original_replace() {
             .collect::<Vec<_>>(),
         vec!["trash:///second.txt"]
     );
+}
+
+/// Two versions of one file restored together, the second answered Replace: the
+/// undo leaves nothing where nothing was, and both are in the Trash again.
+#[test]
+#[ignore]
+fn child_restore_same_original_replaced() {
+    let scratch = scratch();
+    let folder = scratch.join("same-original-replaced");
+    fs::create_dir_all(&folder).unwrap();
+    let target = folder.join("same.txt");
+
+    let backend = backend(&scratch);
+    backend.add_file("first.txt", &target, "2026-11-02T10:00:00", "first");
+    backend.add_file("second.txt", &target, "2026-11-02T10:01:00", "second");
+    let items = backend.list().unwrap();
+    let mut operations = FileOperations::with_trash_backend(Box::new(backend.clone()));
+    let request = Request::Restore {
+        items: items.iter().map(|item| item.identity().clone()).collect(),
+    };
+    let plan = operations.plan(&request);
+    assert_eq!(plan.decisions().count(), 1);
+    let mut decisions = Decisions::from_plan(&plan);
+    let key = decisions.next_unanswered().unwrap().clone();
+    decisions.answer(&key, Decision::Replace, false);
+
+    let report = run(&mut operations, &request, &decisions);
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "second");
+    assert!(backend.list().unwrap().is_empty());
+
+    let report = run(&mut operations, &Request::Undo, &Decisions::new(Vec::new()));
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(!target.exists());
+    let trash = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap()).join("Trash/files");
+    let mut trashed: Vec<String> = fs::read_dir(trash)
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    trashed.sort();
+    assert_eq!(trashed, ["first", "second"]);
 }
 
 #[test]

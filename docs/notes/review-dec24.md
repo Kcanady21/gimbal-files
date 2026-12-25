@@ -195,9 +195,48 @@ commit each, **not pushed, not released**.
 - **[observed]** Two items with one name in one move between drives, the second answered Replace: the
   first one's copy is trashed while it still waits for its group, so the first is reported as "the
   original didn't match the copy, so both are kept". Nothing is lost (its original stays, and its copy is
-  in the Trash), but before the groups (11) it was simply moved. Settling the group before a Replace
-  would fix it (probe `q3_`).
+  in the Trash), but before the groups (11) it was simply moved. **Fixed in round 2.**
 - **[read]** `folder/view.rs` writes "too large to drag" into the status line by itself, past the rule
   of 3.
 - **[read]** A folder that holds both `a.txt` and somebody's own `.a.txt.gimbal-part`: copying `a.txt`
   may remove the copy of the other. A move then keeps the originals.
+
+## Round 2 of the check (Dec 25)
+
+Kyle, about the first bullet just above: "Let's fix the small thing too". Its cause turned out to be
+wrong in every Undo of such a job, on one drive as well and in 0.5.1. **Not pushed, not released.**
+
+| # | Was | Now |
+| --- | --- | --- |
+| r2 1 | Two items with one name in one job, the second answered Replace. Between drives, the first was compared with the item that had replaced it: "both are kept" | The first is finished before the Replace trashes it (`Batch::settle_before_replacing`), in a resumed job too |
+| r2 1 | Undo took what the Replace had trashed for something that was there before the job. After a move, the first item's old place got the second one's contents, the first stayed in the target folder, and the second "couldn't be moved". After a copy, an Extract or a restore, the first stayed behind | Undo knows what the job had put there itself (`RecordBuilder::replace`): a moved item goes back to where it came from. A copy, or an item restored from the Trash, is in the Trash already, where an undo puts it |
+Nothing was lost before either: what a Replace takes away is in the Trash.
+
+### Checked
+
+- **[observed]** `scripts/check.sh`: "all checks passed", 1,554 tests, `headless.sh: private Broadway`, no
+  `gtk4-broadwayd` left. Each new test fails without its fix, in a scratch copy.
+- **[observed]** 48 jobs (move and copy; one drive, another drive, and between the two; files and folders;
+  two and three with one name, with and without one there before): 48 of 48 done and undone right. On
+  `bf8d214` 42 were done right and none was undone right; on `924e607` 48 and none.
+- **[observed]** About 3,000 random jobs (2 to 9 items, three names, files and folders from two drives, random
+  answers) against a small model of what should be where: every one right, nothing lost, every Undo back to
+  the exact state before. On `bf8d214` about three of four were wrong.
+- **[observed]** 252 jobs of 36 items, 12 names from 3 folders, killed part way (a third of them again during
+  the resume): every resume finished with every file where it belongs, and none lost.
+- **[observed]** The second item can't be read, or Cancel stops it, or the first is saved again before it's
+  replaced, or something new is at an old place when Undo runs: what can go back goes back, each by itself.
+- **[observed]** 2,000 files that each replace one: the same time as before, to within a second.
+- **[observed]** Live, the release build in the private setup: two `report.txt` cut from two folders and pasted,
+  Replace, "Moved 2 items", Ctrl+Z, both back with their own contents. On one drive and between two.
+### Found, not fixed
+
+- **[observed]** The question for two picked items with one name says "already exists in the target folder",
+  though nothing is there yet. Replace then puts the first of the two in the Trash, which it doesn't say.
+- **[observed]** While a Replace takes a big file on another drive to the Trash, that file counts as done but
+  not in the total: Quit said "10.3 GB of 13 bytes is done".
+- **[observed]** Killed (or a power cut) at that same moment, the part that was copied stays hidden in
+  `Trash/.gimbal-part`, with its unused name in `Trash/info`. The resume does the Replace again, and nothing is
+  lost, but nothing removes them either. 0.5.1 does the same.
+- **[observed]** Killed while the journal is being written, its temporary file stays in the jobs folder. 0.5.1
+  does the same.

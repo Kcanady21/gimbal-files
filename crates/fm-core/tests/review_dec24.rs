@@ -1675,3 +1675,159 @@ fn a_file_stopped_by_closing_is_continued_next_time() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------
+// Round 2: an item that replaces another item of its own job
+// ---------------------------------------------------------------------------
+
+/// The files and folders in `folder`, and what each file says.
+fn contents(folder: &Path) -> Vec<(String, String)> {
+    let text = |name: &String| fs::read_to_string(folder.join(name)).unwrap_or_default();
+    everything_in(folder)
+        .into_iter()
+        .map(|name| (name.clone(), text(&name)))
+        .collect()
+}
+
+/// Items with one name from three folders, all answered Replace: each is done,
+/// and an undo puts each back where it was.
+#[test]
+fn items_that_replace_each_other_can_be_undone() {
+    isolated("items_that_replace_each_other_can_be_undone", |dirs| {
+        let drives = [
+            (&dirs.near, &dirs.near),
+            (&dirs.near, &dirs.far),
+            (&dirs.far, &dirs.near),
+        ];
+        for is_move in [true, false] {
+            for (n, (from, to)) in drives.into_iter().enumerate() {
+                let from = from.join(format!("from-{is_move}-{n}"));
+                let to = to.join(format!("to-{is_move}-{n}"));
+                let mut items = Vec::new();
+                // Of three sizes, so that none passes for a copy of another.
+                for (place, text) in [("one", "1"), ("two", "22"), ("three", "333")] {
+                    write(&from.join(place).join("a.txt"), text);
+                    write(&from.join(place).join("folder").join(place), text);
+                    items.extend(["a.txt", "folder"].map(|name| from.join(place).join(name)));
+                }
+                write(&to.join("a.txt"), "there before");
+                let before = [&from, &to].map(|folder| contents(folder));
+
+                let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+                let request = copy_or_move(is_move, items.clone(), &to);
+                let report = run(&mut operations, &request, Decision::Replace);
+                assert!(report.all_succeeded(), "{to:?}: {:?}", report.lines());
+                assert_eq!(everything_in(&to), ["a.txt", "folder/", "folder/three"]);
+                assert_eq!(read(&to.join("a.txt")), "333");
+                assert!(items.iter().all(|item| item.exists() != is_move));
+
+                undo(&mut operations);
+                let after = [&from, &to].map(|folder| contents(folder));
+                assert_eq!(after, before);
+                assert!(!is_move || dirs.trashed().is_empty());
+            }
+        }
+    });
+}
+
+/// The second item can't be moved, after the first had made way for it: an
+/// undo still puts the first back where it came from.
+#[test]
+fn an_item_replaced_for_one_that_fails_can_be_undone() {
+    isolated(
+        "an_item_replaced_for_one_that_fails_can_be_undone",
+        |dirs| {
+            for to in [dirs.near.join("to"), dirs.far.join("to")] {
+                let [one, two] = ["one", "two"].map(|place| dirs.near.join(place).join("a.txt"));
+                write(&one, "1");
+                write(&two, "22");
+                fs::create_dir(&to).unwrap();
+                // Neither a rename nor a copy works.
+                set_mode(&two, 0);
+                set_mode(two.parent().unwrap(), 0o500);
+                let mut operations = FileOperations::new();
+                let request = mv(vec![one.clone(), two.clone()], &to);
+                let report = run(&mut operations, &request, Decision::Replace);
+                assert_eq!(report.items[0].outcome, ItemOutcome::Done);
+                assert!(matches!(report.items[1].outcome, ItemOutcome::Failed(_)));
+                set_mode(two.parent().unwrap(), 0o700);
+                set_mode(&two, 0o600);
+
+                undo(&mut operations);
+                assert_eq!([read(&one), read(&two)], ["1", "22"]);
+                assert!(names(&to).is_empty() && dirs.trashed().is_empty());
+            }
+        },
+    );
+}
+
+/// Two files with one name picked in two folders of an archive.
+#[test]
+fn an_extracted_file_that_replaces_another_can_be_undone() {
+    isolated(
+        "an_extracted_file_that_replaces_another_can_be_undone",
+        |dirs| {
+            let photos = dirs.near.join("photos");
+            write(&photos.join("one/a.txt"), "1");
+            write(&photos.join("two/a.txt"), "22");
+            let to = dirs.near.join("to");
+            fs::create_dir(&to).unwrap();
+            let mut operations = FileOperations::new();
+            succeed(
+                &mut operations,
+                &Request::Compress {
+                    paths: vec![photos],
+                    name: "photos.zip".into(),
+                    kind: fm_core::archive::ArchiveKind::Zip,
+                    scope: Scope::User,
+                },
+            );
+            let request = Request::Extract {
+                archive: dirs.near.join("photos.zip"),
+                entries: vec!["photos/one/a.txt".into(), "photos/two/a.txt".into()],
+                to: to.clone(),
+                wrap: None,
+                scope: Scope::User,
+            };
+            let report = run(&mut operations, &request, Decision::Replace);
+            assert!(report.all_succeeded(), "{:?}", report.lines());
+            assert_eq!(read(&to.join("a.txt")), "22");
+            undo(&mut operations);
+            assert!(names(&to).is_empty(), "{:?}", contents(&to));
+        },
+    );
+}
+
+/// A job stopped with the first item copied, and the one that replaces it not
+/// begun.
+#[test]
+fn a_resumed_item_replaces_another_of_its_job() {
+    let test = "a_resumed_item_replaces_another_of_its_job";
+    isolated(test, |dirs| {
+        for is_move in [true, false] {
+            let role = is_move.to_string();
+            let (from, to) = (dirs.far.join(&role), dirs.near.join(&role));
+            let items = ["one", "two"].map(|place| from.join(place).join("a.bin"));
+            if let Some(mine) = &dirs.role {
+                if *mine == role {
+                    let request = copy_or_move(is_move, items.to_vec(), &to);
+                    run_and_stop(dirs, &request, Decision::Replace, 16 * MIB);
+                }
+                continue;
+            }
+            write(&items[1], "second");
+            write(&items[0], "");
+            fs::write(&items[0], vec![1; 16 << 20]).unwrap();
+            fs::create_dir(&to).unwrap();
+            let stopped = dirs.another_process(test, &role);
+            assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
+            assert!(items.iter().all(|item| item.exists()), "{role}");
+
+            let report = resume(dirs);
+            assert!(report.all_succeeded(), "{role}: {:?}", report.lines());
+            assert_eq!(names(&to), ["a.bin"], "{role}");
+            assert_eq!(read(&to.join("a.bin")), "second", "{role}");
+            assert!(items.iter().all(|item| item.exists() != is_move), "{role}");
+        }
+    });
+}
