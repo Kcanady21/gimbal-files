@@ -4,8 +4,7 @@
 //! Kyle's config file, its Gimbal control directory and the active runtime
 //! control/socket directory are not agent-writable. The check covers sources,
 //! destinations, rename targets, new-folder parents, new-file targets and undo
-//! steps, resolves
-//! `..` and symbolic-link aliases, and fails closed when a path cannot be
+//! steps, resolves `..` and symbolic-link aliases, and fails closed when a path cannot be
 //! resolved. The transport runs it on its worker thread, before the bridge
 //! sees the request, so the GTK thread does no filesystem work for it.
 
@@ -208,75 +207,59 @@ fn check_destination(path: &Path, resolved: &ResolvedRoots) -> Result<(), Protec
     Ok(())
 }
 
-/// Resolve a path lexically, then through the longest existing ancestor so
-/// symlinks and `..` aliases cannot point back into a control directory.
+/// Resolve a path as the kernel does: one component at a time, following each
+/// link where it stands, so `..` after a link means the parent of the folder
+/// the link leads to. What doesn't exist yet stays as it's written, below the
+/// longest part that does. A path the kernel wouldn't follow either (`..`
+/// after something that isn't a folder that's there, a link that leads
+/// nowhere) is refused.
 pub fn resolve(path: &Path) -> Result<PathBuf, ProtectedPathError> {
-    if !path.is_absolute() {
-        return Err(ProtectedPathError {
+    let refuse = |reason: String| {
+        Err(ProtectedPathError {
             path: path.to_path_buf(),
-            reason: "the path is not absolute".to_string(),
-        });
+            reason,
+        })
+    };
+    if !path.is_absolute() {
+        return refuse("the path is not absolute".to_string());
     }
-    let normalized = normalize(path);
-    let mut existing = normalized.as_path();
-    let mut remainder: Vec<&std::ffi::OsStr> = Vec::new();
-
-    loop {
-        match std::fs::symlink_metadata(existing) {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = existing.file_name() else {
-                    return Err(ProtectedPathError {
-                        path: path.to_path_buf(),
-                        reason: format!("cannot resolve it: {error}"),
-                    });
-                };
-                remainder.push(name);
-                let Some(parent) = existing.parent() else {
-                    return Err(ProtectedPathError {
-                        path: path.to_path_buf(),
-                        reason: format!("cannot resolve it: {error}"),
-                    });
-                };
-                existing = parent;
-            }
-            Err(error) => {
-                return Err(ProtectedPathError {
-                    path: path.to_path_buf(),
-                    reason: format!("cannot resolve it: {error}"),
-                });
-            }
-        }
-    }
-
-    let mut resolved = std::fs::canonicalize(existing).map_err(|error| ProtectedPathError {
-        path: path.to_path_buf(),
-        reason: format!("cannot resolve it: {error}"),
-    })?;
-    for name in remainder.into_iter().rev() {
-        resolved.push(name);
-    }
-    Ok(resolved)
-}
-
-/// Remove `.` and resolve `..` lexically without touching the disk.
-fn normalize(path: &Path) -> PathBuf {
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    // Free of links all the way, so its parent is what `..` leads to.
+    let mut resolved = PathBuf::from("/");
+    let mut exists = true;
     for component in path.components() {
         match component {
-            Component::RootDir | Component::Prefix(_) => {}
-            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
             Component::ParentDir => {
-                parts.pop();
+                if !exists || !resolved.is_dir() {
+                    return refuse(format!(
+                        "cannot resolve it: {} is not a folder",
+                        resolved.display()
+                    ));
+                }
+                resolved.pop();
             }
-            Component::Normal(name) => parts.push(name),
+            Component::Normal(name) => {
+                resolved.push(name);
+                if !exists {
+                    continue;
+                }
+                let real = match std::fs::symlink_metadata(&resolved) {
+                    Ok(found) if found.is_symlink() => std::fs::canonicalize(&resolved),
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        exists = false;
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                };
+                match real {
+                    Ok(real) => resolved = real,
+                    Err(error) => return refuse(format!("cannot resolve it: {error}")),
+                }
+            }
         }
     }
-    let mut result = PathBuf::from("/");
-    for part in parts {
-        result.push(part);
-    }
-    result
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -418,5 +401,50 @@ mod tests {
         assert!(resolve(Path::new("relative")).is_err());
         let missing = scratch.root.join("no/such/deep/path");
         assert!(resolve(&missing).is_ok());
+    }
+
+    /// `~/.steam/root` leads to `~/.local/share/Steam`, so `..` after it is
+    /// `~/.local/share`, not `~/.steam`.
+    #[test]
+    fn dotdot_after_a_link_is_the_parent_of_where_it_leads() {
+        let scratch = Scratch::new("dotdot");
+        let (roots, resolved) = roots(&scratch);
+        fs::create_dir_all(scratch.root.join("share/deep/Steam")).expect("folders");
+        fs::create_dir_all(scratch.root.join("steam")).expect("folder");
+        fs::write(scratch.root.join("plain.txt"), "plain").expect("file");
+        let link = scratch.root.join("steam/root");
+        symlink(scratch.root.join("share/deep/Steam"), &link).expect("symlink");
+
+        let sly = link.join("../../../config/gimbal-files/config.toml");
+        assert_eq!(
+            fs::canonicalize(&sly).expect("the kernel finds it"),
+            roots.config_file
+        );
+        assert_eq!(resolve(&sly).expect("resolved"), roots.config_file);
+        let trash = |path: PathBuf| Request::Trash {
+            scope: fm_core::admin::Scope::User,
+            paths: vec![path],
+        };
+        assert!(check_request(&trash(sly), &resolved).is_err());
+        let into = Request::NewFile {
+            scope: fm_core::admin::Scope::User,
+            name: "new.txt".to_string(),
+            in_folder: link.join("../../../config/gimbal-files"),
+        };
+        assert!(check_request(&into, &resolved).is_err());
+
+        // The same way round to an ordinary file is fine.
+        let plain = link.join("../../../plain.txt");
+        assert!(check_request(&trash(plain), &resolved).is_ok());
+
+        // What the kernel can't follow isn't guessed at.
+        symlink("nowhere", scratch.root.join("dangling")).expect("symlink");
+        for path in ["dangling", "dangling/x", "missing/../x", "plain.txt/../x"] {
+            assert!(resolve(&scratch.root.join(path)).is_err(), "{path}");
+        }
+        assert_eq!(
+            resolve(&scratch.root.join("share/../plain.txt")).expect("resolved"),
+            scratch.root.join("plain.txt")
+        );
     }
 }
