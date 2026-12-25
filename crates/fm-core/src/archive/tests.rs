@@ -1402,3 +1402,56 @@ fn a_zip_based_document_launches_and_a_zip_is_entered() {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     );
 }
+
+/// FAT and exFAT have no hard links, so everything that ends in one needs
+/// another way to its name.
+#[test]
+fn compress_and_extract_work_without_hard_links() {
+    let scratch = Scratch::new("no-links");
+    write(&scratch.join("photos/p1.jpg"), b"one");
+    write(&scratch.join("photos/p2.jpg"), b"two");
+    crate::fsutil::NO_HARD_LINKS.set(true);
+    let archive = scratch.join("photos.zip");
+    let make = || {
+        create(
+            ArchiveKind::Zip,
+            &[scratch.join("photos")],
+            &scratch.path,
+            &archive,
+            CreateOptions {
+                level: CompressionLevel::Default,
+            },
+            &|| false,
+            &mut |_| {},
+        )
+    };
+    make().unwrap();
+    let before = read(&archive);
+    // An archive that is there is never replaced.
+    assert!(matches!(make(), Err(ArchiveError::AlreadyExists { .. })));
+    assert_eq!(read(&archive), before);
+
+    let out = scratch.join("out");
+    fs::create_dir(&out).unwrap();
+    let report = extract(
+        &archive,
+        &[],
+        &out,
+        ConflictPolicy::Skip,
+        &ReadOptions::new(ArchiveLimits::default()),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    crate::fsutil::NO_HARD_LINKS.set(false);
+    assert_eq!(report.refused(), 0);
+    assert_eq!(read(&out.join("photos/p1.jpg")), b"one");
+    assert_eq!(read(&out.join("photos/p2.jpg")), b"two");
+    // No temp file is left in any of the folders.
+    for folder in [&scratch.path, &out, &out.join("photos")] {
+        for entry in fs::read_dir(folder).unwrap().flatten() {
+            let name = entry.file_name();
+            assert!(!name.to_string_lossy().starts_with('.'), "{name:?}");
+        }
+    }
+}

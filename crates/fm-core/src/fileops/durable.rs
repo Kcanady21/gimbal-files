@@ -391,19 +391,15 @@ fn flush_each(path: &Path) {
     }
 }
 
-/// Move `part` to `dst` without replacing an existing `dst`: a hard link
-/// (which fails when `dst` exists) and an unlink, or a checked rename on a
-/// filesystem without hard links.
-pub(super) fn place(part: &Path, dst: &Path) -> io::Result<()> {
-    match fs::hard_link(part, dst) {
-        Ok(()) => fs::remove_file(part),
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(io::Error::new(
+/// Put a finished partial file under its final name, never over another file.
+fn place(part: &Path, dst: &Path) -> io::Result<()> {
+    crate::fsutil::place(part, dst).map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => io::Error::new(
             ErrorKind::AlreadyExists,
             format!("{} appeared meanwhile; nothing was replaced", dst.display()),
-        )),
-        Err(_) if fs::symlink_metadata(dst).is_err() => fs::rename(part, dst),
-        Err(error) => Err(error),
-    }
+        ),
+        _ => error,
+    })
 }
 
 /// Flush a folder's entries (a rename or a new name) to disk.
@@ -582,6 +578,17 @@ mod tests {
         place(&dir.join("part"), &dir.join("dst")).unwrap();
         assert_eq!(fs::read(dir.join("dst")).unwrap(), b"new");
         assert!(!dir.join("part").exists());
+
+        // The same without hard links.
+        crate::fsutil::NO_HARD_LINKS.set(true);
+        fs::write(dir.join("part"), b"newer").unwrap();
+        let error = place(&dir.join("part"), &dir.join("dst")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dir.join("dst")).unwrap(), b"new");
+        fs::remove_file(dir.join("dst")).unwrap();
+        place(&dir.join("part"), &dir.join("dst")).unwrap();
+        assert_eq!(fs::read(dir.join("dst")).unwrap(), b"newer");
+        crate::fsutil::NO_HARD_LINKS.set(false);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

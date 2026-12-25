@@ -15,6 +15,7 @@ use super::limit::Budget;
 use super::path::{self, NameRules, Placement};
 use super::source::{self, Pump, Reporter, Want};
 use super::{ArchiveError, ArchiveIndex, Entry, EntryKind, Progress, ReadOptions, quoted};
+use crate::fsutil::place;
 
 /// What to do when a file already exists where an entry would go.
 pub enum ConflictPolicy<'a> {
@@ -634,12 +635,12 @@ fn write_file(
     }
     drop(output);
 
-    // A rename replaces whatever is at the target; a hard link refuses to.
+    // A rename replaces whatever is at the target; placing refuses to.
     // The policy already decided which of those this entry is allowed.
     let placed = if file.replace {
         fs::rename(&temp_path, &file.target)
     } else {
-        fs::hard_link(&temp_path, &file.target).and_then(|()| fs::remove_file(&temp_path))
+        place(&temp_path, &file.target)
     };
     if let Err(error) = placed {
         let _ = fs::remove_file(&temp_path);

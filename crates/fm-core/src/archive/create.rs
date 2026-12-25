@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::source::Reporter;
 use super::{ArchiveError, ArchiveKind, Progress, quoted};
+use crate::fsutil::place;
 
 /// How hard to compress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,8 +84,8 @@ impl Item {
 /// Writes `sources` (files and folders under `base_dir`) into a new archive
 /// at `dest`.
 ///
-/// The archive is written to a temp file in `dest`'s folder and hard-linked
-/// into place, so a cancelled or failed run leaves no partial archive and an
+/// The archive is written to a temp file in `dest`'s folder and then placed
+/// (`fsutil::place`), so a cancelled or failed run leaves no partial archive and an
 /// existing `dest` is never overwritten.
 pub fn create(
     kind: ArchiveKind,
@@ -139,8 +140,8 @@ pub fn create(
     }
     reporter.finish();
 
-    // Linking refuses to replace an existing name, which `dest` must not be.
-    if let Err(error) = fs::hard_link(&temp_path, dest) {
+    // Placing refuses to replace an existing name, which `dest` must not be.
+    if let Err(error) = place(&temp_path, dest) {
         let _ = fs::remove_file(&temp_path);
         return Err(if error.kind() == io::ErrorKind::AlreadyExists {
             ArchiveError::AlreadyExists {
@@ -150,7 +151,6 @@ pub fn create(
             ArchiveError::io(format!("create {}", quoted(dest.as_os_str())), error)
         });
     }
-    let _ = fs::remove_file(&temp_path);
 
     Ok(CreateReport {
         path: dest.to_path_buf(),

@@ -4,14 +4,50 @@
 //! [`save_atomic`] writes a whole document through a uniquely named temp file
 //! in the same folder, fsyncs it, then renames it over the original. The
 //! original permissions are kept and the folder is created when missing.
+//!
+//! [`place`] gives a finished file its name without replacing anything, for
+//! copies (`fileops::durable`) and archives.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::CONFIG_FILE;
+
+/// Move the finished file `part` to `dst`, in the same folder, without
+/// replacing an existing `dst`: a hard link (which fails when `dst` exists)
+/// and an unlink, or a checked rename on a filesystem without hard links (FAT
+/// and exFAT, as on most USB sticks). The error's kind is `AlreadyExists` when
+/// something is at `dst`.
+pub(crate) fn place(part: &Path, dst: &Path) -> io::Result<()> {
+    match hard_link(part, dst) {
+        Ok(()) => fs::remove_file(part),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(error),
+        Err(_) if fs::symlink_metadata(dst).is_err() => fs::rename(part, dst),
+        // No hard links here, and the name is taken.
+        Err(_) => Err(ErrorKind::AlreadyExists.into()),
+    }
+}
+
+#[cfg(not(test))]
+use fs::hard_link;
+
+#[cfg(test)]
+fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+    if NO_HARD_LINKS.get() {
+        // What the kernel answers on FAT and exFAT.
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    fs::hard_link(from, to)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test to act as a filesystem without hard links, on its thread.
+    pub(crate) static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Write a file atomically: a temp file in the same folder, fsync, then rename
 /// over the original. The original permissions are kept, and the folder is
