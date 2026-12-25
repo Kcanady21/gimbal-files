@@ -101,7 +101,7 @@ flake is `v0.2.0`. Add it as an input in your NixOS flake.
 
 ```nix
 inputs.gimbal-files = {
-  url = "github:Kcanady21/gimbal-files/v0.5.1";
+  url = "github:Kcanady21/gimbal-files/v0.5.2";
   inputs.nixpkgs.follows = "nixpkgs";
 };
 ```
