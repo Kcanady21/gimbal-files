@@ -2915,6 +2915,8 @@ impl FileOperations {
             if matches!(step.action, Action::Copy | Action::Move) {
                 track.start(index, &target);
             }
+            // A cancel that stopped this item, rather than a failure.
+            let mut stopped = false;
             let outcome = match step.action {
                 // P2bt: Copy as Administrator through the helper; the copies
                 // are already the user's, owner bits added.
@@ -2926,7 +2928,8 @@ impl FileOperations {
                 )
                 .map(|()| {
                     builder.copies.push(target.clone());
-                }),
+                })
+                .inspect_err(|error| stopped = error == "cancelled"),
                 Action::Copy => copy_tree(
                     &source,
                     &target,
@@ -2943,6 +2946,7 @@ impl FileOperations {
                     if stop.arrived {
                         builder.copies.push(target.clone());
                     }
+                    stopped = stop.cancelled;
                     stop.copied_line()
                 })
                 .and_then(|()| {
@@ -2961,6 +2965,7 @@ impl FileOperations {
                     &mut reporter,
                     plan.scope,
                     plan.target_scope,
+                    cancellable,
                     &mut |state| track.set(index, state),
                 )
                 .map(|()| {
@@ -2970,6 +2975,7 @@ impl FileOperations {
                     if stop.arrived {
                         builder.arrived.push(target.clone());
                     }
+                    stopped = stop.cancelled;
                     stop.why
                 }),
                 Action::Rename => {
@@ -3010,6 +3016,12 @@ impl FileOperations {
             }
             match outcome {
                 Ok(()) => report.items.push(done_result(step, Some(target))),
+                Err(_) if stopped => {
+                    report.cancelled = true;
+                    report
+                        .items
+                        .push(result(step, Some(target), ItemOutcome::Cancelled));
+                }
                 Err(error) => {
                     report
                         .items
@@ -3250,6 +3262,7 @@ impl FileOperations {
                 report.items.push(cancelled_result(step));
                 continue;
             }
+            let mut stopped = false;
             let outcome: Result<Option<PathBuf>, String> = match kind {
                 journal::JobKind::Copy => match &item.target {
                     Some(target) => {
@@ -3267,7 +3280,10 @@ impl FileOperations {
                             durable::flush(target);
                             Some(target.clone())
                         })
-                        .map_err(|stop| stop.copied_line())
+                        .map_err(|stop| {
+                            stopped = stop.cancelled;
+                            stop.copied_line()
+                        })
                     }
                     None => Err("the record has no target".to_string()),
                 },
@@ -3277,7 +3293,10 @@ impl FileOperations {
                             journal.set(index, state)
                         })
                         .map(|()| Some(target.clone()))
-                        .map_err(|stop| stop.why)
+                        .map_err(|stop| {
+                            stopped = stop.cancelled;
+                            stop.why
+                        })
                     }
                     None => Err("the record has no target".to_string()),
                 },
@@ -3315,11 +3334,14 @@ impl FileOperations {
                 }
                 Err(error) => {
                     journal.set(index, journal::ItemState::Failed);
-                    report.items.push(result(
-                        step,
-                        item.target.clone(),
-                        ItemOutcome::Failed(error),
-                    ));
+                    report.cancelled |= stopped;
+                    let outcome = match stopped {
+                        true => ItemOutcome::Cancelled,
+                        false => ItemOutcome::Failed(error),
+                    };
+                    report
+                        .items
+                        .push(result(step, item.target.clone(), outcome));
                 }
             }
             reporter.item_finished();
@@ -3381,6 +3403,7 @@ impl FileOperations {
             let source = step.source.clone();
             let target = step.target.clone();
 
+            let mut stopped = false;
             let outcome: Result<Option<PathBuf>, String> = match step.action {
                 Action::Restore => match (source, target) {
                     (Some(source), Some(target)) => {
@@ -3431,12 +3454,14 @@ impl FileOperations {
                         &mut reporter,
                         plan.scope,
                         plan.target_scope,
+                        cancellable,
                         &mut |_| {},
                     )
                     .map_err(|stop| {
                         if stop.arrived {
                             arrived.push(target.clone());
                         }
+                        stopped = stop.cancelled;
                         stop.why
                     })
                     .map(|()| Some(target)),
@@ -3454,6 +3479,10 @@ impl FileOperations {
 
             match outcome {
                 Ok(target) => report.items.push(done_result(step, target)),
+                Err(_) if stopped => {
+                    report.cancelled = true;
+                    report.items.push(cancelled_result(step));
+                }
                 Err(error) => report.items.push(result(
                     step,
                     step.target.clone(),
@@ -5593,6 +5622,16 @@ impl CopyStop {
         }
     }
 
+    /// Cancel. No original was removed; `arrived` says whether any of the
+    /// copy is there.
+    fn cancelled(arrived: bool) -> Self {
+        Self {
+            cancelled: true,
+            arrived,
+            ..Self::failed("cancelled")
+        }
+    }
+
     /// The copy is there, but the originals weren't removed.
     fn kept_both(why: String) -> Self {
         Self {
@@ -5809,15 +5848,15 @@ fn copy_tree_with(
     };
     reporter.no_space = false;
     let halted = copy.entry(src, dst, reporter).err();
-    if let Some(halt) = halted {
-        return Err(CopyStop {
-            cancelled: halt == Halt::Cancelled,
-            arrived: copy.arrived,
-            ..CopyStop::failed(match halt {
-                Halt::Cancelled => "cancelled".to_string(),
-                Halt::Full(why) => why,
-            })
-        });
+    match halted {
+        Some(Halt::Cancelled) => return Err(CopyStop::cancelled(copy.arrived)),
+        Some(Halt::Full(why)) => {
+            return Err(CopyStop {
+                arrived: copy.arrived,
+                ..CopyStop::failed(why)
+            });
+        }
+        None => {}
     }
     if copy.left_out.is_empty() {
         return Ok(());
@@ -6166,13 +6205,17 @@ fn rename_own(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Move one item. Never falls back to GIO's copy-and-delete: across a
-/// filesystem boundary the item is copied and its source is trashed.
+/// filesystem boundary the item is copied, and the originals go once the copy
+/// is checked. A cancel during the copy keeps every original; once the
+/// removal has begun it finishes.
+#[allow(clippy::too_many_arguments)]
 fn move_item(
     src: &Path,
     dst: &Path,
     reporter: &mut Reporter<'_>,
     scope: Scope,
     target_scope: Scope,
+    cancellable: &gio::Cancellable,
     state: &mut dyn FnMut(journal::ItemState),
 ) -> Result<(), CopyStop> {
     let flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS
@@ -6188,10 +6231,13 @@ fn move_item(
         Ok(()) => Ok(()),
         Err(error) if crosses_filesystems(&error) && scope == Scope::User => {
             // An entry left out means no original is removed.
-            copy_tree(src, dst, reporter, scope, target_scope, None)
+            copy_tree(src, dst, reporter, scope, target_scope, Some(cancellable))
                 .map_err(CopyStop::moved_line)?;
             // P2bn: on disk before any original goes.
             durable::flush(dst);
+            if cancellable.is_cancelled() {
+                return Err(CopyStop::cancelled(true));
+            }
             state(journal::ItemState::Copied);
             state(journal::ItemState::Removing);
             // Kyle, Dec 9 (P2bm): the originals are removed after a checked
@@ -6211,8 +6257,11 @@ fn move_item(
             }
         }
         Err(error) if crosses_filesystems(&error) => {
-            copy_tree(src, dst, reporter, scope, target_scope, None)
+            copy_tree(src, dst, reporter, scope, target_scope, Some(cancellable))
                 .map_err(CopyStop::moved_line)?;
+            if cancellable.is_cancelled() {
+                return Err(CopyStop::cancelled(true));
+            }
             // An administrator source keeps today's rule: its trash, through
             // GVfs. If it can't be trashed, both copies stay.
             if let Err(error) = trash_path(src, scope, reporter, gio::Cancellable::NONE) {
@@ -6261,6 +6310,9 @@ fn resume_move(
         )
         .map_err(CopyStop::moved_line)?;
         durable::flush(target);
+        if cancellable.is_cancelled() {
+            return Err(CopyStop::cancelled(true));
+        }
         state(journal::ItemState::Copied);
     }
     if fs::symlink_metadata(source).is_err() {

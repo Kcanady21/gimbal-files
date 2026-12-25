@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use gio::prelude::*;
+
 use fm_core::admin::Scope;
 use fm_core::fileops::{
     Conflict, Decision, Decisions, FileOperations, ItemOutcome, Plan, Report, Request,
@@ -603,4 +605,109 @@ fn a_delete_that_leaves_something_out_deletes_nothing() {
             assert!(names(&trash.join(".gimbal-part")).is_empty());
         },
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cancel is ignored during a move between drives
+// ---------------------------------------------------------------------------
+
+const MIB: u64 = 1 << 20;
+
+/// Run `request`, cancelling once `after` bytes are done. Returns the report
+/// and how many bytes were done at the end.
+fn cancel_after(operations: &mut FileOperations, request: &Request, after: u64) -> (Report, u64) {
+    let plan = operations.plan(request);
+    let cancellable = gio::Cancellable::new();
+    let mut done = 0;
+    let report = operations
+        .execute(
+            &plan,
+            &Decisions::from_plan(&plan),
+            &cancellable,
+            |progress| {
+                done = progress.bytes_done;
+                if done > after {
+                    cancellable.cancel();
+                }
+            },
+        )
+        .unwrap();
+    (report, done)
+}
+
+#[test]
+fn cancel_stops_a_move_between_drives_and_keeps_the_originals() {
+    isolated(
+        "cancel_stops_a_move_between_drives_and_keeps_the_originals",
+        |dirs| {
+            for is_move in [true, false] {
+                let big = dirs.near.join(format!("big-{is_move}"));
+                fs::create_dir(&big).unwrap();
+                for n in 0..20 {
+                    fs::write(big.join(format!("{n}.bin")), vec![7u8; 16 << 20]).unwrap();
+                }
+                let request = copy_or_move(is_move, vec![big.clone()], &dirs.far);
+                let mut operations = FileOperations::new();
+                let (report, done) = cancel_after(&mut operations, &request, 40 * MIB);
+                assert!(done < 60 * MIB, "it went on to {} MiB", done / MIB);
+                assert!(report.cancelled);
+                assert_eq!(report.items[0].outcome, ItemOutcome::Cancelled);
+                assert_eq!(names(&big).len(), 20, "every original is there");
+
+                // What arrived stays, whole files only, until an undo.
+                let copy = dirs.far.join(big.file_name().unwrap());
+                let arrived = names(&copy);
+                assert!(!arrived.is_empty() && arrived.len() < 20, "{arrived:?}");
+                for name in &arrived {
+                    assert_eq!(fs::metadata(copy.join(name)).unwrap().len(), 16 * MIB);
+                }
+                undo(&mut operations);
+                assert!(names(&dirs.far).is_empty());
+                assert_eq!(names(&big).len(), 20);
+            }
+        },
+    );
+}
+
+/// A cancelled single file says cancelled, not "1 failed", and leaves nothing.
+#[test]
+fn a_cancelled_last_item_is_cancelled_not_failed() {
+    isolated("a_cancelled_last_item_is_cancelled_not_failed", |dirs| {
+        let file = dirs.near.join("film.mkv");
+        fs::write(&file, vec![7u8; 128 << 20]).unwrap();
+        for is_move in [true, false] {
+            let request = copy_or_move(is_move, vec![file.clone()], &dirs.far);
+            let mut operations = FileOperations::new();
+            let (report, _) = cancel_after(&mut operations, &request, 16 * MIB);
+            assert!(report.cancelled);
+            assert_eq!(report.items[0].outcome, ItemOutcome::Cancelled);
+            assert_eq!(fs::metadata(&file).unwrap().len(), 128 * MIB);
+            assert!(names(&dirs.far).is_empty());
+            assert_eq!(operations.undo_len(), 0);
+        }
+    });
+}
+
+/// Undoing a move between drives can be cancelled the same way.
+#[test]
+fn a_cancelled_undo_of_a_move_keeps_what_was_moved() {
+    isolated("a_cancelled_undo_of_a_move_keeps_what_was_moved", |dirs| {
+        let folder = dirs.near.join("folder");
+        fs::create_dir(&folder).unwrap();
+        for n in 0..8 {
+            fs::write(folder.join(format!("{n}.bin")), vec![7u8; 16 << 20]).unwrap();
+        }
+        let mut operations = FileOperations::new();
+        succeed(&mut operations, &mv(vec![folder.clone()], &dirs.far));
+        let (report, _) = cancel_after(&mut operations, &Request::Undo, 40 * MIB);
+        assert!(report.cancelled);
+        assert_eq!(report.items[0].outcome, ItemOutcome::Cancelled);
+        assert_eq!(names(&dirs.far.join("folder")).len(), 8);
+
+        // The part at the old place goes to the Trash with one more undo.
+        assert!(!names(&folder).is_empty());
+        undo(&mut operations);
+        assert!(!folder.exists());
+        assert_eq!(names(&dirs.far.join("folder")).len(), 8);
+    });
 }

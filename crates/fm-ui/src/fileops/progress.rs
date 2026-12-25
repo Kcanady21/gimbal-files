@@ -596,6 +596,7 @@ pub fn undo_status(plan: &Plan, report: &Report) -> String {
             ItemOutcome::Failed(reason) | ItemOutcome::Refused(reason) => {
                 Some(format!("{} ({reason})", name_of(item)))
             }
+            ItemOutcome::Cancelled => Some(format!("{} (cancelled)", name_of(item))),
             _ => None,
         })
         .collect();
