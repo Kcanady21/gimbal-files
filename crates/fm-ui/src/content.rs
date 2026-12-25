@@ -49,7 +49,15 @@ pub struct Content {
     trash_active: Cell<bool>,
     search_active: Cell<bool>,
     summary_gen: Rc<Cell<u64>>,
-    last_failures: Rc<RefCell<Option<String>>>,
+    last_failures: Rc<RefCell<Option<Failures>>>,
+}
+
+/// A job's failures, up until they're clicked or another job starts.
+struct Failures {
+    /// The status line: "Copied 2 items, 1 failed".
+    line: String,
+    /// What the click shows.
+    details: String,
 }
 
 impl Content {
@@ -96,7 +104,7 @@ impl Content {
         progress_row.append(&progress_percent);
         progress_row.append(&cancel);
 
-        let last_failures: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let last_failures: Rc<RefCell<Option<Failures>>> = Rc::new(RefCell::new(None));
         {
             let failures = last_failures.clone();
             let cancel_process = Rc::downgrade(process);
@@ -112,7 +120,7 @@ impl Content {
             let process = Rc::downgrade(process);
             let click_status = status.clone();
             click.connect_released(move |_, _, _, _| {
-                let Some(text) = failures.borrow_mut().take() else {
+                let Some(taken) = failures.borrow_mut().take() else {
                     return;
                 };
                 // P2bs: a failure's summary stays until it is clicked; the
@@ -122,7 +130,7 @@ impl Content {
                 if let Some(process) = process.upgrade()
                     && let Some(ui) = process.window(window)
                 {
-                    dialogs::show_details(&ui, &text);
+                    dialogs::show_details(&ui, &taken.details);
                 }
             });
             status.widget().add_controller(click);
@@ -385,24 +393,26 @@ impl Content {
 
     /// Hold the status line for a few seconds, then go back to the counts.
     /// A summary with failures stays until it is clicked or another job
-    /// starts (P2bs: Kyle missed a four-second "1 failed").
+    /// starts (P2bs: Kyle missed a four-second "1 failed"). Any other message
+    /// has its few seconds, and then the failures are back.
     pub fn show_summary(&self, text: &str, failures: Option<String>) {
         if self.trash_active.get() || self.search_active.get() {
             return;
         }
         self.progress_row.set_visible(false);
-        let sticky = failures.is_some();
-        *self.last_failures.borrow_mut() = failures;
         self.status.show_summary(text);
         let generation = self.summary_gen.get() + 1;
         self.summary_gen.set(generation);
-        if sticky {
+        if let Some(details) = failures {
+            *self.last_failures.borrow_mut() = Some(Failures {
+                line: text.to_string(),
+                details,
+            });
             self.status
                 .widget()
                 .set_tooltip_text(Some("Click for the details"));
             return;
         }
-        self.status.widget().set_tooltip_text(None);
         let status = self.status.clone();
         let gen_cell = self.summary_gen.clone();
         let failures = self.last_failures.clone();
@@ -410,8 +420,11 @@ impl Content {
             std::time::Duration::from_millis(crate::fileops::progress::SUMMARY_MS),
             move || {
                 if gen_cell.get() == generation {
-                    status.end_summary();
-                    *failures.borrow_mut() = None;
+                    let kept = failures.borrow().as_ref().map(|kept| kept.line.clone());
+                    match kept {
+                        Some(line) => status.show_summary(&line),
+                        None => status.end_summary(),
+                    }
                 }
             },
         );
@@ -426,6 +439,13 @@ impl Content {
     #[cfg(test)]
     pub(crate) fn status_text_for_tests(&self) -> String {
         self.status.text_for_tests()
+    }
+
+    /// What a click on the status line would show.
+    #[cfg(test)]
+    pub(crate) fn failure_details_for_tests(&self) -> Option<String> {
+        let failures = self.last_failures.borrow();
+        failures.as_ref().map(|failures| failures.details.clone())
     }
 
     pub fn show_nothing_to_undo(&self) {

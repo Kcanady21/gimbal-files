@@ -8960,6 +8960,38 @@ mod tests {
             ui.content().status_text_for_tests(),
             "Nothing was pasted: the routing test has no clipboard"
         );
+
+        // A job's failures stay until they're clicked: a key that does nothing
+        // says why for its few seconds, and then they're back.
+        let failed = "Copied 2 items, 1 failed";
+        ui.show_summary(failed, Some("a.txt: no room".to_string()));
+        process.dispatch_for_window(
+            window,
+            Caller::Hotkey,
+            Invocation::new("file.paste", Vec::new()),
+        );
+        let text = || ui.content().status_text_for_tests();
+        assert!(text().starts_with("Nothing was pasted"), "{}", text());
+        process.dispatch_for_window(
+            window,
+            Caller::Hotkey,
+            Invocation::new("file.trash", Vec::new()),
+        );
+        assert_eq!(text(), "Nothing is selected");
+        let wait = std::time::Duration::from_millis(progress::SUMMARY_MS + 3000);
+        let deadline = std::time::Instant::now() + wait;
+        while text() == "Nothing is selected" && std::time::Instant::now() < deadline {
+            gtk::glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(text(), failed);
+        let details = ui.content().failure_details_for_tests();
+        assert_eq!(details.as_deref(), Some("a.txt: no room"));
+
+        // Another job takes them away.
+        ui.content().begin_fileop();
+        assert_ne!(text(), failed);
+        assert_eq!(ui.content().failure_details_for_tests(), None);
         ui.window().close();
     }
 
