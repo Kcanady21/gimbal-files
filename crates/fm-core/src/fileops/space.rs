@@ -59,6 +59,7 @@ pub fn needed_bytes(
         match step.conflict {
             None => {}
             Some(conflict) if conflict.needs_decision() => match decision {
+                Some(decision) if !conflict.allows(decision) => continue,
                 Some(Decision::KeepBoth) => {}
                 Some(Decision::Replace) => {
                     // The old target goes to the Trash: on the main drive it

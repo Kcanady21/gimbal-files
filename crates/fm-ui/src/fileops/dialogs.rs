@@ -1040,19 +1040,25 @@ fn present_conflict(
         return;
     };
 
+    let mut body = format!(
+        "A file or folder with this name already exists in the target folder. ({} of {})",
+        question.position, question.total
+    );
+    if let Some(why) = &question.no_replace {
+        body.push_str(&format!("\n\n{why}"));
+    }
     let dialog = adw::AlertDialog::new(
         Some(&format!("“{}” already exists", question.name)),
-        Some(&format!(
-            "A file or folder with this name already exists in the target folder. ({} of {})",
-            question.position, question.total
-        )),
+        Some(&body),
     );
     dialog.add_css_class("gimbal-look");
     dialog.add_response("skip", "Skip");
     dialog.add_response("keep-both", "Keep Both");
-    dialog.add_response("replace", "Replace");
+    if question.no_replace.is_none() {
+        dialog.add_response("replace", "Replace");
+        dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+    }
     dialog.add_response("cancel", "Cancel");
-    dialog.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
     dialog.set_close_response("cancel");
     dialog.set_default_response(Some("skip"));
 

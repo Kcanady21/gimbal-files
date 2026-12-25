@@ -812,6 +812,10 @@ impl fmt::Display for Action {
 pub enum Conflict {
     /// The copy's or move's target already exists; the menu decides.
     TargetExists,
+    /// The target exists and holds an item of this job (`Project/Project`
+    /// moved up beside itself). The menu decides, but Replace is refused: it
+    /// would trash the item with the target.
+    TargetHoldsSource,
     /// A folder is being copied or moved into itself. Always refused.
     FolderIntoItself,
     /// A move names the folder the item is already in. Always refused.
@@ -849,17 +853,25 @@ pub enum Conflict {
 }
 
 impl Conflict {
-    /// Whether the conflict is the one the menu can decide (`Skip`,
-    /// `KeepBoth`, `Replace`, `Cancel`). Every other conflict is refused for
-    /// its item and cannot be overridden.
+    /// Whether the conflict is one the menu can decide (`Skip`, `KeepBoth`,
+    /// `Replace`, `Cancel`). Every other conflict is refused for its item and
+    /// cannot be overridden.
     pub fn needs_decision(self) -> bool {
-        self == Conflict::TargetExists
+        matches!(self, Conflict::TargetExists | Conflict::TargetHoldsSource)
+    }
+
+    /// Whether `decision` may be carried out for this conflict.
+    fn allows(self, decision: Decision) -> bool {
+        self != Conflict::TargetHoldsSource || decision != Decision::Replace
     }
 
     /// How the conflict reads in a plan and in a refusal.
     pub fn text(self) -> &'static str {
         match self {
             Conflict::TargetExists => "the target exists",
+            Conflict::TargetHoldsSource => {
+                "the target exists and holds the item itself, so it can't be replaced"
+            }
             Conflict::FolderIntoItself => "the folder is inside itself",
             Conflict::AlreadyThere => "the item is already in that folder",
             Conflict::MissingSource => "the source is missing",
@@ -1092,7 +1104,7 @@ impl Plan {
     pub fn decisions(&self) -> impl Iterator<Item = &Step> {
         self.steps
             .iter()
-            .filter(|step| step.conflict == Some(Conflict::TargetExists))
+            .filter(|step| step.conflict.is_some_and(Conflict::needs_decision))
     }
 
     /// The dry-run text the handler returns: one header and one line per
@@ -1741,11 +1753,13 @@ impl FileOperations {
                 );
                 let runs = match step.conflict {
                     None => true,
-                    Some(conflict) if conflict.needs_decision() => matches!(
-                        step.decision_key()
-                            .and_then(|key| decisions.decision_for(&key)),
-                        Some(Decision::KeepBoth | Decision::Replace)
-                    ),
+                    Some(conflict) if conflict.needs_decision() => step
+                        .decision_key()
+                        .and_then(|key| decisions.decision_for(&key))
+                        .is_some_and(|decision| {
+                            matches!(decision, Decision::KeepBoth | Decision::Replace)
+                                && conflict.allows(decision)
+                        }),
                     Some(_) => false,
                 };
                 if !runs {
@@ -2441,12 +2455,21 @@ impl FileOperations {
                 };
 
                 let mut decision = None;
-                if step.conflict == Some(Conflict::TargetExists) {
+                if let Some(conflict) = step.conflict {
                     let key = step
                         .decision_key()
                         .unwrap_or_else(|| ItemKey::Path(target.clone()));
                     decision = decisions.decision_for(&key);
                     match decision {
+                        Some(decision) if !conflict.allows(decision) => {
+                            report.items.push(result(
+                                step,
+                                None,
+                                ItemOutcome::Refused(conflict.text().to_string()),
+                            ));
+                            reporter.item_finished();
+                            continue;
+                        }
                         Some(Decision::Skip) => {
                             report.items.push(result(step, None, ItemOutcome::Skipped));
                             reporter.item_finished();
@@ -2474,6 +2497,14 @@ impl FileOperations {
                 }
                 claimed.insert(final_target.clone());
 
+                // Before a Replace trashes anything.
+                if !path_exists(&archive, plan.scope) {
+                    report
+                        .items
+                        .push(failed_result(step, "the archive is gone"));
+                    reporter.item_finished();
+                    continue;
+                }
                 if decision == Some(Decision::Replace)
                     && path_exists(&final_target, plan.target_scope)
                 {
@@ -2742,6 +2773,15 @@ impl FileOperations {
                         .unwrap_or_else(|| ItemKey::Path(source.clone()));
                     decision = decisions.decision_for(&key);
                     match decision {
+                        Some(decision) if !conflict.allows(decision) => {
+                            report.items.push(result(
+                                step,
+                                None,
+                                ItemOutcome::Refused(conflict.text().to_string()),
+                            ));
+                            reporter.item_finished();
+                            continue;
+                        }
                         Some(Decision::Skip) => {
                             report.items.push(result(step, None, ItemOutcome::Skipped));
                             reporter.item_finished();
@@ -2837,6 +2877,14 @@ impl FileOperations {
                 continue;
             }
 
+            // Before a Replace trashes anything.
+            let source_scope = if copy_helper { Scope::User } else { plan.scope };
+            if !path_exists(&source, source_scope) {
+                report.items.push(failed_result(step, "the source is gone"));
+                reporter.item_finished();
+                continue;
+            }
+
             if decision == Some(Decision::Replace) && path_exists(&target, plan.target_scope) {
                 match trash_and_record(
                     &target,
@@ -2855,13 +2903,6 @@ impl FileOperations {
                         continue;
                     }
                 }
-            }
-
-            let source_scope = if copy_helper { Scope::User } else { plan.scope };
-            if !path_exists(&source, source_scope) {
-                report.items.push(failed_result(step, "the source is gone"));
-                reporter.item_finished();
-                continue;
             }
 
             if matches!(step.action, Action::Copy | Action::Move) {
@@ -3440,6 +3481,48 @@ fn path_exists(path: &Path, scope: Scope) -> bool {
     path_facts(path, scope).exists
 }
 
+/// A file's identity: its device and inode.
+type FileId = (u64, u64);
+
+fn file_id(metadata: &fs::Metadata) -> FileId {
+    (metadata.dev(), metadata.ino())
+}
+
+/// Whether two paths are one folder, however each is reached.
+fn same_folder(one: &Path, other: &Path) -> bool {
+    one == other
+        || matches!(
+            (fs::metadata(one), fs::metadata(other)),
+            (Ok(one), Ok(other)) if file_id(&one) == file_id(&other)
+        )
+}
+
+/// Every folder that holds one of `sources`, by identity: the folders its path
+/// names (a link among them as itself, since the path runs through it) and
+/// the ones they really are.
+fn holders(sources: &[PathBuf]) -> HashSet<FileId> {
+    let parents: HashSet<&Path> = sources.iter().filter_map(|path| path.parent()).collect();
+    let mut ids = HashSet::new();
+    for parent in parents {
+        let real = fs::canonicalize(parent).ok();
+        for folder in parent
+            .ancestors()
+            .chain(real.iter().flat_map(|real| real.ancestors()))
+        {
+            ids.extend(fs::symlink_metadata(folder).ok().as_ref().map(file_id));
+        }
+    }
+    ids
+}
+
+/// The question for a target that exists: whether it holds an item of the job.
+fn target_conflict(target: &Path, holders: &HashSet<FileId>) -> Conflict {
+    match fs::symlink_metadata(target) {
+        Ok(metadata) if holders.contains(&file_id(&metadata)) => Conflict::TargetHoldsSource,
+        _ => Conflict::TargetExists,
+    }
+}
+
 fn unique_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut unique = Vec::new();
     for path in paths {
@@ -3693,6 +3776,7 @@ fn plan_extract(
     let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut steps = Vec::new();
     let mut planned_wrap = None;
+    let holders = holders(&[archive.to_path_buf()]);
 
     if entries.is_empty() {
         let roots = index.children(crate::archive::ROOT);
@@ -3701,7 +3785,7 @@ fn plan_extract(
             let target = to.join(entry.name());
             let conflict = (!entry.unsafe_path
                 && (path_exists(&target, scope) || reserved.contains(&target)))
-            .then_some(Conflict::TargetExists);
+            .then(|| target_conflict(&target, &holders));
             if conflict.is_none() {
                 reserved.insert(target.clone());
             }
@@ -3747,7 +3831,7 @@ fn plan_extract(
             let target = to.join(found.name());
             let conflict = (!found.unsafe_path
                 && (path_exists(&target, scope) || reserved.contains(&target)))
-            .then_some(Conflict::TargetExists);
+            .then(|| target_conflict(&target, &holders));
             if conflict.is_none() {
                 reserved.insert(target.clone());
             }
@@ -4237,6 +4321,7 @@ fn plan_copy_or_move(
     // P2bt: the helper's sources sit in folders the user can list, so they
     // are looked at directly, not through an `admin://` request.
     let look = if helper { Scope::User } else { scope };
+    let holders = holders(paths);
 
     for source in unique_paths(paths) {
         let facts = path_facts(&source, look);
@@ -4256,7 +4341,10 @@ fn plan_copy_or_move(
             let is_folder = facts.is_dir && !facts.is_symlink;
             if is_folder && to.starts_with(&source) {
                 conflict = Some(Conflict::FolderIntoItself);
-            } else if source.parent() == Some(to) {
+            } else if source
+                .parent()
+                .is_some_and(|parent| same_folder(parent, to))
+            {
                 if is_move {
                     conflict = Some(Conflict::AlreadyThere);
                 } else {
@@ -4266,7 +4354,7 @@ fn plan_copy_or_move(
                     }
                 }
             } else if path_exists(&target, target_scope) || reserved.contains(&target) {
-                conflict = Some(Conflict::TargetExists);
+                conflict = Some(target_conflict(&target, &holders));
             }
         }
 

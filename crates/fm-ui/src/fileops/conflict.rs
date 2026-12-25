@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use fm_core::fileops::{Decision, Decisions, ItemKey, Plan};
+use fm_core::fileops::{Action, Conflict, Decision, Decisions, ItemKey, Plan, Step};
 
 /// One dialog's worth of information.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,29 @@ pub struct ConflictQuestion {
     pub total: usize,
     /// The checkbox is only useful when more than one conflict remains.
     pub apply_all: bool,
+    /// Why Replace isn't offered, when it isn't.
+    pub no_replace: Option<String>,
+}
+
+/// The sentence for a target that holds the item itself, or `None` when
+/// Replace may be offered.
+fn no_replace(step: &Step) -> Option<String> {
+    if step.conflict != Some(Conflict::TargetHoldsSource) {
+        return None;
+    }
+    let name = step.target.as_deref()?.file_name()?.to_string_lossy();
+    let kind = match &step.source {
+        Some(source) if source.is_dir() => "folder",
+        _ => "file",
+    };
+    let what = match step.action {
+        Action::Move => format!("{kind} you're moving"),
+        Action::Copy => format!("{kind} you're copying"),
+        _ => "archive you're extracting".to_string(),
+    };
+    Some(format!(
+        "“{name}” holds the {what}, so it can't be replaced."
+    ))
 }
 
 /// A `Decisions` value plus the dialog's progress through it.
@@ -38,18 +61,22 @@ pub struct ConflictFlow {
     admin: bool,
     /// The human-readable destination for each key. It never replaces the key.
     destinations: Vec<(ItemKey, Option<PathBuf>)>,
+    /// The items whose target can't be replaced, and why.
+    no_replace: Vec<(ItemKey, String)>,
 }
 
 impl ConflictFlow {
     pub fn from_plan(plan: &Plan) -> Self {
         let mut destinations = Vec::new();
         let mut keys = Vec::new();
+        let mut refused = Vec::new();
         for step in plan.decisions() {
             let Some(key) = step.decision_key() else {
                 continue;
             };
             if !keys.contains(&key) {
                 keys.push(key.clone());
+                refused.extend(no_replace(step).map(|why| (key.clone(), why)));
                 destinations.push((key, step.target.clone()));
             }
         }
@@ -59,6 +86,7 @@ impl ConflictFlow {
             answered: 0,
             admin: plan.is_admin(),
             destinations,
+            no_replace: refused,
         }
     }
 
@@ -91,6 +119,7 @@ impl ConflictFlow {
             answered: 0,
             admin: false,
             destinations: unique,
+            no_replace: Vec::new(),
         }
     }
 
@@ -115,6 +144,11 @@ impl ConflictFlow {
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| item.display_name());
+        let no_replace = self
+            .no_replace
+            .iter()
+            .find(|(key, _)| *key == item)
+            .map(|(_, why)| why.clone());
         Some(ConflictQuestion {
             item,
             destination,
@@ -122,6 +156,7 @@ impl ConflictFlow {
             position: self.answered + 1,
             total: self.total,
             apply_all: self.total > 1,
+            no_replace,
         })
     }
 
@@ -235,6 +270,29 @@ mod tests {
             Some(Decision::KeepBoth)
         );
         assert!(flow.is_complete());
+    }
+
+    #[test]
+    fn a_target_that_holds_the_item_cant_be_replaced_and_says_why() {
+        let root = PathBuf::from(format!("/tmp/gimbal-conflict-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Project/Project")).unwrap();
+        std::fs::write(root.join("Project/a.txt"), "a").unwrap();
+        std::fs::write(root.join("a.txt"), "old").unwrap();
+        let plan = fm_core::fileops::FileOperations::new().plan(&fm_core::fileops::Request::Move {
+            paths: vec![root.join("Project/Project"), root.join("Project/a.txt")],
+            to: root.clone(),
+            scope: fm_core::admin::Scope::User,
+            target_scope: fm_core::admin::Scope::User,
+        });
+        let mut flow = ConflictFlow::from_plan(&plan);
+        std::fs::remove_dir_all(&root).unwrap();
+        let first = flow.question().unwrap();
+        assert_eq!(
+            first.no_replace.as_deref(),
+            Some("“Project” holds the folder you're moving, so it can't be replaced.")
+        );
+        let second = flow.answer(&first.item, Decision::Skip, false).unwrap();
+        assert_eq!(second.no_replace, None);
     }
 
     #[test]
