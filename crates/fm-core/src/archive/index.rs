@@ -29,7 +29,8 @@ pub(crate) struct RawEntry {
     pub(crate) unix_mode: Option<u32>,
     pub(crate) encrypted: bool,
     pub(crate) unsupported: Option<String>,
-    /// The entry's position in the archive's own order.
+    /// The position in the archive's own order of the entry with its data. A
+    /// tar stores a file with several names once, so all of them have the same.
     pub(crate) ordinal: u32,
 }
 

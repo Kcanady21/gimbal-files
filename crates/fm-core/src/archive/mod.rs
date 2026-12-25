@@ -89,7 +89,8 @@ pub enum EntryKind {
     /// A symbolic link whose target is in [`Entry::link_target`] where the
     /// format records it. It is listed, never created.
     Symlink,
-    /// A device, FIFO or hard link. It is listed, never created.
+    /// A device or FIFO, or a tar's hard link to a file that isn't in it. It
+    /// is listed, never created. Any other hard link is a [`EntryKind::File`].
     Other,
 }
 

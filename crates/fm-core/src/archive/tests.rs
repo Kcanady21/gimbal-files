@@ -1548,3 +1548,114 @@ fn the_last_of_two_entries_with_one_name_is_extracted() {
     assert_eq!(read(&out.join("notes/b.txt")), b"b");
     assert_eq!(read(&out.join("notes/c.txt")), b"c");
 }
+
+/// A tar with one file under several names, and links to things that aren't
+/// files in it.
+fn tar_with_hard_links(archive: &Path) {
+    let mut builder = Builder::new(File::create(archive).unwrap());
+    let mut file = |name: &str, contents: &[u8]| {
+        let mut header = Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o755);
+        header.set_mtime(1_000_000_000);
+        builder.append_data(&mut header, name, contents).unwrap();
+    };
+    file("app/lib/libx.so.1.2", b"library");
+    file("app/other.txt", b"other");
+    let mut link = |kind: EntryType, name: &str, target: &str| {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(0);
+        header.set_mode(0o755);
+        builder.append_link(&mut header, name, target).unwrap();
+    };
+    link(EntryType::Link, "app/lib/libx.so.1", "app/lib/libx.so.1.2");
+    link(EntryType::Link, "app/bin/tool", "./app/lib/libx.so.1");
+    link(EntryType::Symlink, "app/lib/libx.so", "libx.so.1.2");
+    link(EntryType::Link, "app/lost", "app/not-here");
+    link(EntryType::Link, "app/outside", "/etc/hostname");
+    // A newer file under the first name leaves the links as they were.
+    let mut header = Header::new_gnu();
+    header.set_size(5);
+    header.set_mode(0o644);
+    builder
+        .append_data(&mut header, "app/lib/libx.so.1.2", &b"newer"[..])
+        .unwrap();
+    builder.finish().unwrap();
+}
+
+#[test]
+fn hard_links_in_a_tar_are_extracted() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = Scratch::new("tar-links");
+    let archive = scratch.join("app.tar");
+    tar_with_hard_links(&archive);
+    let index = index_of(&archive);
+    let tool = index.entry(Path::new("app/bin/tool")).unwrap();
+    assert_eq!((tool.kind, tool.size), (EntryKind::File, 7));
+
+    let run = |name: &str, entries: &[OsString]| {
+        let out = scratch.join(name);
+        fs::create_dir(&out).unwrap();
+        let mut last = None;
+        let report = extract(
+            &archive,
+            entries,
+            &out,
+            ConflictPolicy::Skip,
+            &ReadOptions::new(ArchiveLimits::default()),
+            &|| false,
+            &mut |progress| last = Some(progress),
+        )
+        .unwrap();
+        (out, report, last.unwrap())
+    };
+    let inode = |path: PathBuf| fs::metadata(path).unwrap().ino();
+
+    let (out, report, last) = run("whole", &[]);
+    assert_eq!(read(&out.join("app/lib/libx.so.1.2")), b"newer");
+    for name in ["app/lib/libx.so.1", "app/bin/tool"] {
+        assert_eq!(read(&out.join(name)), b"library", "{name}");
+    }
+    assert_eq!(
+        inode(out.join("app/lib/libx.so.1")),
+        inode(out.join("app/bin/tool")),
+        "one file with two names"
+    );
+    assert_ne!(
+        inode(out.join("app/lib/libx.so.1.2")),
+        inode(out.join("app/bin/tool"))
+    );
+    // Links to what isn't there, and symbolic links, are still left out.
+    let left_out: Vec<String> = report
+        .items
+        .iter()
+        .filter(|item| matches!(item.outcome, Outcome::Skipped(_)))
+        .map(|item| item.entry.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left_out, ["app/lib/libx.so", "app/lost", "app/outside"]);
+    assert_eq!(last.bytes_total, Some(last.bytes_done), "the bar fills up");
+
+    // Only a link picked: it gets the contents of the file it names.
+    let (out, report, _) = run("one", &["app/bin/tool".into()]);
+    assert_eq!(report.extracted(), 1);
+    assert_eq!(read(&out.join("app/bin/tool")), b"library");
+
+    // On a drive without hard links each is a file of its own.
+    crate::fsutil::NO_HARD_LINKS.set(true);
+    let (out, _, _) = run("no-links", &[]);
+    crate::fsutil::NO_HARD_LINKS.set(false);
+    for name in ["app/lib/libx.so.1", "app/bin/tool"] {
+        assert_eq!(read(&out.join(name)), b"library", "{name}");
+    }
+    let mut contents = Vec::new();
+    read_entry(
+        &archive,
+        "app/bin/tool",
+        &mut contents,
+        &ReadOptions::new(ArchiveLimits::default()),
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(contents, b"library", "opened from the listing");
+}

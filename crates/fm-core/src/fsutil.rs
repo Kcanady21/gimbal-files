@@ -32,10 +32,10 @@ pub(crate) fn place(part: &Path, dst: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(test))]
-use fs::hard_link;
+pub(crate) use fs::hard_link;
 
 #[cfg(test)]
-fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn hard_link(from: &Path, to: &Path) -> io::Result<()> {
     if NO_HARD_LINKS.get() {
         // What the kernel answers on FAT and exFAT.
         return Err(ErrorKind::PermissionDenied.into());

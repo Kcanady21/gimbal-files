@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! TAR and its gzip, bzip2, xz and zstd wrappers.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
@@ -19,7 +20,7 @@ use tar::{Archive, Builder, EntryType, Header};
 use super::create::{Item, ItemKind};
 use super::index::RawEntry;
 use super::limit::check_count;
-use super::path::{self, NameRules};
+use super::path::{self, NameRules, Placement};
 use super::source::{self, Format, Reporter, Want};
 use super::{ArchiveError, ArchiveKind, CompressionLevel, CreateOptions, EntryKind, ReadOptions};
 
@@ -43,6 +44,9 @@ impl Format for TarFormat {
         let reader = decoder(self.0, file)?;
         let mut archive = Archive::new(reader);
         let mut index = Vec::new();
+        // Where the data of each file named so far is, and its size. A hard
+        // link names a file that comes before it, as it was then.
+        let mut files: HashMap<OsString, (u32, u64)> = HashMap::new();
         let archive_entries = archive
             .entries()
             .map_err(|error| read_error(error, cancel))?;
@@ -56,7 +60,16 @@ impl Format for TarFormat {
 
             let stored = entry.path_bytes().into_owned();
             let header = entry.header();
+            let placement = path::place(&stored, NameRules::SlashOnly);
+            let linked = match (header.entry_type(), entry.link_name_bytes()) {
+                (EntryType::Link, Some(name)) => match path::place(&name, NameRules::SlashOnly) {
+                    Placement::Safe(name) => files.get(&name).copied(),
+                    Placement::Unsafe(_) => None,
+                },
+                _ => None,
+            };
             let kind = match header.entry_type() {
+                _ if linked.is_some() => EntryKind::File,
                 EntryType::Regular | EntryType::Continuous => EntryKind::File,
                 EntryType::Directory => EntryKind::Folder,
                 EntryType::Symlink => EntryKind::Symlink,
@@ -64,19 +77,26 @@ impl Format for TarFormat {
             };
             let link_target = entry
                 .link_name_bytes()
+                .filter(|_| linked.is_none())
                 .map(|target| OsString::from_vec(target.into_owned()));
             let modified = header
                 .mtime()
                 .ok()
                 .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
             let mode = header.mode().ok().map(|mode| mode & 0o777);
-            let size = if kind == EntryKind::File {
-                entry.size()
-            } else {
-                0
+            let (data, size) = match linked {
+                Some(linked) => linked,
+                None if kind == EntryKind::File => (ordinal as u32, entry.size()),
+                None => (ordinal as u32, 0),
             };
+            if let Placement::Safe(name) = &placement {
+                match kind {
+                    EntryKind::File => files.insert(name.clone(), (data, size)),
+                    _ => files.remove(name),
+                };
+            }
             index.push(RawEntry {
-                placement: path::place(&stored, NameRules::SlashOnly),
+                placement,
                 kind,
                 link_target,
                 size,
@@ -85,7 +105,7 @@ impl Format for TarFormat {
                 unix_mode: mode,
                 encrypted: false,
                 unsupported: None,
-                ordinal: ordinal as u32,
+                ordinal: data,
             });
             // A tar entry has to be read past (or decoded past) before the
             // next header; doing it here keeps cancellation honest.

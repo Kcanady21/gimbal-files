@@ -15,7 +15,7 @@ use super::limit::Budget;
 use super::path::{self, NameRules, Placement};
 use super::source::{self, Pump, Reporter, Want};
 use super::{ArchiveError, ArchiveIndex, Entry, EntryKind, Progress, ReadOptions, quoted};
-use crate::fsutil::place;
+use crate::fsutil::{hard_link, place};
 
 /// What to do when a file already exists where an entry would go.
 pub enum ConflictPolicy<'a> {
@@ -265,9 +265,13 @@ fn extract_indexed(
         ArchiveError::io(format!("create {}", quoted(target_dir.as_os_str())), error)
     })?;
 
+    // A file with several names has its data once.
+    let mut counted = HashSet::new();
     let total_bytes = wanted
         .iter()
-        .map(|&position| entries[position].size)
+        .map(|&position| &entries[position])
+        .filter(|entry| entry.kind != EntryKind::File || counted.insert(entry.ordinal))
+        .map(|entry| entry.size)
         .fold(0u64, u64::saturating_add);
     let mut reporter = Reporter::new(wanted.len(), Some(total_bytes), progress);
     let mut budget = Budget::new(&options.limits, source::file_len(path)?);
@@ -316,11 +320,14 @@ fn extract_indexed(
 
     // One pass through the archive for the files that are left.
     if !pending.is_empty() {
-        let by_ordinal: HashMap<u32, usize> = pending
-            .iter()
-            .enumerate()
-            .map(|(position, file)| (file.entry.ordinal, position))
-            .collect();
+        // The names of one file (hard links in a tar) share its data.
+        let mut by_ordinal: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (position, file) in pending.iter().enumerate() {
+            by_ordinal
+                .entry(file.entry.ordinal)
+                .or_default()
+                .push(position);
+        }
         let want = Want::many(by_ordinal.keys().copied());
         let mut sink_error: Option<ArchiveError> = None;
 
@@ -331,19 +338,33 @@ fn extract_indexed(
             options,
             cancel,
             &mut |ordinal, reader| {
-                let Some(&position) = by_ordinal.get(&ordinal) else {
+                let Some((&position, names)) = by_ordinal
+                    .get(&ordinal)
+                    .and_then(|positions| positions.split_first())
+                else {
                     return Ok(());
                 };
                 let file = &pending[position];
-                match write_file(file, reader, cancel, &mut budget, &mut reporter) {
-                    Ok(target) => {
-                        report.items.push(ItemOutcome {
-                            entry: file.entry.path.clone(),
-                            outcome: Outcome::Extracted(target),
-                        });
+                let mut landed = |file: &PendingFile, target: PathBuf| {
+                    report.items.push(ItemOutcome {
+                        entry: file.entry.path.clone(),
+                        outcome: Outcome::Extracted(target),
+                    });
+                };
+                let written = write_file(file, reader, cancel, &mut budget, &mut reporter)
+                    .and_then(|first| {
                         reporter.entry_done();
+                        for &position in names {
+                            let name = &pending[position];
+                            link_file(name, &first, cancel, &mut budget, &mut reporter)?;
+                            landed(name, name.target.clone());
+                            reporter.entry_done();
+                        }
+                        landed(file, first);
                         Ok(())
-                    }
+                    });
+                match written {
+                    Ok(()) => Ok(()),
                     Err(error) => {
                         // A ZipCrypto or 7z wrong password can pass its weak
                         // verifier and only fail at the CRC. The sink stops
@@ -545,6 +566,38 @@ fn checked_target(
         }
     }
     Ok(result)
+}
+
+/// Give the extracted file `first` another name, as the archive has it: a hard
+/// link, or on a drive that has none (FAT, exFAT) a copy.
+fn link_file(
+    file: &PendingFile,
+    first: &Path,
+    cancel: &dyn Fn() -> bool,
+    budget: &mut Budget,
+    reporter: &mut Reporter<'_>,
+) -> Result<(), ArchiveError> {
+    let parent = file.target.parent().unwrap_or_else(|| Path::new("."));
+    let linked = fs::create_dir_all(parent).and_then(|()| {
+        match file.replace {
+            // Only a rename replaces, once the new file is whole.
+            true => Err(std::io::ErrorKind::Unsupported.into()),
+            false => hard_link(first, &file.target),
+        }
+    });
+    match linked {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(ArchiveError::io(
+            format!("write {}", quoted(file.target.as_os_str())),
+            error,
+        )),
+        Err(_) => {
+            let mut contents = File::open(first).map_err(|error| {
+                ArchiveError::io(format!("read {}", quoted(first.as_os_str())), error)
+            })?;
+            write_file(file, &mut contents, cancel, budget, reporter).map(|_| ())
+        }
+    }
 }
 
 fn write_file(
