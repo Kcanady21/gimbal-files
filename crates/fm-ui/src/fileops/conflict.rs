@@ -6,7 +6,8 @@
 //! with the dialog's order and the "Apply this decision to all files" rule so
 //! the flow can be tested without a display.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use fm_core::fileops::{Action, Conflict, Decision, Decisions, ItemKey, Plan, Step};
 
@@ -28,6 +29,93 @@ pub struct ConflictQuestion {
     pub apply_all: bool,
     /// Why Replace isn't offered, when it isn't.
     pub no_replace: Option<String>,
+    /// What to say when it's another item of the job that will be there.
+    pub another: Option<String>,
+}
+
+impl ConflictQuestion {
+    /// The dialog's title and text.
+    pub fn text(&self) -> (String, String) {
+        let (title, why) = match &self.another {
+            Some(another) => (format!("More than one “{}”", self.name), another.as_str()),
+            None => (
+                format!("“{}” already exists", self.name),
+                "A file or folder with this name already exists in the target folder.",
+            ),
+        };
+        let mut body = format!("{why} ({} of {})", self.position, self.total);
+        if let Some(why) = &self.no_replace {
+            body.push_str(&format!("\n\n{why}"));
+        }
+        (title, body)
+    }
+}
+
+/// A question about a place that earlier items of the job go to as well.
+#[derive(Debug, Clone)]
+struct Shared {
+    step: Step,
+    /// The earlier items, in the job's order.
+    earlier: Vec<Step>,
+}
+
+impl Shared {
+    /// The earlier item that will be there when this one's turn comes: one
+    /// without a question goes there, and so does one answered Replace.
+    fn taken_by(&self, decisions: &Decisions) -> Option<&Step> {
+        self.earlier.iter().rfind(|step| {
+            step.conflict.is_none()
+                || step
+                    .decision_key()
+                    .is_some_and(|key| decisions.decision_for(&key) == Some(Decision::Replace))
+        })
+    }
+
+    /// Whose name it is, and what Replace does with the two. An administrator's
+    /// folder has no Trash, and its Replace asks again.
+    fn sentence(&self, other: &Step, admin: bool) -> String {
+        let (doing, trashed) = match self.step.action {
+            Action::Move => ("moving", "puts the other in the Trash"),
+            Action::Copy => ("copying", "puts the other copy in the Trash"),
+            Action::Extract => ("extracting", "puts the other copy in the Trash"),
+            _ => ("restoring", "puts the other back in the Trash"),
+        };
+        let mut text = format!("Another item you're {doing} has this name too.");
+        let deleted = self
+            .step
+            .trash
+            .as_ref()
+            .and_then(|trash| trash.deleted_at());
+        let kept = match (&self.step.source, &other.source) {
+            (Some(mine), Some(theirs)) => format!("from “{}”", telling_folder(mine, theirs)),
+            _ if deleted.is_some() => format!("deleted {}", crate::trash::date_text(deleted)),
+            _ => return text,
+        };
+        text.push_str(&format!(" Replace keeps the one {kept}"));
+        if !admin {
+            text.push_str(&format!(" and {trashed}"));
+        }
+        text.push('.');
+        text
+    }
+}
+
+/// As much of the end of `mine`'s folder as tells it from `theirs`: `two`, or
+/// `b/src` beside `a/src`.
+fn telling_folder(mine: &Path, theirs: &Path) -> String {
+    let parts = |path: &Path| -> Vec<PathBuf> {
+        let folder = path.parent().unwrap_or(Path::new("/"));
+        folder
+            .components()
+            .map(|part| part.as_os_str().into())
+            .collect()
+    };
+    let (mine, theirs) = (parts(mine), parts(theirs));
+    let same = std::iter::zip(mine.iter().rev(), theirs.iter().rev())
+        .take_while(|(mine, theirs)| mine == theirs)
+        .count();
+    let told: PathBuf = mine[mine.len().saturating_sub(same + 1)..].iter().collect();
+    told.display().to_string()
 }
 
 /// The sentence for a target that holds the item itself, or `None` when
@@ -63,6 +151,8 @@ pub struct ConflictFlow {
     destinations: Vec<(ItemKey, Option<PathBuf>)>,
     /// The items whose target can't be replaced, and why.
     no_replace: Vec<(ItemKey, String)>,
+    /// The items that another one of the job may be in the way of.
+    shared: Vec<(ItemKey, Shared)>,
 }
 
 impl ConflictFlow {
@@ -70,14 +160,33 @@ impl ConflictFlow {
         let mut destinations = Vec::new();
         let mut keys = Vec::new();
         let mut refused = Vec::new();
-        for step in plan.decisions() {
-            let Some(key) = step.decision_key() else {
+        let mut shared = Vec::new();
+        // The items that go to each place, so far.
+        let mut going: HashMap<&Path, Vec<&Step>> = HashMap::new();
+        for step in plan.steps() {
+            let asks = step.conflict.is_some_and(Conflict::needs_decision);
+            if !asks && step.conflict.is_some() {
                 continue;
-            };
-            if !keys.contains(&key) {
+            }
+            let earlier = step
+                .target
+                .as_deref()
+                .map(|to| going.entry(to).or_default());
+            if asks
+                && let Some(key) = step.decision_key()
+                && !keys.contains(&key)
+            {
                 keys.push(key.clone());
                 refused.extend(no_replace(step).map(|why| (key.clone(), why)));
+                if let Some(earlier) = earlier.as_ref().filter(|earlier| !earlier.is_empty()) {
+                    let earlier = earlier.iter().map(|step| (*step).clone()).collect();
+                    let step = step.clone();
+                    shared.push((key.clone(), Shared { step, earlier }));
+                }
                 destinations.push((key, step.target.clone()));
+            }
+            if let Some(earlier) = earlier {
+                earlier.push(step);
             }
         }
         Self {
@@ -87,6 +196,7 @@ impl ConflictFlow {
             admin: plan.is_admin(),
             destinations,
             no_replace: refused,
+            shared,
         }
     }
 
@@ -120,6 +230,7 @@ impl ConflictFlow {
             admin: false,
             destinations: unique,
             no_replace: Vec::new(),
+            shared: Vec::new(),
         }
     }
 
@@ -149,6 +260,14 @@ impl ConflictFlow {
             .iter()
             .find(|(key, _)| *key == item)
             .map(|(_, why)| why.clone());
+        let another = self
+            .shared
+            .iter()
+            .find(|(key, _)| *key == item)
+            .and_then(|(_, shared)| {
+                let other = shared.taken_by(&self.decisions)?;
+                Some(shared.sentence(other, self.admin))
+            });
         Some(ConflictQuestion {
             item,
             destination,
@@ -157,6 +276,7 @@ impl ConflictFlow {
             total: self.total,
             apply_all: self.total > 1,
             no_replace,
+            another,
         })
     }
 
@@ -293,6 +413,122 @@ mod tests {
         );
         let second = flow.answer(&first.item, Decision::Skip, false).unwrap();
         assert_eq!(second.no_replace, None);
+    }
+
+    /// A plan for moving or copying `name` from each folder of `from` to `to`,
+    /// which holds one too when `there` says so.
+    fn plan_of(name: &str, from: &[&str], there: bool, is_move: bool) -> Plan {
+        static NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = PathBuf::from(format!("/tmp/gimbal-same-{}-{number}", std::process::id()));
+        let to = root.join("to");
+        std::fs::create_dir_all(&to).unwrap();
+        let paths: Vec<PathBuf> = from.iter().map(|from| root.join(from).join(name)).collect();
+        for path in paths.iter().chain(there.then_some(&to.join(name))) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "text").unwrap();
+        }
+        let (scope, target_scope) = (fm_core::admin::Scope::User, fm_core::admin::Scope::User);
+        let request = match is_move {
+            true => fm_core::fileops::Request::Move {
+                paths,
+                to,
+                scope,
+                target_scope,
+            },
+            false => fm_core::fileops::Request::Copy {
+                paths,
+                to,
+                scope,
+                target_scope,
+                helper: false,
+            },
+        };
+        let plan = fm_core::fileops::FileOperations::new().plan(&request);
+        std::fs::remove_dir_all(&root).unwrap();
+        plan
+    }
+
+    #[test]
+    fn two_picked_items_with_one_name_say_so() {
+        for (is_move, body) in [
+            (
+                true,
+                "Another item you're moving has this name too. Replace keeps the one from “two” \
+                 and puts the other in the Trash. (1 of 1)",
+            ),
+            (
+                false,
+                "Another item you're copying has this name too. Replace keeps the one from “two” \
+                 and puts the other copy in the Trash. (1 of 1)",
+            ),
+        ] {
+            let plan = plan_of("a.txt", &["one", "two"], false, is_move);
+            assert_eq!(plan.steps()[1].conflict, Some(Conflict::AnotherItem));
+            let question = ConflictFlow::from_plan(&plan).question().unwrap();
+            let (title, text) = question.text();
+            assert_eq!(title, "More than one “a.txt”");
+            assert_eq!(text, body);
+        }
+    }
+
+    /// With one there before, the first question is about that one, and the
+    /// second depends on the answer: only a Replace puts the first item there.
+    #[test]
+    fn the_question_follows_the_answers_before_it() {
+        let plan = plan_of("a.txt", &["one", "two", "three"], true, true);
+        for answer in [Decision::Skip, Decision::KeepBoth, Decision::Replace] {
+            let mut flow = ConflictFlow::from_plan(&plan);
+            let first = flow.question().unwrap();
+            assert_eq!(first.text().0, "“a.txt” already exists");
+            assert_eq!(first.another, None);
+            let second = flow.answer(&first.item, answer, false).unwrap();
+            assert_eq!(second.another.is_some(), answer == Decision::Replace);
+            let third = flow.answer(&second.item, Decision::Skip, false).unwrap();
+            assert_eq!(third.another.is_some(), answer == Decision::Replace);
+            if let Some(another) = third.another {
+                assert!(another.contains("the one from “three”"), "{another}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_versions_from_the_trash_are_told_apart_by_their_date() {
+        let step = |uri: &str, deleted_at: i64| Step {
+            action: Action::Restore,
+            source: None,
+            target: Some("/h/a.txt".into()),
+            conflict: Some(Conflict::AnotherItem),
+            keep_both: false,
+            trash: Some(fm_core::fileops::TrashIdentity::new(
+                fm_core::fileops::TrashUri::parse(uri).unwrap(),
+                Some("/h/a.txt".into()),
+                Some(deleted_at),
+                None,
+            )),
+        };
+        let shared = Shared {
+            step: step("trash:///a.2.txt", 1_793_000_000),
+            earlier: Vec::new(),
+        };
+        let date = crate::trash::date_text(Some(1_793_000_000));
+        assert_eq!(
+            shared.sentence(&step("trash:///a.txt", 1_792_000_000), false),
+            format!(
+                "Another item you're restoring has this name too. Replace keeps the one deleted \
+                 {date} and puts the other back in the Trash."
+            )
+        );
+    }
+
+    #[test]
+    fn folders_with_one_name_are_told_apart() {
+        let told = |mine: &str, theirs: &str| telling_folder(Path::new(mine), Path::new(theirs));
+        assert_eq!(told("/x/two/a.txt", "/x/one/a.txt"), "two");
+        assert_eq!(told("/x/b/src/a.rs", "/x/a/src/a.rs"), "b/src");
+        assert_eq!(told("/x/src/a.rs", "/x/b/src/a.rs"), "x/src");
+        assert_eq!(told("/a.txt", "/x/a.txt"), "/");
+        assert_eq!(told("/x/a.txt", "/a.txt"), "x");
     }
 
     #[test]

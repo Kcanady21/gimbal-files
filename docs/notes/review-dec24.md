@@ -235,7 +235,8 @@ Nothing was lost before either: what a Replace takes away is in the Trash.
 ### Found, not fixed
 
 - **[observed]** The question for two picked items with one name says "already exists in the target folder",
-  though nothing is there yet. Replace then puts the first of the two in the Trash, which it doesn't say.
+  though nothing is there yet. Replace then puts the first of the two in the Trash, which it doesn't say. **Fixed in
+  round 3.**
 - **[observed]** While a Replace takes a big file on another drive to the Trash, that file counts as done but
   not in the total: Quit said "10.3 GB of 13 bytes is done".
 - **[observed]** Killed (or a power cut) at that same moment, the part that was copied stays hidden in
@@ -243,3 +244,11 @@ Nothing was lost before either: what a Replace takes away is in the Trash.
   lost, but nothing removes them either. 0.5.1 does the same.
 - **[observed]** Killed while the journal is being written, its temporary file stays in the jobs folder. 0.5.1
   does the same.
+
+## Round 3 of the check (Dec 25)
+
+Kyle, about the list just above: "Fix all three first". **Not pushed, not released.**
+
+| # | Was | Now |
+| --- | --- | --- |
+| r3 1 | Two picked items with one name: the question said one "already exists in the target folder", with nothing there, and not that Replace puts the other picked one in the Trash | "More than one “report.txt”. Another item you're moving has this name too. Replace keeps the one from “two” and puts the other in the Trash." It follows the answers before it: with one there already, the first question is about that one, and only after a Replace is the second about the first item. The plan knows it (`Conflict::AnotherItem`), so a dry run says "another item of this job has the same name" |

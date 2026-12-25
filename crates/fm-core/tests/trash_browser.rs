@@ -694,6 +694,10 @@ fn child_restore_same_original_replaced() {
     };
     let plan = operations.plan(&request);
     assert_eq!(plan.decisions().count(), 1);
+    assert_eq!(
+        plan.steps()[1].conflict,
+        Some(fileops::Conflict::AnotherItem)
+    );
     let mut decisions = Decisions::from_plan(&plan);
     let key = decisions.next_unanswered().unwrap().clone();
     decisions.answer(&key, Decision::Replace, false);

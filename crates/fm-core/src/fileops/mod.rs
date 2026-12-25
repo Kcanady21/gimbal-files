@@ -844,6 +844,9 @@ impl fmt::Display for Action {
 pub enum Conflict {
     /// The copy's or move's target already exists; the menu decides.
     TargetExists,
+    /// Nothing is at the target yet, but an earlier item of this job goes
+    /// there: two picked items have one name. The menu decides.
+    AnotherItem,
     /// The target exists and holds an item of this job (`Project/Project`
     /// moved up beside itself). The menu decides, but Replace is refused: it
     /// would trash the item with the target.
@@ -889,7 +892,10 @@ impl Conflict {
     /// `Replace`, `Cancel`). Every other conflict is refused for its item and
     /// cannot be overridden.
     pub fn needs_decision(self) -> bool {
-        matches!(self, Conflict::TargetExists | Conflict::TargetHoldsSource)
+        matches!(
+            self,
+            Conflict::TargetExists | Conflict::AnotherItem | Conflict::TargetHoldsSource
+        )
     }
 
     /// Whether `decision` may be carried out for this conflict.
@@ -901,6 +907,7 @@ impl Conflict {
     pub fn text(self) -> &'static str {
         match self {
             Conflict::TargetExists => "the target exists",
+            Conflict::AnotherItem => "another item of this job has the same name",
             Conflict::TargetHoldsSource => {
                 "the target exists and holds the item itself, so it can't be replaced"
             }
@@ -3969,12 +3976,8 @@ fn plan_extract(
         if roots.len() == 1 {
             let entry = &roots[0];
             let target = to.join(entry.name());
-            let conflict = (!entry.unsafe_path
-                && (path_exists(&target, scope) || reserved.contains(&target)))
-            .then(|| target_conflict(&target, &holders));
-            if conflict.is_none() {
-                reserved.insert(target.clone());
-            }
+            let conflict = (!entry.unsafe_path && path_exists(&target, scope))
+                .then(|| target_conflict(&target, &holders));
             steps.push(Step {
                 action: Action::Extract,
                 source: Some(archive.join(&entry.path)),
@@ -4015,9 +4018,13 @@ fn plan_extract(
                 });
             };
             let target = to.join(found.name());
-            let conflict = (!found.unsafe_path
-                && (path_exists(&target, scope) || reserved.contains(&target)))
-            .then(|| target_conflict(&target, &holders));
+            let conflict = if found.unsafe_path {
+                None
+            } else if path_exists(&target, scope) {
+                Some(target_conflict(&target, &holders))
+            } else {
+                reserved.contains(&target).then_some(Conflict::AnotherItem)
+            };
             if conflict.is_none() {
                 reserved.insert(target.clone());
             }
@@ -4550,8 +4557,10 @@ fn plan_copy_or_move(
                         target = free;
                     }
                 }
-            } else if path_exists(&target, target_scope) || reserved.contains(&target) {
+            } else if path_exists(&target, target_scope) {
                 conflict = Some(target_conflict(&target, &holders));
+            } else if reserved.contains(&target) {
+                conflict = Some(Conflict::AnotherItem);
             }
         }
 
@@ -4786,10 +4795,10 @@ fn plan_restore(backend: &dyn TrashBackend, items: &[TrashIdentity]) -> Plan {
             Some(parent) if !parent_is_writable(parent, Scope::User) => {
                 Some(Conflict::ParentNotWritable)
             }
-            Some(_) if fs::symlink_metadata(&original).is_ok() || reserved.contains(&original) => {
-                Some(Conflict::TargetExists)
-            }
-            Some(_) => None,
+            Some(_) if fs::symlink_metadata(&original).is_ok() => Some(Conflict::TargetExists),
+            Some(_) => reserved
+                .contains(&original)
+                .then_some(Conflict::AnotherItem),
         };
 
         if conflict.is_none() {

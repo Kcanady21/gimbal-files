@@ -1715,6 +1715,17 @@ fn items_that_replace_each_other_can_be_undone() {
 
                 let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
                 let request = copy_or_move(is_move, items.clone(), &to);
+                // Only `a.txt` is there already.
+                let conflicts: Vec<_> = operations
+                    .plan(&request)
+                    .steps()
+                    .iter()
+                    .map(|step| step.conflict)
+                    .collect();
+                let (there, another) = (Conflict::TargetExists, Conflict::AnotherItem);
+                assert_eq!(conflicts[..2], [Some(there), None]);
+                assert_eq!(conflicts[2..4], [Some(there), Some(another)]);
+                assert_eq!(conflicts[4..], [Some(there), Some(another)]);
                 let report = run(&mut operations, &request, Decision::Replace);
                 assert!(report.all_succeeded(), "{to:?}: {:?}", report.lines());
                 assert_eq!(everything_in(&to), ["a.txt", "folder/", "folder/three"]);
@@ -1789,6 +1800,10 @@ fn an_extracted_file_that_replaces_another_can_be_undone() {
                 wrap: None,
                 scope: Scope::User,
             };
+            assert_eq!(
+                operations.plan(&request).steps()[1].conflict,
+                Some(Conflict::AnotherItem)
+            );
             let report = run(&mut operations, &request, Decision::Replace);
             assert!(report.all_succeeded(), "{:?}", report.lines());
             assert_eq!(read(&to.join("a.txt")), "22");
