@@ -970,3 +970,219 @@ fn files_with_any_name_can_be_copied_moved_renamed_and_deleted() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// 11. Files picked one by one are slow
+// ---------------------------------------------------------------------------
+
+const MANY: usize = 600;
+
+fn text_of(n: usize) -> String {
+    format!("contents of file {n:04}")
+}
+
+fn make_many(folder: &Path) -> Vec<PathBuf> {
+    fs::create_dir_all(folder).unwrap();
+    (0..MANY)
+        .map(|n| {
+            let path = folder.join(format!("f{n:04}.txt"));
+            fs::write(&path, text_of(n)).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// The four jobs that copy between drives or on one, by name.
+fn many_request(job: &str, files: Vec<PathBuf>, to: &Path) -> Request {
+    match job {
+        "copy" => copy(files, to),
+        "move" => mv(files, to),
+        _ => Request::Trash {
+            paths: files,
+            scope: Scope::User,
+        },
+    }
+}
+
+/// With a journal, as the window runs them. Before, each file took 20 to 27 ms
+/// (over 12 seconds here); the bound leaves room for a busy computer.
+#[test]
+fn many_files_picked_one_by_one_are_quick() {
+    isolated("many_files_picked_one_by_one_are_quick", |dirs| {
+        for (job, on_one_drive) in [
+            ("copy", true),
+            ("move", true),
+            ("trash", true),
+            ("copy", false),
+            ("move", false),
+            ("trash", false),
+        ] {
+            let drive = if on_one_drive { &dirs.near } else { &dirs.far };
+            let files = make_many(&drive.join(format!("from-{job}")));
+            let to = dirs.near.join(format!("to-{job}-{on_one_drive}"));
+            fs::create_dir(&to).unwrap();
+            let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+            let started = std::time::Instant::now();
+            succeed(&mut operations, &many_request(job, files.clone(), &to));
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_secs(4),
+                "{job} on one drive {on_one_drive}: {took:?}"
+            );
+            if job != "trash" {
+                assert_eq!(names(&to).len(), MANY);
+            }
+            assert_eq!(files[0].exists(), job == "copy");
+            assert!(names(&dirs.jobs()).is_empty());
+            // Every one of them can be undone.
+            undo(&mut operations);
+            assert!(files.iter().all(|file| file.exists()));
+            assert!(names(&to).is_empty());
+        }
+    });
+}
+
+/// Killed at any moment among many small items, nothing is lost, no original
+/// goes before the journal says so, and a resume finishes the job.
+#[test]
+fn a_job_of_many_small_items_killed_part_way_is_finished_by_a_resume() {
+    let test = "a_job_of_many_small_items_killed_part_way_is_finished_by_a_resume";
+    isolated(test, |dirs| {
+        // When to kill: while the copies are being made, or once the first
+        // original has gone.
+        for (job, removing) in [
+            ("copy", false),
+            ("move", false),
+            ("move", true),
+            ("trash", false),
+            ("trash", true),
+        ] {
+            let role = format!("{job}-{removing}");
+            let (from, to) = (dirs.far.join(&role), dirs.near.join(&role));
+            let files: Vec<PathBuf> = (0..MANY)
+                .map(|n| from.join(format!("f{n:04}.txt")))
+                .collect();
+            if let Some(mine) = &dirs.role {
+                if *mine == role {
+                    let request = many_request(job, files, &to);
+                    succeed(
+                        &mut FileOperations::new().with_journal_dir(dirs.jobs()),
+                        &request,
+                    );
+                }
+                continue;
+            }
+            make_many(&from);
+            fs::create_dir(&to).unwrap();
+            let trash = dirs.near.join("home/.local/share/Trash");
+            let written = match job {
+                "trash" => trash.join(".gimbal-part"),
+                _ => to.clone(),
+            };
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(ROLE, &role)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let count = |folder: &Path| fs::read_dir(folder).map_or(0, |entries| entries.count());
+            let begun = std::time::Instant::now();
+            while match removing {
+                true => count(&from) == MANY,
+                false => count(&written) < 100,
+            } {
+                assert!(
+                    begun.elapsed() < Duration::from_secs(20),
+                    "{role} never began"
+                );
+                std::hint::spin_loop();
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+
+            // Every file is whole somewhere.
+            let arrived = match job {
+                "trash" => trash.join("files"),
+                _ => to.clone(),
+            };
+            for (n, file) in files.iter().enumerate() {
+                let copy = arrived.join(file.file_name().unwrap());
+                let place = if file.exists() { file } else { &copy };
+                assert_eq!(read(place), text_of(n), "{role}");
+            }
+            let left = count(&from);
+            if job == "copy" {
+                assert_eq!(left, MANY);
+            }
+            let jobs = journal::interrupted_jobs(&dirs.jobs());
+            if jobs.is_empty() {
+                // The job was quicker than the kill.
+                assert!(job == "copy" || left == 0, "{role}: {left} left");
+                continue;
+            }
+            if left < MANY {
+                // What the disk said before the first one went.
+                for (item, file) in jobs[0].record.items.iter().zip(&files) {
+                    let recorded = matches!(
+                        item.state,
+                        journal::ItemState::Removing | journal::ItemState::Done
+                    );
+                    assert!(file.exists() || recorded, "{role}: {:?}", item.state);
+                }
+            }
+
+            let report = resume(dirs);
+            assert!(report.all_succeeded(), "{role}: {:?}", report.lines());
+            assert_eq!(count(&from), if job == "copy" { MANY } else { 0 });
+            for (n, file) in files.iter().enumerate() {
+                let copy = arrived.join(file.file_name().unwrap());
+                assert_eq!(read(&copy), text_of(n), "{role}");
+            }
+            assert_eq!(count(&trash.join(".gimbal-part")), 0);
+            assert_eq!(count(&trash.join("info")), count(&trash.join("files")));
+            // The next job starts with an empty Trash.
+            let _ = fs::remove_dir_all(&trash);
+        }
+    });
+}
+
+/// Cancel among many small items: each file is either moved or untouched, and
+/// no name in the Trash stays reserved.
+#[test]
+fn a_cancel_among_many_items_leaves_each_moved_or_untouched() {
+    isolated(
+        "a_cancel_among_many_items_leaves_each_moved_or_untouched",
+        |dirs| {
+            for job in ["move", "trash"] {
+                let files = make_many(&dirs.far.join(job));
+                let to = dirs.near.join(job);
+                fs::create_dir(&to).unwrap();
+                let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+                let request = many_request(job, files.clone(), &to);
+                let (report, _) = cancel_after(&mut operations, &request, 100 * 24);
+                assert!(report.cancelled);
+                let done = report
+                    .items
+                    .iter()
+                    .filter(|item| item.outcome == ItemOutcome::Done)
+                    .count();
+                assert!((50..MANY).contains(&done), "{job}: {done}");
+                assert_eq!(files.iter().filter(|file| !file.exists()).count(), done);
+                let trash = dirs.near.join("home/.local/share/Trash");
+                let arrived = if job == "trash" {
+                    trash.join("files")
+                } else {
+                    to
+                };
+                assert_eq!(names(&arrived).len(), done);
+                assert_eq!(
+                    names(&trash.join("info")).len(),
+                    names(&trash.join("files")).len()
+                );
+                undo(&mut operations);
+                assert!(files.iter().all(|file| file.exists()));
+            }
+        },
+    );
+}

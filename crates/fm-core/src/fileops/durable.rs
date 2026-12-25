@@ -7,10 +7,10 @@
 //! existing file. A file of 1 MiB or more is flushed (`sync_all`) before it's
 //! placed. Smaller ones aren't, one by one: on btrfs a flush per file made
 //! 10,000 4 KiB files take 78.7 s instead of 0.47 s (Kyle's NVMe, Dec 9).
-//! Instead, each top-level item's whole filesystem is flushed once (`flush`,
-//! `sync --file-system`: 0.36 s for the same files) before the job records it
-//! as copied, and before any original is removed (P2bm's checked removal
-//! runs after this). A resume trusts a file under its final name only when it
+//! Instead, the whole filesystem is flushed once for a group of top-level items
+//! (`flush_all`, `sync --file-system`: 0.36 s for the same files) before the
+//! job records them as copied, and before any original is removed (P2bm's
+//! checked removal runs after this). A resume trusts a file under its final name only when it
 //! still matches the original (`finished_copy`), and continues a partial file
 //! only when the note beside the journal says the original hasn't changed
 //! since the partial was begun (`journal::PartialNote`).
@@ -19,6 +19,7 @@
 //! the data is in the page cache, so this loop replaces it for the user's own
 //! files. Administrator locations keep GIO (GVfs's admin backend).
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
@@ -350,26 +351,41 @@ fn only_zeros(path: &Path) -> io::Result<bool> {
     Ok(fs::read(path)?.iter().all(|byte| *byte == 0))
 }
 
-/// Flush the filesystem holding `path` to disk: `sync --file-system`
-/// (syncfs). Called once per top-level item, before the job records it as
-/// copied and before any original is removed. If `sync` can't be run, every
-/// file under `path` is flushed one by one instead (slow, but safe).
+/// [`flush_all`] for one item.
 pub(super) fn flush(path: &Path) {
-    let existing = path
-        .ancestors()
-        .find(|ancestor| ancestor.exists())
-        .unwrap_or(path);
-    let synced = std::process::Command::new("sync")
-        .arg("--file-system")
-        .arg(existing)
-        .status()
-        .is_ok_and(|status| status.success());
-    if !synced {
-        super::log_event(&format!(
-            "copy: `sync --file-system` failed for {}; flushing each file",
-            existing.display()
-        ));
-        flush_each(path);
+    flush_all(&[path.to_path_buf()]);
+}
+
+/// Flush the filesystems holding `paths` to disk, each once: `sync
+/// --file-system` (syncfs). Called before the job records the items there as
+/// copied and before any original is removed. If `sync` can't be run, every
+/// file under each of the paths is flushed one by one instead (slow, but
+/// safe).
+pub(super) fn flush_all(paths: &[PathBuf]) {
+    let mut drives: BTreeMap<Option<u64>, Vec<&Path>> = BTreeMap::new();
+    for path in paths {
+        let drive = super::home_trash::device_near(path);
+        drives.entry(drive).or_default().push(path);
+    }
+    for paths in drives.values() {
+        let existing = paths[0]
+            .ancestors()
+            .find(|ancestor| ancestor.exists())
+            .unwrap_or(paths[0]);
+        let synced = std::process::Command::new("sync")
+            .arg("--file-system")
+            .arg(existing)
+            .status()
+            .is_ok_and(|status| status.success());
+        if !synced {
+            super::log_event(&format!(
+                "copy: `sync --file-system` failed for {}; flushing each file",
+                existing.display()
+            ));
+            for path in paths {
+                flush_each(path);
+            }
+        }
     }
 }
 

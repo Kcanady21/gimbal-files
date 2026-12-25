@@ -2,9 +2,9 @@
 //! The record of a running copy, move or delete (P2bn; Kyle, Dec 9, 2026).
 //!
 //! One TOML file per job in `$XDG_STATE_HOME/gimbal-files/jobs/`, written
-//! atomically (`fsutil::save_atomic`: temp file, fsync, rename) before the job
-//! starts and at every item's change of state, and removed when the job ends
-//! by itself or is cancelled. A file left there means the process stopped
+//! atomically (`fsutil::save_atomic`: temp file, fsync, rename) before a job
+//! first writes a copy and then for each group of items (`batch`), and removed
+//! when the job ends by itself or is cancelled. A file left there means the process stopped
 //! mid-job (it was killed, crashed, or the computer shut off): the next
 //! launch offers to resume it or clean up after it.
 //!
@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
+use super::home_trash::Reserved;
 use super::trashinfo;
 
 /// The journal format's version.
@@ -413,14 +414,13 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Write the journal before the job starts.
-    pub fn create(dir: &Path, record: JobRecord) -> std::io::Result<Self> {
-        let journal = Self {
+    /// A journal for a job about to start. It isn't on disk until its first
+    /// write: a job that only renames never needs one.
+    pub fn new(dir: &Path, record: JobRecord) -> Self {
+        Self {
             path: dir.join(format!("{}.toml", record.id)),
             record,
-        };
-        journal.save()?;
-        Ok(journal)
+        }
     }
 
     /// Continue an interrupted job's journal.
@@ -439,34 +439,26 @@ impl Journal {
         crate::fsutil::save_atomic(&self.path, &self.record.to_toml())
     }
 
-    /// Record an item's new state. A journal that can't be written is
-    /// logged; the job carries on (it's a record, not a lock).
-    pub fn set(&mut self, index: usize, state: ItemState) {
+    /// Remember an item's new state, for the next write.
+    pub fn mark(&mut self, index: usize, state: ItemState) {
         if let Some(item) = self.record.items.get_mut(index) {
             item.state = state;
         }
-        self.save_or_log();
     }
 
-    /// Record where a copy or move goes, before anything is written there.
-    pub fn start(&mut self, index: usize, target: &Path) {
+    /// Remember a delete's reserved trash names, for the next write.
+    pub(super) fn mark_reserved(&mut self, index: usize, reserved: &Reserved) {
         if let Some(item) = self.record.items.get_mut(index) {
-            item.target = Some(target.to_path_buf());
+            item.target = Some(reserved.entry.clone());
+            item.trash_info = Some(reserved.info.clone());
+            item.staging = Some(reserved.staging.clone());
+            item.state = ItemState::Copying;
         }
-        self.set(index, ItemState::Copying);
     }
 
-    /// Record a delete's reserved trash names.
-    pub fn set_trash(&mut self, index: usize, entry: PathBuf, info: PathBuf, staging: PathBuf) {
-        if let Some(item) = self.record.items.get_mut(index) {
-            item.target = Some(entry);
-            item.trash_info = Some(info);
-            item.staging = Some(staging);
-        }
-        self.save_or_log();
-    }
-
-    fn save_or_log(&self) {
+    /// Write the journal. One that can't be written is logged; the job
+    /// carries on (it's a record, not a lock).
+    pub(super) fn save_or_log(&self) {
         if let Err(error) = self.save() {
             super::log_event(&format!(
                 "journal: {} couldn't be written: {error}",
@@ -570,8 +562,8 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let journal =
-            Journal::create(&dir, JobRecord::new(JobKind::Move, None, Vec::new())).unwrap();
+        let journal = Journal::new(&dir, JobRecord::new(JobKind::Move, None, Vec::new()));
+        journal.save().unwrap();
         let note = PartialNote {
             source: PathBuf::from(std::ffi::OsStr::from_bytes(b"/mnt/a b/50%/\xff.bin")),
             stamp: SourceStamp {
@@ -627,7 +619,12 @@ mod tests {
         // process's own running job isn't.
         other.id = "1-p1t1-0".to_string();
         fs::write(dir.join("old.toml"), other.to_toml()).unwrap();
-        Journal::create(&dir, JobRecord::new(JobKind::Move, None, Vec::new())).unwrap();
+        let mine = Journal::new(&dir, JobRecord::new(JobKind::Move, None, Vec::new()));
+        assert!(
+            !mine.path().exists(),
+            "nothing is written before it's needed"
+        );
+        mine.save().unwrap();
         fs::write(dir.join("broken.toml"), "version = 1\nkind = ").unwrap();
         let jobs = interrupted_jobs(&dir);
         assert_eq!(jobs.len(), 1);
