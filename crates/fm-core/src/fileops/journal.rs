@@ -25,14 +25,20 @@ use super::trashinfo;
 /// The journal format's version.
 const VERSION: i64 = 1;
 
-/// Set when the window closes with Stop and Close.
+/// Set while the running job is stopped by Stop and Close.
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
-/// From now on a cancelled job keeps its journal, since it's cancelled only
-/// because the app is closing: the next launch offers to resume it, as Stop and
+/// The running job is about to be cancelled only because the app is closing,
+/// so it keeps its journal: the next launch offers to resume it, as Stop and
 /// Close says.
 pub fn keep_stopped_jobs() {
     CLOSING.store(true, Ordering::SeqCst);
+}
+
+/// Another job begins, so the app stayed open after all (the person called the
+/// quit off at a later question). A cancel is an ordinary one again.
+pub fn end_stopped_jobs() {
+    CLOSING.store(false, Ordering::SeqCst);
 }
 
 pub(super) fn keeps_stopped_jobs() -> bool {

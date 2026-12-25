@@ -164,13 +164,16 @@ fn run(
     pause_hook: Option<PauseHook>,
     passwords: Arc<PasswordStore>,
 ) {
-    #[cfg_attr(test, allow(unused_mut))]
     let mut operations = FileOperations::with_password_store(passwords);
     // P2bn: the window's copies, moves and deletes keep a journal, so a
     // stopped one can be resumed at the next launch. Never in tests: they
-    // must not write to Kyle's real state folder.
+    // must not write to Kyle's real state folder. A test about journals names
+    // a scratch folder for its own process.
     #[cfg(not(test))]
-    if let Some(dir) = fm_core::fileops::journal::default_dir() {
+    let journals = fm_core::fileops::journal::default_dir();
+    #[cfg(test)]
+    let journals = std::env::var_os("GIMBAL_TEST_JOBS").map(std::path::PathBuf::from);
+    if let Some(dir) = journals {
         operations = operations.with_journal_dir(dir);
     }
 

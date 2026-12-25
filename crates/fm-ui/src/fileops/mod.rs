@@ -302,6 +302,8 @@ impl FileOps {
             });
             *self.inhibitor.borrow_mut() = held;
         }
+        // The job before it has reported, so Stop and Close isn't about this one.
+        fm_core::fileops::journal::end_stopped_jobs();
         let cancellable = gio::Cancellable::new();
         let executing = Arc::new(AtomicBool::new(false));
         if self

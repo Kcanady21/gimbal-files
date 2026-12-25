@@ -8910,6 +8910,88 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_after_a_quit_that_was_called_off_is_an_ordinary_one() {
+        let scratch = search_scratch("quit-called-off-outer");
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "app::tests::a_cancel_after_a_quit_that_was_called_off_is_an_ordinary_one_inner",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("GIMBAL_TEST_JOBS", scratch.root.join("jobs"))
+            .output()
+            .expect("the owned quit process");
+        assert!(
+            output.status.success(),
+            "the quit regression failed\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in its own process with its own folder for journals"]
+    fn a_cancel_after_a_quit_that_was_called_off_is_an_ordinary_one_inner() {
+        let jobs = PathBuf::from(std::env::var_os("GIMBAL_TEST_JOBS").expect("a scratch folder"));
+        // Not on the target's drive, where a copy takes no time.
+        let far = PathBuf::from(format!("/dev/shm/gimbal-quit-{}", std::process::id()));
+        std::fs::create_dir_all(&far).expect("the other drive's folder");
+        // Removed at the end, whatever happens.
+        let _far = SearchScratch { root: far.clone() };
+        std::fs::write(far.join("big.bin"), vec![7; 512 << 20]).expect("a big file");
+        let scratch = search_scratch("quit-called-off");
+        let process = headless_search_process(&scratch);
+        let fileops = process.fileops().expect("file operation worker");
+        let window = process.workspace.borrow_mut().window_new(None);
+        window.expect("a window");
+        let window = process.focused_window_id().expect("the window's id");
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done() {
+                let _ = fileops.poll_for_tests();
+                gtk::glib::MainContext::default().iteration(false);
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        // Copy the big file, and return once a part of it has arrived.
+        let begin = |name: &str| {
+            let to = scratch.root.join(name);
+            std::fs::create_dir(&to).expect("a target folder");
+            let request = Request::Copy {
+                paths: vec![far.join("big.bin")],
+                to: to.clone(),
+                scope: fm_core::admin::Scope::User,
+                target_scope: fm_core::admin::Scope::User,
+                helper: false,
+            };
+            fileops.submit(window, request, false, None);
+            let begun = || fileops.busy().is_some_and(|busy| busy.done > 0);
+            wait_for("the copy begins", &begun);
+            to
+        };
+        let files = |folder: &Path| std::fs::read_dir(folder).map_or(0, |files| files.count());
+
+        // Quit, Stop and Close: the job is kept for the next launch.
+        begin("stopped");
+        let asked = Rc::new(Cell::new(false));
+        let next_question = asked.clone();
+        process.stop_jobs_then(Box::new(move || next_question.set(true)));
+        wait_for("the job stops", &|| asked.get());
+        // Its record and the note about its partial file.
+        assert_eq!(files(&jobs), 2);
+
+        // Cancel in the unsaved-changes question: the app stays open. Later on
+        // another job is cancelled, which is the end of it.
+        let to = begin("cancelled");
+        fileops.cancel_current();
+        wait_for("the cancel", &|| fileops.busy().is_none());
+        assert_eq!(files(&jobs), 2, "only the first job's");
+        assert_eq!(files(&to), 0);
+    }
+
+    #[test]
     fn a_paste_that_does_nothing_says_why() {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args([
