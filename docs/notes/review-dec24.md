@@ -47,7 +47,7 @@ pushed, not released.** The brief is `../gimbal-files-prompts/review-dec24/REVIE
 - Finished copies wait until there are 256, or until the next item is begun and either a second has
   passed or that item is big: 64 MiB, or about a thousand files. Then: one flush, one journal write that
   says `Removing`, and only then are the originals compared and removed. The item being copied is never
-  interrupted for them, so they can wait as long as one item below that size takes: a second or two on a
+  interrupted for them, so they can wait as long as one item below that size takes: a few seconds on a
   slow stick. (Until round 1 this said "at most 1 second", which wasn't so: a finished copy waited for
   the whole next item, whatever its size.)
 - A record can be a little behind. Resume compares a copy that still says `Copying` with its original,
