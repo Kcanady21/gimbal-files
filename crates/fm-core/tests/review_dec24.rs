@@ -16,11 +16,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gio::prelude::*;
 
 use fm_core::admin::Scope;
+use fm_core::fileops::journal::{self, JobItem, JobKind, JobRecord};
 use fm_core::fileops::{
     Conflict, Decision, Decisions, FileOperations, ItemOutcome, Plan, Report, Request,
 };
 
 const CHILD: &str = "GIMBAL_REVIEW24_CHILD";
+const ROLE: &str = "GIMBAL_REVIEW24_ROLE";
 
 /// A child's scratch folders.
 struct Dirs {
@@ -28,9 +30,26 @@ struct Dirs {
     near: PathBuf,
     /// The other drive.
     far: PathBuf,
+    /// What this process is to do, when the test started it with
+    /// `another_process`.
+    role: Option<String>,
 }
 
 impl Dirs {
+    /// Run this test again in another process with the same folders and
+    /// `role`, as a process that stops part way does.
+    fn another_process(&self, test: &str, role: &str) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(ROLE, role)
+            .output()
+            .unwrap()
+    }
+
+    fn jobs(&self) -> PathBuf {
+        self.near.join("home/.local/state/gimbal-files/jobs")
+    }
+
     fn trashed(&self) -> Vec<String> {
         names(&self.near.join("home/.local/share/Trash/files"))
     }
@@ -43,7 +62,8 @@ fn isolated(test: &str, body: impl FnOnce(&Dirs)) {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         assert!(home.starts_with(&near), "HOME must be scratch");
         let far = Path::new("/dev/shm").join(near.file_name().unwrap());
-        body(&Dirs { near, far });
+        let role = std::env::var(ROLE).ok();
+        body(&Dirs { near, far, role });
         return;
     }
     // Short enough for a socket's address, 108 bytes at most.
@@ -710,4 +730,122 @@ fn a_cancelled_undo_of_a_move_keeps_what_was_moved() {
         assert!(!folder.exists());
         assert_eq!(names(&dirs.far.join("folder")).len(), 8);
     });
+}
+
+// ---------------------------------------------------------------------------
+// 7. Resume forgets Keep Both and Replace
+// ---------------------------------------------------------------------------
+
+/// Run `request` with a journal and stop the process, without any cleanup,
+/// once `after` bytes are done.
+fn run_and_stop(dirs: &Dirs, request: &Request, decision: Decision, after: u64) -> ! {
+    let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+    let plan = operations.plan(request);
+    let decisions = all(&plan, decision);
+    let _ = operations.execute(&plan, &decisions, &gio::Cancellable::new(), |progress| {
+        if progress.bytes_done >= after {
+            std::process::exit(86);
+        }
+    });
+    panic!("the job finished before it was stopped");
+}
+
+/// Resume the one job another process left.
+fn resume(dirs: &Dirs) -> Report {
+    let jobs = journal::interrupted_jobs(&dirs.jobs());
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+    let journal = jobs[0].path.clone();
+    let report = run(
+        &mut operations,
+        &Request::ResumeJob { journal },
+        Decision::Cancel,
+    );
+    assert!(names(&dirs.jobs()).is_empty(), "the journal went");
+    report
+}
+
+/// A job stopped during its first item, before one the person had answered
+/// Keep Both or Replace for.
+#[test]
+fn resume_carries_out_the_answers() {
+    let test = "resume_carries_out_the_answers";
+    isolated(test, |dirs| {
+        for (is_move, decision) in [
+            (true, Decision::KeepBoth),
+            (true, Decision::Replace),
+            (false, Decision::KeepBoth),
+            (false, Decision::Replace),
+        ] {
+            let role = format!("{is_move}-{decision:?}");
+            let (from, to) = (dirs.near.join(&role), dirs.far.join(&role));
+            let request = copy_or_move(
+                is_move,
+                vec![from.join("big.bin"), from.join("Photos")],
+                &to,
+            );
+            if let Some(mine) = &dirs.role {
+                if *mine == role {
+                    run_and_stop(dirs, &request, decision, 16 * MIB);
+                }
+                continue;
+            }
+            fs::create_dir(&from).unwrap();
+            fs::write(from.join("big.bin"), vec![7u8; 64 << 20]).unwrap();
+            write(&from.join("Photos/new.jpg"), "new");
+            write(&to.join("Photos/old.jpg"), "old");
+            let stopped = dirs.another_process(test, &role);
+            assert_eq!(stopped.status.code(), Some(86), "{stopped:?}");
+
+            let report = resume(dirs);
+            assert!(report.all_succeeded(), "{:?}", report.lines());
+            assert_eq!(fs::metadata(to.join("big.bin")).unwrap().len(), 64 * MIB);
+            if decision == Decision::KeepBoth {
+                assert_eq!(names(&to), ["Photos", "Photos (copy)", "big.bin"]);
+                assert_eq!(names(&to.join("Photos")), ["old.jpg"]);
+                assert_eq!(names(&to.join("Photos (copy)")), ["new.jpg"]);
+            } else {
+                assert_eq!(names(&to), ["Photos", "big.bin"]);
+                assert_eq!(names(&to.join("Photos")), ["new.jpg"]);
+                let trashed = dirs.near.join("home/.local/share/Trash/files");
+                assert!(
+                    names(&trashed)
+                        .iter()
+                        .any(|name| name.starts_with("Photos"))
+                );
+                assert!(names(&trashed.join("Photos")).contains(&"old.jpg".to_string()));
+            }
+            assert_eq!(from.join("Photos").exists(), !is_move);
+        }
+    });
+}
+
+/// A journal from before the answers were recorded: nobody knows what was
+/// asked for, so nothing is merged or replaced.
+#[test]
+fn resume_leaves_a_target_alone_when_the_answer_isnt_known() {
+    isolated(
+        "resume_leaves_a_target_alone_when_the_answer_isnt_known",
+        |dirs| {
+            for kind in [JobKind::Copy, JobKind::Move] {
+                let from = dirs.near.join(kind.noun());
+                let to = dirs.far.join(kind.noun());
+                write(&from.join("Photos/new.jpg"), "new");
+                write(&to.join("Photos/old.jpg"), "old");
+                let item = JobItem::new(from.join("Photos"), Some(to.join("Photos")));
+                let mut record = JobRecord::new(kind, Some(to.clone()), vec![item]);
+                record.id = "1-pstopped-0".to_string();
+                fs::create_dir_all(dirs.jobs()).unwrap();
+                fs::write(dirs.jobs().join("1-pstopped-0.toml"), record.to_toml()).unwrap();
+
+                let report = resume(dirs);
+                match &report.items[0].outcome {
+                    ItemOutcome::Refused(why) => assert!(why.contains("already there"), "{why}"),
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(names(&to.join("Photos")), ["old.jpg"]);
+                assert_eq!(names(&from.join("Photos")), ["new.jpg"]);
+            }
+        },
+    );
 }

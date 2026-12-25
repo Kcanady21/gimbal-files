@@ -119,6 +119,30 @@ impl ItemState {
     }
 }
 
+/// What the person answered about an item whose target already existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    KeepBoth,
+    Replace,
+}
+
+impl Answer {
+    fn as_str(self) -> &'static str {
+        match self {
+            Answer::KeepBoth => "keep-both",
+            Answer::Replace => "replace",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "keep-both" => Some(Answer::KeepBoth),
+            "replace" => Some(Answer::Replace),
+            _ => None,
+        }
+    }
+}
+
 /// One top-level item of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobItem {
@@ -127,6 +151,10 @@ pub struct JobItem {
     /// `Trash/files` (known once the trash name is reserved).
     pub target: Option<PathBuf>,
     pub state: ItemState,
+    /// The answer to carry out while the item is `Pending`. Without one (or in
+    /// a journal from before Gimbal Files recorded it) a resume leaves an
+    /// existing target alone.
+    pub answer: Option<Answer>,
     /// The source's size and modification time when the job was planned, for
     /// reading a journal by eye. What a resume trusts is the note beside the
     /// journal (`PartialNote`), which knows files inside folders too.
@@ -146,6 +174,7 @@ impl JobItem {
             source,
             target,
             state: ItemState::Pending,
+            answer: None,
             size,
             mtime,
             trash_info: None,
@@ -306,6 +335,9 @@ impl JobRecord {
                 table["target"] = value(trashinfo::percent_encode(target));
             }
             table["state"] = value(item.state.as_str());
+            if let Some(answer) = item.answer {
+                table["answer"] = value(answer.as_str());
+            }
             table["size"] = value(i64::try_from(item.size).unwrap_or(i64::MAX));
             table["mtime"] = value(item.mtime);
             if let Some(info) = &item.trash_info {
@@ -349,6 +381,7 @@ impl JobRecord {
                     .and_then(Item::as_str)
                     .and_then(ItemState::parse)
                     .ok_or("an item has no state")?,
+                answer: get("answer").and_then(Item::as_str).and_then(Answer::parse),
                 size: get("size")
                     .and_then(int)
                     .and_then(|size| u64::try_from(size).ok())
@@ -413,6 +446,14 @@ impl Journal {
             item.state = state;
         }
         self.save_or_log();
+    }
+
+    /// Record where a copy or move goes, before anything is written there.
+    pub fn start(&mut self, index: usize, target: &Path) {
+        if let Some(item) = self.record.items.get_mut(index) {
+            item.target = Some(target.to_path_buf());
+        }
+        self.set(index, ItemState::Copying);
     }
 
     /// Record a delete's reserved trash names.
@@ -503,6 +544,7 @@ mod tests {
         let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/mnt/a b/50%/\xff.bin"));
         let mut item = JobItem::new(odd.clone(), Some(PathBuf::from("/home/k/a b/é")));
         item.state = ItemState::Copied;
+        item.answer = Some(Answer::Replace);
         item.size = 7;
         item.mtime = 1_700_000_000;
         item.trash_info = Some(PathBuf::from("/t/info/x.trashinfo"));
@@ -511,6 +553,10 @@ mod tests {
         let back = JobRecord::parse(&record.to_toml()).unwrap();
         assert_eq!(back, record);
         assert_eq!(back.items[0].source, odd);
+        // A journal from before the answers were recorded still loads.
+        let older = record.to_toml().replace("answer = \"replace\"\n", "");
+        assert!(!older.contains("answer"));
+        assert_eq!(JobRecord::parse(&older).unwrap().items[0].answer, None);
     }
 
     #[test]

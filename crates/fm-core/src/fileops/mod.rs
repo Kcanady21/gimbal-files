@@ -1634,10 +1634,7 @@ impl Track {
 
     fn start(&mut self, index: usize, target: &Path) {
         if let Some(journal) = &mut self.0 {
-            if let Some(item) = journal.record.items.get_mut(index) {
-                item.target = Some(target.to_path_buf());
-            }
-            journal.set(index, journal::ItemState::Copying);
+            journal.start(index, target);
         }
     }
 
@@ -1758,16 +1755,24 @@ impl FileOperations {
                     step.source.clone().unwrap_or_default(),
                     step.target.clone(),
                 );
+                let answer = step
+                    .decision_key()
+                    .and_then(|key| decisions.decision_for(&key));
+                item.answer = match (step.conflict, answer) {
+                    (None, _) => step.keep_both.then_some(journal::Answer::KeepBoth),
+                    (Some(_), Some(Decision::KeepBoth)) => Some(journal::Answer::KeepBoth),
+                    (Some(conflict), Some(Decision::Replace))
+                        if conflict.allows(Decision::Replace) =>
+                    {
+                        Some(journal::Answer::Replace)
+                    }
+                    _ => None,
+                };
+                // An answer runs an item with a question, and nothing runs one
+                // that was refused.
                 let runs = match step.conflict {
                     None => true,
-                    Some(conflict) if conflict.needs_decision() => step
-                        .decision_key()
-                        .and_then(|key| decisions.decision_for(&key))
-                        .is_some_and(|decision| {
-                            matches!(decision, Decision::KeepBoth | Decision::Replace)
-                                && conflict.allows(decision)
-                        }),
-                    Some(_) => false,
+                    Some(conflict) => conflict.needs_decision() && item.answer.is_some(),
                 };
                 if !runs {
                     item.state = journal::ItemState::Skipped;
@@ -3262,11 +3267,31 @@ impl FileOperations {
                 report.items.push(cancelled_result(step));
                 continue;
             }
+            // An item that wasn't begun still has its answer to carry out.
+            let mut target = item.target.clone();
+            if kind != journal::JobKind::Trash
+                && item.state == journal::ItemState::Pending
+                && let Some(planned) = &item.target
+            {
+                match resume_target(item, planned, &mut reporter, cancellable) {
+                    Ok(chosen) => target = Some(chosen),
+                    Err(why) => {
+                        journal.set(index, journal::ItemState::Failed);
+                        report.items.push(result(
+                            step,
+                            item.target.clone(),
+                            ItemOutcome::Refused(why),
+                        ));
+                        reporter.item_finished();
+                        continue;
+                    }
+                }
+            }
             let mut stopped = false;
             let outcome: Result<Option<PathBuf>, String> = match kind {
-                journal::JobKind::Copy => match &item.target {
+                journal::JobKind::Copy => match &target {
                     Some(target) => {
-                        journal.set(index, journal::ItemState::Copying);
+                        journal.start(index, target);
                         copy_tree_with(
                             &item.source,
                             target,
@@ -3287,8 +3312,11 @@ impl FileOperations {
                     }
                     None => Err("the record has no target".to_string()),
                 },
-                journal::JobKind::Move => match &item.target {
+                journal::JobKind::Move => match &target {
                     Some(target) => {
+                        if item.state == journal::ItemState::Pending {
+                            journal.start(index, target);
+                        }
                         resume_move(item, target, &mut reporter, cancellable, &mut |state| {
                             journal.set(index, state)
                         })
@@ -3325,7 +3353,7 @@ impl FileOperations {
                 }
             };
             if reporter.no_space {
-                report.no_space = item.target.clone();
+                report.no_space = target.clone();
             }
             match outcome {
                 Ok(target) => {
@@ -3339,9 +3367,7 @@ impl FileOperations {
                         true => ItemOutcome::Cancelled,
                         false => ItemOutcome::Failed(error),
                     };
-                    report
-                        .items
-                        .push(result(step, item.target.clone(), outcome));
+                    report.items.push(result(step, target, outcome));
                 }
             }
             reporter.item_finished();
@@ -6273,6 +6299,52 @@ fn move_item(
             Ok(())
         }
         Err(error) => Err(CopyStop::failed(error.to_string())),
+    }
+}
+
+/// Where a resume puts an item that wasn't begun, after carrying out what the
+/// person answered about a target that was in the way: a free name, or the old
+/// target in the Trash. Something in the way that nobody was asked about stays
+/// as it is.
+fn resume_target(
+    item: &journal::JobItem,
+    planned: &Path,
+    reporter: &mut Reporter<'_>,
+    cancellable: &gio::Cancellable,
+) -> Result<PathBuf, String> {
+    if !path_exists(planned, Scope::User) {
+        return Ok(planned.to_path_buf());
+    }
+    if !path_exists(&item.source, Scope::User) {
+        return Err("the source is gone".to_string());
+    }
+    match item.answer {
+        Some(journal::Answer::KeepBoth) => {
+            // A copy into its own folder was planned with a "(copy)" name.
+            let name = item.source.file_name().or(planned.file_name());
+            let base = planned.with_file_name(name.unwrap_or_default());
+            free_copy_name(&base, &HashSet::new(), Scope::User)
+        }
+        Some(journal::Answer::Replace) => {
+            let conflict = target_conflict(planned, &holders(std::slice::from_ref(&item.source)));
+            if !conflict.allows(Decision::Replace) {
+                return Err(conflict.text().to_string());
+            }
+            trash_and_record(
+                planned,
+                Scope::User,
+                reporter,
+                Some(cancellable),
+                &mut |_| {},
+            )
+            .map(|_| planned.to_path_buf())
+            .map_err(|error| format!("could not trash the existing target: {error}"))
+        }
+        None => Err(format!(
+            "{} is already there, and it isn't known whether to keep or replace it, so both \
+             were left as they are",
+            planned.display()
+        )),
     }
 }
 
