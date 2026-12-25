@@ -1018,12 +1018,52 @@ fn names_are_checked_against_the_rules() {
 
 #[test]
 fn copy_names_add_copy_then_numbers() {
-    assert_eq!(copy_name(OsStr::new("file.txt"), 0), "file (copy).txt");
-    assert_eq!(copy_name(OsStr::new("file.txt"), 1), "file (copy 2).txt");
-    assert_eq!(copy_name(OsStr::new("folder"), 0), "folder (copy)");
-    assert_eq!(copy_name(OsStr::new("folder"), 2), "folder (copy 3)");
-    assert_eq!(copy_name(OsStr::new(".bashrc"), 0), ".bashrc (copy)");
-    assert_eq!(copy_name(OsStr::new("a.tar.gz"), 0), "a.tar (copy).gz");
+    let file = |name: &str, number| copy_name(OsStr::new(name), number, false);
+    let folder = |name: &str, number| copy_name(OsStr::new(name), number, true);
+    assert_eq!(file("file.txt", 0), "file (copy).txt");
+    assert_eq!(file("file.txt", 1), "file (copy 2).txt");
+    assert_eq!(file("README", 0), "README (copy)");
+    assert_eq!(file(".bashrc", 0), ".bashrc (copy)");
+    assert_eq!(file("v1.2.txt", 0), "v1.2 (copy).txt");
+    assert_eq!(folder("folder", 0), "folder (copy)");
+    assert_eq!(folder("folder", 2), "folder (copy 3)");
+    // A folder has no extension, whatever its name looks like.
+    assert_eq!(folder("Project v1.2", 0), "Project v1.2 (copy)");
+    assert_eq!(folder("site.tar.gz", 1), "site.tar.gz (copy 2)");
+    // A tar's compression belongs to its extension.
+    assert_eq!(file("a.tar.gz", 0), "a (copy).tar.gz");
+    assert_eq!(file("a.b.TAR.Zst", 1), "a.b (copy 2).TAR.Zst");
+    assert_eq!(file("tar.gz", 0), "tar (copy).gz");
+    assert_eq!(file(".tar.gz", 0), ".tar (copy).gz");
+}
+
+#[test]
+fn a_long_copy_name_is_shortened_to_fit() {
+    for (name, number, is_folder, ending) in [
+        (format!("{}.txt", "n".repeat(250)), 0, false, " (copy).txt"),
+        (
+            format!("{}.txt", "é".repeat(125)),
+            11,
+            false,
+            " (copy 12).txt",
+        ),
+        (
+            format!("x{}.tar.gz", "é".repeat(123)),
+            0,
+            false,
+            " (copy).tar.gz",
+        ),
+        ("ü".repeat(127), 0, true, " (copy)"),
+        // What looks like an extension is most of the name.
+        (format!("a.{}", "b".repeat(253)), 0, false, " (copy)"),
+    ] {
+        let copy = copy_name(OsStr::new(&name), number, is_folder);
+        // Still UTF-8: no letter is cut in half.
+        let copy = copy.to_str().expect("whole letters");
+        assert!((253..=255).contains(&copy.len()), "{} bytes", copy.len());
+        assert!(copy.ends_with(ending), "{copy}");
+        assert!(name.starts_with(&copy[..copy.len() - ending.len()]));
+    }
 }
 
 #[test]

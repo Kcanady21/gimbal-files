@@ -686,31 +686,60 @@ pub fn default_compress_stem(paths: &[PathBuf]) -> String {
         .unwrap_or_else(|| "Archive".to_string())
 }
 
-/// The `n`th `KeepBoth` name: `name (copy).ext`, then `name (copy 2).ext`.
-fn copy_name(name: &OsStr, number: usize) -> OsString {
-    let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name);
-    let suffix = if number == 0 {
+/// The `n`th `KeepBoth` name: `name (copy).ext`, then `name (copy 2).ext`. A
+/// folder's name has no extension, a tar's compression is part of its own
+/// (`a (copy).tar.gz`), and a name that would get too long is shortened before
+/// the "(copy)".
+pub(crate) fn copy_name(name: &OsStr, number: usize, is_folder: bool) -> OsString {
+    let mut ending = OsString::from(if number == 0 {
         " (copy)".to_string()
     } else {
         format!(" (copy {})", number + 1)
-    };
-
-    let mut result = stem.to_os_string();
-    result.push(suffix);
-    if let Some(extension) = path.extension() {
-        result.push(".");
-        result.push(extension);
+    });
+    let mut stem = name;
+    if !is_folder {
+        let (before, extension) = split_extension(name);
+        // An "extension" that leaves no room for a name isn't one.
+        if ending.len() + 1 + extension.len() < MAX_NAME_BYTES / 2 {
+            stem = before;
+            if !extension.is_empty() {
+                ending.push(".");
+                ending.push(extension);
+            }
+        }
     }
+    let mut result = durable::shortened(stem, MAX_NAME_BYTES - ending.len()).to_os_string();
+    result.push(ending);
     result
 }
 
+/// A file name's stem and extension; `tar.gz` and the like are one extension.
+fn split_extension(name: &OsStr) -> (&OsStr, &OsStr) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = Path::new(name);
+    let (Some(mut stem), Some(mut extension)) = (path.file_stem(), path.extension()) else {
+        return (name, OsStr::new(""));
+    };
+    let inner = Path::new(stem);
+    if inner
+        .extension()
+        .is_some_and(|inner| inner.eq_ignore_ascii_case("tar"))
+        && let Some(before) = inner.file_stem()
+    {
+        stem = before;
+        extension = OsStr::from_bytes(&name.as_bytes()[before.len() + 1..]);
+    }
+    (stem, extension)
+}
+
 /// The first free `KeepBoth` target for `target`, honouring names reserved by
-/// earlier items in the same run.
+/// earlier items in the same run. `is_folder` is about the item that gets the
+/// name.
 fn free_copy_name(
     target: &Path,
     reserved: &HashSet<PathBuf>,
     scope: Scope,
+    is_folder: bool,
 ) -> Result<PathBuf, String> {
     let parent = target
         .parent()
@@ -720,7 +749,7 @@ fn free_copy_name(
         .ok_or_else(|| "the target has no name".to_string())?;
 
     for number in 0..10_000 {
-        let candidate = parent.join(copy_name(name, number));
+        let candidate = parent.join(copy_name(name, number, is_folder));
         if !path_exists(&candidate, scope) && !reserved.contains(&candidate) {
             return Ok(candidate);
         }
@@ -2163,7 +2192,16 @@ impl FileOperations {
                                 continue;
                             }
                             Some(Decision::KeepBoth) => {
-                                match free_copy_name(&target, &claimed, plan.target_scope) {
+                                // Whether the item is a folder isn't known
+                                // here: what has its name most likely is one
+                                // too.
+                                let is_folder = path_facts(&target, plan.target_scope).is_dir;
+                                match free_copy_name(
+                                    &target,
+                                    &claimed,
+                                    plan.target_scope,
+                                    is_folder,
+                                ) {
                                     Ok(free) => target = free,
                                     Err(error) => {
                                         report.items.push(failed_result(step, &error));
@@ -2479,7 +2517,9 @@ impl FileOperations {
 
                 let mut final_target = target.clone();
                 if decision == Some(Decision::KeepBoth) {
-                    match free_copy_name(&target, &claimed, plan.target_scope) {
+                    // As for a restore.
+                    let is_folder = path_facts(&target, plan.target_scope).is_dir;
+                    match free_copy_name(&target, &claimed, plan.target_scope, is_folder) {
                         Ok(free) => final_target = free,
                         Err(error) => {
                             report.items.push(failed_result(step, &error));
@@ -2805,6 +2845,10 @@ impl FileOperations {
                 continue;
             };
 
+            let is_folder = || {
+                let scope = if copy_helper { Scope::User } else { plan.scope };
+                path_facts(&source, scope).is_dir
+            };
             if step.keep_both {
                 let planned_is_free =
                     !path_exists(&target, plan.target_scope) && !claimed.contains(&target);
@@ -2814,7 +2858,7 @@ impl FileOperations {
                         .file_name()
                         .map(|name| parent.join(name))
                         .unwrap_or_else(|| target.clone());
-                    match free_copy_name(&base, &claimed, plan.target_scope) {
+                    match free_copy_name(&base, &claimed, plan.target_scope, is_folder()) {
                         Ok(free) => target = free,
                         Err(error) => {
                             report.items.push(failed_result(step, &error));
@@ -2824,7 +2868,7 @@ impl FileOperations {
                     }
                 }
             } else if decision == Some(Decision::KeepBoth) {
-                match free_copy_name(&target, &claimed, plan.target_scope) {
+                match free_copy_name(&target, &claimed, plan.target_scope, is_folder()) {
                     Ok(free) => target = free,
                     Err(error) => {
                         report.items.push(failed_result(step, &error));
@@ -4475,7 +4519,7 @@ fn plan_copy_or_move(
                     conflict = Some(Conflict::AlreadyThere);
                 } else {
                     keep_both = true;
-                    if let Ok(free) = free_copy_name(&target, &reserved, target_scope) {
+                    if let Ok(free) = free_copy_name(&target, &reserved, target_scope, is_folder) {
                         target = free;
                     }
                 }
@@ -6397,7 +6441,8 @@ fn resume_target(
             // A copy into its own folder was planned with a "(copy)" name.
             let name = item.source.file_name().or(planned.file_name());
             let base = planned.with_file_name(name.unwrap_or_default());
-            free_copy_name(&base, &HashSet::new(), Scope::User)
+            let is_folder = path_facts(&item.source, Scope::User).is_dir;
+            free_copy_name(&base, &HashSet::new(), Scope::User, is_folder)
         }
         Some(journal::Answer::Replace) => {
             let conflict = target_conflict(planned, &holders(std::slice::from_ref(&item.source)));

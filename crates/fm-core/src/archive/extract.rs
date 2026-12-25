@@ -15,6 +15,7 @@ use super::limit::Budget;
 use super::path::{self, NameRules, Placement};
 use super::source::{self, Pump, Reporter, Want};
 use super::{ArchiveError, ArchiveIndex, Entry, EntryKind, Progress, ReadOptions, quoted};
+use crate::fileops::copy_name;
 use crate::fsutil::{hard_link, place};
 
 /// What to do when a file already exists where an entry would go.
@@ -706,34 +707,17 @@ fn write_file(
     Ok(file.target.clone())
 }
 
-/// The `KeepBoth` name: `name (copy).ext`, then `name (copy 2).ext`.
-fn copy_name(name: &OsStr, number: usize) -> OsString {
-    let path = Path::new(name);
-    let stem = path.file_stem().unwrap_or(name);
-    let suffix = if number == 0 {
-        " (copy)".to_string()
-    } else {
-        format!(" (copy {})", number + 1)
-    };
-    let mut result = stem.to_os_string();
-    result.push(suffix);
-    if let Some(extension) = path.extension() {
-        result.push(".");
-        result.push(extension);
-    }
-    result
-}
-
+/// The first free `KeepBoth` name of a file.
 fn free_copy_name(target: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let name = target.file_name().unwrap_or_else(|| OsStr::new("entry"));
     for number in 0..10_000 {
-        let candidate = parent.join(copy_name(name, number));
+        let candidate = parent.join(copy_name(name, number, false));
         if fs::symlink_metadata(&candidate).is_err() && !reserved.contains(&candidate) {
             return candidate;
         }
     }
-    parent.join(copy_name(name, 9_999))
+    parent.join(copy_name(name, 9_999, false))
 }
 
 fn set_folder_times(mut times: Vec<(PathBuf, SystemTime)>) {

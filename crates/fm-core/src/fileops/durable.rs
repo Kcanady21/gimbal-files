@@ -70,7 +70,7 @@ pub fn part_path(final_path: &Path) -> PathBuf {
 
 /// The start of `name`, at most `room` bytes, never cutting a UTF-8 letter in
 /// half (some filesystems refuse such a name).
-fn shortened(name: &OsStr, room: usize) -> &OsStr {
+pub(super) fn shortened(name: &OsStr, room: usize) -> &OsStr {
     let bytes = name.as_bytes();
     let mut end = room.min(bytes.len());
     while end > 0 && end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {

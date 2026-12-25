@@ -1298,3 +1298,51 @@ fn a_folder_never_goes_into_itself_through_a_link() {
         assert_eq!(names(&real), ["link", "real2", "sub"]);
     });
 }
+
+// ---------------------------------------------------------------------------
+// 19. Odd copy names
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duplicates_get_sensible_names() {
+    isolated("duplicates_get_sensible_names", |dirs| {
+        let here = dirs.near.join("here");
+        let long = format!("{}.txt", "n".repeat(250));
+        write(&here.join("Project v1.2/a.txt"), "a");
+        write(&here.join("a.tar.gz"), "tar");
+        write(&here.join(&long), "long");
+        let mut operations = FileOperations::new();
+        for _ in 0..2 {
+            let sources = ["Project v1.2", "a.tar.gz", &long].map(|name| here.join(name));
+            succeed(&mut operations, &copy(sources.to_vec(), &here));
+        }
+        let found = names(&here);
+        for name in [
+            "Project v1.2 (copy)",
+            "Project v1.2 (copy 2)",
+            "a (copy).tar.gz",
+            "a (copy 2).tar.gz",
+            &format!("{} (copy).txt", "n".repeat(244)),
+            &format!("{} (copy 2).txt", "n".repeat(242)),
+        ] {
+            assert!(found.contains(&name.to_string()), "{name}: {found:?}");
+        }
+        assert_eq!(found.len(), 9);
+
+        // Keep Both names a folder and a file the same way.
+        let there = dirs.near.join("there");
+        write(&there.join("Project v1.2/b.txt"), "b");
+        write(&there.join("a.tar.gz"), "other");
+        let sources = vec![here.join("Project v1.2"), here.join("a.tar.gz")];
+        run(&mut operations, &copy(sources, &there), Decision::KeepBoth);
+        assert_eq!(
+            names(&there),
+            [
+                "Project v1.2",
+                "Project v1.2 (copy)",
+                "a (copy).tar.gz",
+                "a.tar.gz"
+            ]
+        );
+    });
+}
