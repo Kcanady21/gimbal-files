@@ -14,11 +14,13 @@
 //! restore or undo that copies an item back to another drive.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::durable::{self, flush};
 use super::journal::{JobItem, SourceStamp};
@@ -364,11 +366,94 @@ fn make_trash_folders(trash: &Path) -> Result<(), String> {
             .create(&folder)
             .map_err(|error| format!("the Trash folder can't be made: {error}"))?;
     }
+    hold(&staging_folder(trash));
     Ok(())
 }
 
+/// Keep another Gimbal Files from clearing the staging folder while this one
+/// uses it: a lock on the folder, which ends with the process.
+fn hold(staging: &Path) {
+    static HELD: OnceLock<Option<fs::File>> = OnceLock::new();
+    HELD.get_or_init(|| {
+        let folder = fs::File::open(staging).ok()?;
+        folder.lock_shared().ok()?;
+        Some(folder)
+    });
+}
+
+/// Clear what a killed Gimbal Files left in the staging folder that no job's
+/// record knows: a Replace, a restore or an undo was taking it to the Trash.
+/// `recorded` are the copies there that a resume needs.
+///
+/// No original is removed before its copy has left this folder. So a piece of
+/// a file is of no use, and neither is a copy whose original is still the
+/// same. A copy that is nowhere else goes into the Trash.
+pub(super) fn clear_leftovers(recorded: &HashSet<PathBuf>) {
+    let trash = home_trash();
+    let folder = staging_folder(&trash);
+    if fs::read_dir(&folder).map_or(true, |mut left| left.next().is_none()) {
+        return;
+    }
+    // Held by another Gimbal Files that is copying there.
+    let Ok(lock) = fs::File::open(&folder) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let infos = fs::read_dir(trash.join("info")).into_iter().flatten();
+    for info in infos.flatten().map(|info| info.path()) {
+        let Some(name) = info
+            .file_name()
+            .and_then(|name| name.as_encoded_bytes().strip_suffix(INFO_SUFFIX.as_bytes()))
+            .map(OsStr::from_bytes)
+        else {
+            continue;
+        };
+        let (entry, staging) = (trash.join("files").join(name), folder.join(name));
+        let part = durable::part_path(&staging);
+        let there = |path: &Path| fs::symlink_metadata(path).ok();
+        // Most names have nothing here: they are in the Trash, or another
+        // program has just reserved them.
+        if there(&staging).or(there(&part)).is_none()
+            || there(&entry).is_some()
+            || recorded.contains(&staging)
+        {
+            continue;
+        }
+        let Some(original) = fs::read_to_string(&info)
+            .ok()
+            .and_then(|text| trashinfo::parse(&text).ok())
+            .map(|info| trashinfo::resolve_original(&trash, &trash, &info.path))
+        else {
+            continue;
+        };
+        let is_elsewhere = match there(&staging) {
+            None => true,
+            Some(copy) if copy.is_dir() => there(&original).is_some(),
+            Some(_) => compare(&staging, &original).is_ok(),
+        };
+        if !is_elsewhere && !original.parent().is_some_and(Path::is_dir) {
+            // Its drive isn't there to look.
+            continue;
+        }
+        let _ = fs::remove_file(&part);
+        let done = match is_elsewhere {
+            true => {
+                discard(&staging, &info);
+                "cleared an unfinished copy of".to_string()
+            }
+            false => match rename_own(&staging, &entry) {
+                Ok(()) => "put in the Trash the only copy of".to_string(),
+                Err(error) => format!("couldn't be put in the Trash ({error}), a copy of"),
+            },
+        };
+        log_event(&format!("trash: {done} {}", original.display()));
+    }
+}
+
 /// The name an item gets in the trash: its own, then `name.2`, `name.3`…
-pub(super) fn candidate_name(name: &std::ffi::OsStr, number: usize) -> OsString {
+pub(super) fn candidate_name(name: &OsStr, number: usize) -> OsString {
     let mut candidate = name.to_os_string();
     if number > 1 {
         candidate.push(format!(".{number}"));

@@ -176,6 +176,9 @@ fn run(
     if let Some(dir) = journals {
         operations = operations.with_journal_dir(dir);
     }
+    // Never in tests either: the Trash would be Kyle's.
+    #[cfg(not(test))]
+    operations.clear_leftovers();
 
     while let Ok(WorkerMsg::Start {
         id,

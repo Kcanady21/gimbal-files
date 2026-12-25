@@ -241,9 +241,9 @@ Nothing was lost before either: what a Replace takes away is in the Trash.
   not in the total: Quit said "10.3 GB of 13 bytes is done". **Fixed in round 3.**
 - **[observed]** Killed (or a power cut) at that same moment, the part that was copied stays hidden in
   `Trash/.gimbal-part`, with its unused name in `Trash/info`. The resume does the Replace again, and nothing is
-  lost, but nothing removes them either. 0.5.1 does the same.
+  lost, but nothing removes them either. 0.5.1 does the same. **Fixed in round 3.**
 - **[observed]** Killed while the journal is being written, its temporary file stays in the jobs folder. 0.5.1
-  does the same.
+  does the same. **Fixed in round 3.**
 
 ## Round 3 of the check (Dec 25)
 
@@ -253,3 +253,32 @@ Kyle, about the list just above: "Fix all three first". **Not pushed, not releas
 | --- | --- | --- |
 | r3 1 | Two picked items with one name: the question said one "already exists in the target folder", with nothing there, and not that Replace puts the other picked one in the Trash | "More than one “report.txt”. Another item you're moving has this name too. Replace keeps the one from “two” and puts the other in the Trash." It follows the answers before it: with one there already, the first question is about that one, and only after a Replace is the second about the first item. The plan knows it (`Conflict::AnotherItem`), so a dry run says "another item of this job has the same name" |
 | r3 2 | "10.3 GB of 13 bytes is done" | What a Replace takes to the Trash from another drive is part of its item's size (`Sizer`), in a resumed job too, and a skipped item isn't counted. Finished copies don't wait for such a Replace any more either (r1 1) |
+| r3 3 | Killed while a Replace took a big file to the Trash, the part that was copied stayed hidden in `Trash/.gimbal-part` | The next start clears it (`FileOperations::clear_leftovers`, before the worker's first job), whatever was taking it there, and the temporary file of a journal that was being written |
+
+### What a start may clear (r3 3)
+
+No original is removed before its copy has left `Trash/.gimbal-part`. So a piece of a file there is of no use,
+and neither is a copy whose original is still the same. A whole file that is nowhere else, or a folder whose
+original is gone, goes into the Trash instead. Left alone: what a job's record names (Resume and Clean Up see to
+that), a copy whose drive isn't there to look, and a name with nothing copied for it, which may be another
+program's. A Gimbal Files that copies there holds a lock on the folder until it ends, and nothing is cleared
+while another one has it.
+
+### Checked
+
+- **[observed]** `scripts/check.sh`: "all checks passed", 1,564 tests, `headless.sh: private Broadway`, no
+  `gtk4-broadwayd` left. Each commit passes by itself. Broken on purpose, each new test fails.
+- **[observed]** The probes of round 2 again: 48 of 48 jobs and undos right, 308 random jobs right, and 90 killed
+  jobs resumed with nothing lost and no hidden copy or temporary file left.
+- **[observed]** Live, the release build in the private setup: both questions and the one that follows a Replace,
+  then Undo with all three files back. "2.9 GB of 21.5 GB is done" while a 20 GB file went to the Trash. Killed
+  there with 4 GB copied, the next start cleared it, and the same Replace then ran to 21,474,836,493 of
+  21,474,836,493 bytes.
+
+### Found, not fixed
+
+- **[observed]** Killed in the moment between reserving a name in the Trash and copying the first byte, the unused
+  `.trashinfo` stays (about 100 bytes, shown nowhere). It can't be told from another program's.
+- **[observed]** Killed while an undo or a restore copies something back to another drive: its hidden partial copy
+  stays in that folder, since only copies, moves and deletes keep a journal. The item is whole in the Trash, and
+  putting it back again uses the same hidden name, so that one goes then.

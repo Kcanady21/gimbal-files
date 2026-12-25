@@ -2015,3 +2015,148 @@ fn the_total_leaves_out_what_is_skipped() {
         assert_eq!(last, (MIB, Some(MIB)));
     });
 }
+
+/// Killed while a Replace takes the old file from another drive to the Trash:
+/// the next start clears what was copied of it, and the job can be resumed.
+#[test]
+fn a_replace_killed_on_its_way_to_the_trash_leaves_nothing() {
+    let test = "a_replace_killed_on_its_way_to_the_trash_leaves_nothing";
+    isolated(test, |dirs| {
+        let items = ["first.txt", "film.mkv"].map(|name| dirs.near.join(name));
+        let old = dirs.far.join("film.mkv");
+        if dirs.role.is_some() {
+            let request = mv(items.to_vec(), &dirs.far);
+            run_and_stop(dirs, &request, Decision::Replace, 32 * MIB);
+        }
+        write(&items[0], "first");
+        write(&items[1], "new");
+        fs::write(&old, vec![7u8; 64 << 20]).unwrap();
+        let killed = dirs.another_process(test, "killed");
+        assert_eq!(killed.status.code(), Some(86), "{killed:?}");
+        let trash = dirs.near.join("home/.local/share/Trash");
+        assert_eq!(
+            names(&trash.join(".gimbal-part")),
+            [".film.mkv.gimbal-part"]
+        );
+        assert_eq!(names(&trash.join("info")), ["film.mkv.trashinfo"]);
+
+        let operations = FileOperations::new().with_journal_dir(dirs.jobs());
+        operations.clear_leftovers();
+        assert!(names(&trash.join(".gimbal-part")).is_empty());
+        assert!(names(&trash.join("info")).is_empty());
+        assert_eq!(fs::metadata(&old).unwrap().len(), 64 * MIB);
+
+        let report = resume(dirs);
+        assert!(report.all_succeeded(), "{:?}", report.lines());
+        assert_eq!(read(&old), "new");
+        assert_eq!(dirs.trashed(), ["film.mkv"]);
+        assert_eq!(names(&trash.join("info")), ["film.mkv.trashinfo"]);
+    });
+}
+
+/// What `clear_leftovers` removes, what it puts in the Trash, and what it
+/// leaves alone.
+#[test]
+fn only_copies_that_are_of_no_use_are_cleared() {
+    isolated("only_copies_that_are_of_no_use_are_cleared", |dirs| {
+        let trash = dirs.near.join("home/.local/share/Trash");
+        let (staging, info) = (trash.join(".gimbal-part"), trash.join("info"));
+        let reserve = |name: &str, original: &Path| {
+            let text = format!(
+                "[Trash Info]\nPath={}\nDeletionDate=2026-12-25T10:00:00\n",
+                original.display()
+            );
+            write(&info.join(format!("{name}.trashinfo")), &text);
+        };
+        fs::create_dir_all(trash.join("files")).unwrap();
+        fs::create_dir_all(dirs.jobs()).unwrap();
+
+        // Of no use: a piece of a file, a copy of what is still there, and what
+        // there is of a folder that is still there.
+        let original = |name: &str| dirs.far.join(name);
+        write(&original("piece.bin"), "the whole file");
+        write(&staging.join(".piece.bin.gimbal-part"), "the wh");
+        reserve("piece.bin", &original("piece.bin"));
+        write(&original("same.txt"), "same");
+        write(&staging.join("same.txt.2"), "same");
+        set_modified(&staging.join("same.txt.2"), modified(&original("same.txt")));
+        reserve("same.txt.2", &original("same.txt"));
+        write(&original("folder/a.txt"), "a");
+        write(&original("folder/b.txt"), "b");
+        write(&staging.join("folder/a.txt"), "a");
+        write(&staging.join("folder/.b.txt.gimbal-part"), "");
+        reserve("folder", &original("folder"));
+        // The only copy left: the original is gone, or another file by now.
+        write(&staging.join("gone.txt"), "gone");
+        reserve("gone.txt", &original("gone.txt"));
+        write(&original("changed.txt"), "something newer");
+        write(&staging.join("changed.txt"), "changed");
+        reserve("changed.txt", &original("changed.txt"));
+        // Not known: its drive isn't there. Or not Gimbal's to clear: a job's
+        // record has it, or it's another program's new reservation.
+        write(&staging.join("away.txt"), "away");
+        reserve("away.txt", Path::new("/no/such/drive/away.txt"));
+        write(&original("deleted.txt"), "deleted");
+        write(&staging.join("deleted.txt"), "del");
+        reserve("deleted.txt", &original("deleted.txt"));
+        let mut item = JobItem::new(
+            original("deleted.txt"),
+            Some(trash.join("files/deleted.txt")),
+        );
+        item.state = ItemState::Copying;
+        item.staging = Some(staging.join("deleted.txt"));
+        item.trash_info = Some(info.join("deleted.txt.trashinfo"));
+        let mut record = JobRecord::new(JobKind::Trash, None, vec![item]);
+        record.id = "1-1-0".into();
+        fs::write(dirs.jobs().join("1-1-0.toml"), record.to_toml()).unwrap();
+        reserve("theirs.txt", &original("theirs.txt"));
+        // A journal write that a killed process never finished, and one that is
+        // going on.
+        let writing = |pid: u32| format!(".1-1-0.toml.tmp-{pid}-17-1");
+        write(&dirs.jobs().join(writing(u32::MAX)), "vers");
+        write(&dirs.jobs().join(writing(std::process::id())), "vers");
+
+        // Nothing while another Gimbal Files is copying there.
+        let before = everything_in(&trash);
+        let operations = FileOperations::new().with_journal_dir(dirs.jobs());
+        let other = fs::File::open(&staging).unwrap();
+        other.lock_shared().unwrap();
+        operations.clear_leftovers();
+        assert_eq!(everything_in(&trash), before);
+        drop(other);
+
+        operations.clear_leftovers();
+        assert_eq!(names(&staging), ["away.txt", "deleted.txt"]);
+        assert_eq!(dirs.trashed(), ["changed.txt", "gone.txt"]);
+        assert_eq!(read(&trash.join("files/changed.txt")), "changed");
+        assert_eq!(
+            names(&info),
+            [
+                "away.txt.trashinfo",
+                "changed.txt.trashinfo",
+                "deleted.txt.trashinfo",
+                "gone.txt.trashinfo",
+                "theirs.txt.trashinfo",
+            ]
+        );
+        assert_eq!(
+            names(&dirs.jobs()),
+            [writing(std::process::id()), "1-1-0.toml".to_string()]
+        );
+        for (name, text) in [
+            ("piece.bin", "the whole file"),
+            ("same.txt", "same"),
+            ("folder/b.txt", "b"),
+            ("changed.txt", "something newer"),
+        ] {
+            assert_eq!(read(&original(name)), text);
+        }
+
+        // A job that copies there holds the folder.
+        let mut operations = FileOperations::new();
+        let paths = vec![original("same.txt")];
+        let scope = Scope::User;
+        succeed(&mut operations, &Request::Trash { paths, scope });
+        assert!(fs::File::open(&staging).unwrap().try_lock().is_err());
+    });
+}

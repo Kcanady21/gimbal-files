@@ -1717,6 +1717,22 @@ impl FileOperations {
         self
     }
 
+    /// Clear what a killed Gimbal Files left behind and no resume needs: a copy
+    /// on its way to the Trash, and a journal it was writing. To be called
+    /// before the first job; it does nothing when journals are off.
+    pub fn clear_leftovers(&self) {
+        let Some(dir) = &self.journal_dir else {
+            return;
+        };
+        journal::clear_unfinished_writes(dir);
+        let recorded = journal::interrupted_jobs(dir)
+            .into_iter()
+            .flat_map(|job| job.record.items)
+            .filter_map(|item| item.staging)
+            .collect();
+        home_trash::clear_leftovers(&recorded);
+    }
+
     /// A journal for this plan, when journals are on and the plan copies,
     /// moves or deletes the user's own files. It's written when the first copy
     /// begins. Steps that won't run (refused or skipped) are recorded as

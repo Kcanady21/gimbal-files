@@ -525,6 +525,21 @@ pub fn remove(journal: &Path) {
     let _ = fs::remove_file(PartialNote::path_for(journal));
 }
 
+/// Remove what is left of journal writes a killed process never finished
+/// (`.<name>.tmp-<pid>-…`, from `fsutil::save_atomic`).
+pub(super) fn clear_unfinished_writes(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|name| name.rsplit_once(".tmp-"))
+            .and_then(|(_, rest)| rest.split('-').next()?.parse::<u32>().ok());
+        if pid.is_some_and(|pid| !Path::new(&format!("/proc/{pid}")).exists()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// A job whose journal was left behind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterruptedJob {
