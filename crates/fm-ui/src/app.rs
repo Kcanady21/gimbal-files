@@ -3795,6 +3795,8 @@ impl Process {
             then();
             return;
         };
+        // The question promised that the job can be resumed next time.
+        fm_core::fileops::journal::keep_stopped_jobs();
         fileops.cancel_all();
         let started = std::time::Instant::now();
         let then = Cell::new(Some(then));

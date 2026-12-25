@@ -1346,3 +1346,57 @@ fn duplicates_get_sensible_names() {
         );
     });
 }
+
+/// Stop and Close says the job can be resumed next time, so it can, for each
+/// kind of job.
+#[test]
+fn a_job_stopped_by_closing_the_window_is_resumed_next_time() {
+    let test = "a_job_stopped_by_closing_the_window_is_resumed_next_time";
+    isolated(test, |dirs| {
+        for job in ["copy", "move", "trash"] {
+            let (from, to) = (dirs.far.join(job), dirs.near.join(job));
+            let sources: Vec<PathBuf> = ["one", "two"].map(|name| from.join(name)).to_vec();
+            let trash = dirs.near.join("home/.local/share/Trash");
+            let stop = format!("stop-{job}");
+            match dirs.role.as_deref() {
+                None => {}
+                Some(role) if role == stop => {
+                    journal::keep_stopped_jobs();
+                    let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+                    let request = many_request(job, sources, &to);
+                    let (report, _) = cancel_after(&mut operations, &request, 40 * MIB);
+                    assert!(report.cancelled);
+                    return;
+                }
+                Some(_) => continue,
+            }
+            for source in &sources {
+                fs::create_dir_all(source).unwrap();
+                for n in 0..4 {
+                    fs::write(source.join(format!("{n}.bin")), vec![n; 16 << 20]).unwrap();
+                }
+            }
+            fs::create_dir(&to).unwrap();
+            let stopped = dirs.another_process(test, &stop);
+            assert!(stopped.status.success(), "{stopped:?}");
+            assert!(sources.iter().all(|source| names(source).len() == 4));
+            assert!(names(&trash.join("info")).is_empty(), "{job}");
+
+            let report = resume(dirs);
+            assert!(report.all_succeeded(), "{job}: {:?}", report.lines());
+            let arrived = if job == "trash" {
+                trash.join("files")
+            } else {
+                to
+            };
+            assert_eq!(names(&arrived), ["one", "two"]);
+            for name in ["one", "two"] {
+                for n in 0..4 {
+                    let copy = fs::read(arrived.join(name).join(format!("{n}.bin"))).unwrap();
+                    assert!(copy == vec![n; 16 << 20], "{job}: {name}/{n}");
+                }
+            }
+            assert_eq!(sources[0].exists(), job == "copy");
+        }
+    });
+}

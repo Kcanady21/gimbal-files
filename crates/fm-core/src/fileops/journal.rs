@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
@@ -24,6 +24,16 @@ use super::trashinfo;
 
 /// The journal format's version.
 const VERSION: i64 = 1;
+
+/// Set when the window closes with Stop and Close.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// From now on a cancelled job keeps its journal, since it's cancelled only
+/// because the app is closing: the next launch offers to resume it, as Stop and
+/// Close says.
+pub fn keep_stopped_jobs() {
+    CLOSING.store(true, Ordering::SeqCst);
+}
 
 /// The folder the journals live in.
 pub fn default_dir() -> Option<PathBuf> {
@@ -470,6 +480,27 @@ impl Journal {
     /// Where this job's note about its partial file is kept.
     pub fn partial_note(&self) -> PathBuf {
         PartialNote::path_for(&self.path)
+    }
+
+    /// The job was stopped because the app is closing: leave the journal for
+    /// the next launch. `false` when that isn't so, or nothing is left to do.
+    pub(super) fn leave_for_next_time(&mut self) -> bool {
+        let left = self.record.items.iter().any(|item| item.state.unfinished());
+        if !left || !CLOSING.load(Ordering::SeqCst) {
+            return false;
+        }
+        for item in &mut self.record.items {
+            // What was copied for it, and its name in the Trash, went with the
+            // cancel, so it starts over.
+            if self.record.kind == JobKind::Trash
+                && item.state == ItemState::Copying
+                && item.target.as_ref().is_none_or(|entry| !entry.exists())
+            {
+                *item = JobItem::new(item.source.clone(), None);
+            }
+        }
+        self.save_or_log();
+        true
     }
 
     /// The job ended by itself or was cancelled: nothing to resume.

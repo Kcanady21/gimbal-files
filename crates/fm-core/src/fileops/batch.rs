@@ -125,8 +125,11 @@ impl Track {
         Ok(mine)
     }
 
-    pub(super) fn finish(self) {
-        if let Some(journal) = self.0 {
+    /// The job ended in this process.
+    pub(super) fn finish(self, cancelled: bool) {
+        if let Some(mut journal) = self.0
+            && !(cancelled && journal.leave_for_next_time())
+        {
             journal.finish();
         }
     }

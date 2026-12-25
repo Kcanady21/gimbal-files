@@ -2123,7 +2123,9 @@ impl FileOperations {
                             batch.add(index, &report, &source, &entry, rest);
                         }
                         Err(stop) => {
-                            track.mark(index, journal::ItemState::Failed);
+                            if !stop.cancelled {
+                                track.mark(index, journal::ItemState::Failed);
+                            }
                             report.cancelled |= stop.cancelled;
                             report.items.push(match stop.cancelled {
                                 true => cancelled_result(step),
@@ -3065,7 +3067,6 @@ impl FileOperations {
                     }
                 }
                 Err(_) if stopped => {
-                    track.mark(index, state);
                     report.cancelled = true;
                     report
                         .items
@@ -3107,8 +3108,8 @@ impl FileOperations {
         }
 
         // The job ended in this process, finished, failed or cancelled:
-        // nothing is left to resume.
-        track.finish();
+        // nothing is left to resume, unless the app is closing.
+        track.finish(report.cancelled);
         log_event(&format!("finished {}", plan.request.summary()));
         Ok(report)
     }
@@ -3405,7 +3406,9 @@ impl FileOperations {
                     }
                 }
                 Err(stop) => {
-                    track.mark(index, journal::ItemState::Failed);
+                    if !stop.cancelled {
+                        track.mark(index, journal::ItemState::Failed);
+                    }
                     report.cancelled |= stop.cancelled;
                     let outcome = match stop.cancelled {
                         true => ItemOutcome::Cancelled,
@@ -3426,7 +3429,7 @@ impl FileOperations {
             );
         }
         batch.settle(&mut track, &mut report, &mut builder);
-        track.finish();
+        track.finish(report.cancelled);
         log_event("finished the resumed job");
         report
     }
