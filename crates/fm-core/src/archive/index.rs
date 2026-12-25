@@ -79,6 +79,22 @@ impl ArchiveIndex {
                 && matches!(&entry.placement, Placement::Unsafe(name)
                     if path::names_the_root(name.as_bytes())))
         });
+        // `tar -r` and `tar -u` append a file that changed under the name it
+        // has already. The last one is the current one, as `tar` extracts it.
+        let mut last: HashMap<OsString, usize> = HashMap::new();
+        for (position, entry) in raw.iter().enumerate() {
+            if let Placement::Safe(path) = &entry.placement {
+                last.insert(path.clone(), position);
+            }
+        }
+        let mut position = 0;
+        raw.retain(|entry| {
+            position += 1;
+            match &entry.placement {
+                Placement::Safe(path) => last.get(path) == Some(&(position - 1)),
+                Placement::Unsafe(_) => true,
+            }
+        });
         // Every folder the archive names, plus the root. Synthesised folders
         // are added for any missing ancestor below.
         let mut folders: BTreeMap<OsString, RawEntry> = BTreeMap::new();
@@ -277,6 +293,24 @@ mod tests {
         assert_eq!(paths(&index, ""), ["a", "b.txt"]);
         assert_eq!(paths(&index, "a"), ["a/b.txt", "a/z.txt"]);
         assert!(index.children("a").iter().all(|entry| !entry.synthesised));
+    }
+
+    #[test]
+    fn a_name_stored_twice_is_listed_once_as_it_was_last() {
+        let index = ArchiveIndex::build(
+            ArchiveKind::Tar,
+            vec![
+                raw("notes", EntryKind::Folder, 0),
+                raw("notes/a.txt", EntryKind::File, 1),
+                raw("notes/b.txt", EntryKind::File, 2),
+                raw("./notes/a.txt", EntryKind::File, 3),
+                raw("notes", EntryKind::Folder, 4),
+            ],
+        );
+        assert_eq!(paths(&index, ""), ["notes"]);
+        assert_eq!(paths(&index, "notes"), ["notes/a.txt", "notes/b.txt"]);
+        assert_eq!(index.children("notes")[0].ordinal, 3);
+        assert_eq!(index.children("")[0].ordinal, 4);
     }
 
     #[test]

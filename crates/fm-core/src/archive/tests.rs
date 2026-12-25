@@ -1507,3 +1507,44 @@ fn a_zip_from_windows_has_readable_names() {
     assert_eq!(read(&out.join("Caf\u{e9}.txt")), b"text");
     assert_eq!(read(&out.join("Fotos\u{e4}/Bild\u{e4}.jpg")), b"text");
 }
+
+/// `tar -r` and `tar -u` add a changed file under the name it has already.
+#[test]
+fn the_last_of_two_entries_with_one_name_is_extracted() {
+    let scratch = Scratch::new("tar-twice");
+    let archive = scratch.join("backup.tar");
+    let mut builder = Builder::new(File::create(&archive).unwrap());
+    let entries: [(&str, &[u8]); 4] = [
+        ("notes/a.txt", b"old"),
+        ("notes/b.txt", b"b"),
+        ("notes/a.txt", b"new and longer"),
+        ("notes/c.txt", b"c"),
+    ];
+    for (name, contents) in entries {
+        let mut header = Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, name, contents).unwrap();
+    }
+    builder.finish().unwrap();
+    drop(builder);
+
+    let index = index_of(&archive);
+    assert_eq!(names(&index, "notes"), ["a.txt", "b.txt", "c.txt"]);
+    let out = scratch.join("out");
+    fs::create_dir(&out).unwrap();
+    let report = extract(
+        &archive,
+        &[],
+        &out,
+        ConflictPolicy::Skip,
+        &ReadOptions::new(ArchiveLimits::default()),
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.extracted(), 4, "the folder and three files");
+    assert_eq!(read(&out.join("notes/a.txt")), b"new and longer");
+    assert_eq!(read(&out.join("notes/b.txt")), b"b");
+    assert_eq!(read(&out.join("notes/c.txt")), b"c");
+}
