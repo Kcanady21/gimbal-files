@@ -183,6 +183,7 @@ fn copy_into_trash(
         cancellable,
         resume,
     )
+    .map_err(|stop| stop.why)
     .and_then(|()| match is_cancelled(cancellable) {
         true => Err("cancelled".to_string()),
         false => Ok(()),

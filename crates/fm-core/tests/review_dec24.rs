@@ -44,7 +44,8 @@ fn isolated(test: &str, body: impl FnOnce(&Dirs)) {
         body(&Dirs { near, far });
         return;
     }
-    let tag = format!("gimbal-review24-{}-{test}", std::process::id());
+    // Short enough for a socket's address, 108 bytes at most.
+    let tag = format!("gimbal-review24-{}-{test:.40}", std::process::id());
     let (near, far) = (
         std::env::temp_dir().join(&tag),
         Path::new("/dev/shm").join(&tag),
@@ -470,6 +471,136 @@ fn a_copied_read_only_folder_is_read_only_and_can_be_undone() {
                 undo(&mut operations);
                 assert!(names(&to).is_empty());
             }
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. One uncopyable item stops a whole folder copy
+// ---------------------------------------------------------------------------
+
+/// A folder of 100 files with a pipe, a socket and an unreadable file made
+/// among them.
+fn folder_with_uncopyable_items(folder: &Path) {
+    fs::create_dir_all(folder.join("sub")).unwrap();
+    for n in 0..50 {
+        write(&folder.join(format!("a{n:02}.txt")), "x");
+    }
+    let made = Command::new("mkfifo").arg(folder.join("pipe")).status();
+    assert!(made.unwrap().success());
+    // The socket's file stays when the listener goes.
+    let socket = folder.with_file_name("s");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    fs::rename(socket, folder.join("sub/socket")).unwrap();
+    write(&folder.join("sub/secret.txt"), "secret");
+    set_mode(&folder.join("sub/secret.txt"), 0o000);
+    for n in 0..50 {
+        write(&folder.join(format!("sub/b{n:02}.txt")), "x");
+    }
+}
+
+fn why_failed(report: &Report) -> &str {
+    match &report.items[0].outcome {
+        ItemOutcome::Failed(why) => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn one_uncopyable_item_is_left_out_and_named() {
+    isolated("one_uncopyable_item_is_left_out_and_named", |dirs| {
+        let folder = dirs.near.join("folder");
+        folder_with_uncopyable_items(&folder);
+        let to = dirs.near.join("to");
+        fs::create_dir(&to).unwrap();
+        let mut operations = FileOperations::new();
+        let report = run(
+            &mut operations,
+            &copy(vec![folder.clone()], &to),
+            Decision::Cancel,
+        );
+        let why = why_failed(&report);
+        for left_out in [
+            "folder/pipe is a pipe, which can't be copied",
+            "folder/sub/socket is a socket, which can't be copied",
+            "folder/sub/secret.txt: you aren't allowed to",
+            "everything else was copied",
+        ] {
+            assert!(why.contains(left_out), "{left_out}: {why}");
+        }
+        assert_eq!(names(&to.join("folder")).len(), 51, "50 files and sub");
+        assert_eq!(names(&to.join("folder/sub")).len(), 50);
+
+        // What arrived can be undone.
+        undo(&mut operations);
+        assert!(names(&to).is_empty());
+        assert_eq!(dirs.trashed(), ["folder"]);
+
+        // A pipe picked by itself: nothing arrives, nothing to undo.
+        let report = run(
+            &mut operations,
+            &copy(vec![folder.join("pipe")], &to),
+            Decision::Cancel,
+        );
+        assert_eq!(why_failed(&report), "it's a pipe, which can't be copied");
+        assert!(names(&to).is_empty());
+        assert_eq!(operations.undo_len(), 0);
+    });
+}
+
+#[test]
+fn a_move_that_leaves_something_out_removes_no_original() {
+    isolated(
+        "a_move_that_leaves_something_out_removes_no_original",
+        |dirs| {
+            let folder = dirs.near.join("folder");
+            folder_with_uncopyable_items(&folder);
+            let mut operations = FileOperations::new();
+            let report = run(
+                &mut operations,
+                &mv(vec![folder.clone()], &dirs.far),
+                Decision::Cancel,
+            );
+            let why = why_failed(&report);
+            assert!(
+                why.ends_with("everything else was copied, and the original was kept"),
+                "{why}"
+            );
+            assert_eq!(names(&folder).len(), 52, "50 files, pipe and sub");
+            assert_eq!(names(&folder.join("sub")).len(), 52);
+            assert_eq!(names(&dirs.far.join("folder/sub")).len(), 50);
+
+            // Undo trashes the copy and leaves the original.
+            undo(&mut operations);
+            assert!(names(&dirs.far).is_empty());
+            assert_eq!(names(&folder).len(), 52);
+        },
+    );
+}
+
+#[test]
+fn a_delete_that_leaves_something_out_deletes_nothing() {
+    isolated(
+        "a_delete_that_leaves_something_out_deletes_nothing",
+        |dirs| {
+            let folder = dirs.far.join("folder");
+            folder_with_uncopyable_items(&folder);
+            let request = Request::Trash {
+                paths: vec![folder.clone()],
+                scope: Scope::User,
+            };
+            let mut operations = FileOperations::new();
+            let report = run(&mut operations, &request, Decision::Cancel);
+            let why = why_failed(&report);
+            assert!(why.contains("left where it was"), "{why}");
+            assert!(why.contains("folder/pipe is a pipe"), "{why}");
+            assert!(!why.contains("else was copied"), "{why}");
+            assert_eq!(names(&folder).len(), 52);
+            assert_eq!(names(&folder.join("sub")).len(), 52);
+            assert!(dirs.trashed().is_empty());
+            let trash = dirs.near.join("home/.local/share/Trash");
+            assert!(names(&trash.join("info")).is_empty());
+            assert!(names(&trash.join(".gimbal-part")).is_empty());
         },
     );
 }

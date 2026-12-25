@@ -1503,6 +1503,9 @@ enum RecordKind {
     },
     Move {
         pairs: Vec<(PathBuf, PathBuf)>,
+        /// Copies on another drive whose originals weren't removed, whole or
+        /// not. Undo trashes them.
+        arrived: Vec<PathBuf>,
         replaced: Vec<Trashed>,
     },
     Rename {
@@ -1537,7 +1540,11 @@ impl RecordKind {
         match self {
             RecordKind::Trash { items } => items.is_empty(),
             RecordKind::Copy { copies, replaced } => copies.is_empty() && replaced.is_empty(),
-            RecordKind::Move { pairs, replaced } => pairs.is_empty() && replaced.is_empty(),
+            RecordKind::Move {
+                pairs,
+                arrived,
+                replaced,
+            } => pairs.is_empty() && arrived.is_empty() && replaced.is_empty(),
             RecordKind::Restore { items, replaced } => items.is_empty() && replaced.is_empty(),
             RecordKind::Rename { .. }
             | RecordKind::NewFolder { .. }
@@ -2931,6 +2938,13 @@ impl FileOperations {
                 .map(|()| {
                     builder.copies.push(target.clone());
                 })
+                .map_err(|stop| {
+                    // What arrived stays, and an undo puts it in the Trash.
+                    if stop.arrived {
+                        builder.copies.push(target.clone());
+                    }
+                    stop.copied_line()
+                })
                 .and_then(|()| {
                     // P2bs: Copy as Administrator. The copies are the user's
                     // (written by the user); owner read/write makes sure the
@@ -2951,6 +2965,12 @@ impl FileOperations {
                 )
                 .map(|()| {
                     builder.move_pairs.push((source.clone(), target.clone()));
+                })
+                .map_err(|stop| {
+                    if stop.arrived {
+                        builder.arrived.push(target.clone());
+                    }
+                    stop.why
                 }),
                 Action::Rename => {
                     rename_item(&source, &target, plan.scope, plan.target_scope).map(|()| {
@@ -3247,6 +3267,7 @@ impl FileOperations {
                             durable::flush(target);
                             Some(target.clone())
                         })
+                        .map_err(|stop| stop.copied_line())
                     }
                     None => Err("the record has no target".to_string()),
                 },
@@ -3256,6 +3277,7 @@ impl FileOperations {
                             journal.set(index, state)
                         })
                         .map(|()| Some(target.clone()))
+                        .map_err(|stop| stop.why)
                     }
                     None => Err("the record has no target".to_string()),
                 },
@@ -3332,6 +3354,8 @@ impl FileOperations {
             partial_note: None,
         };
         let mut report = Report::default();
+        // Copies an undone move between drives left at the old place.
+        let mut arrived = Vec::new();
         let new_folder_undo = matches!(
             plan.undo.as_ref().map(|record| &record.kind),
             Some(RecordKind::NewFolder { .. })
@@ -3409,6 +3433,12 @@ impl FileOperations {
                         plan.target_scope,
                         &mut |_| {},
                     )
+                    .map_err(|stop| {
+                        if stop.arrived {
+                            arrived.push(target.clone());
+                        }
+                        stop.why
+                    })
                     .map(|()| Some(target)),
                     _ => Err("the undo step is incomplete".to_string()),
                 },
@@ -3443,6 +3473,16 @@ impl FileOperations {
         // Undo cannot itself be undone, so the newest record is consumed even
         // when part of it was refused.
         self.undo.pop_back();
+        if !arrived.is_empty() {
+            self.push_undo(UndoRecord {
+                kind: RecordKind::Copy {
+                    copies: arrived,
+                    replaced: Vec::new(),
+                },
+                scope: plan.scope,
+                target_scope: plan.scope,
+            });
+        }
         log_event("finished undo");
         report
     }
@@ -4769,27 +4809,18 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
             }
             RecordKind::Copy { copies, replaced } => {
                 let mut freed = HashSet::new();
-                for copy in copies {
-                    let conflict = if fs::symlink_metadata(copy).is_err() {
-                        Some(Conflict::MissingSource)
-                    } else if record.target_scope == Scope::Admin {
-                        Some(Conflict::NoAdminTrash)
-                    } else {
-                        freed.insert(copy.clone());
-                        None
-                    };
-                    steps.push(Step {
-                        action: Action::Trash,
-                        source: Some(copy.clone()),
-                        target: None,
-                        conflict,
-                        keep_both: false,
-                        trash: None,
-                    });
-                }
+                steps.extend(
+                    copies
+                        .iter()
+                        .map(|copy| undo_copy_step(copy, record.target_scope, &mut freed)),
+                );
                 steps.extend(replaced.iter().map(|trashed| restore_step(trashed, &freed)));
             }
-            RecordKind::Move { pairs, replaced } => {
+            RecordKind::Move {
+                pairs,
+                arrived,
+                replaced,
+            } => {
                 // A place the undo empties by moving its item back is free
                 // for the item that was replaced there.
                 let mut freed = HashSet::new();
@@ -4811,6 +4842,11 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
                         trash: None,
                     }
                 }));
+                steps.extend(
+                    arrived
+                        .iter()
+                        .map(|copy| undo_copy_step(copy, record.target_scope, &mut freed)),
+                );
                 steps.extend(replaced.iter().map(|trashed| restore_step(trashed, &freed)));
             }
             RecordKind::Rename { from, to } => {
@@ -4921,6 +4957,26 @@ fn plan_undo(record: Option<&UndoRecord>) -> Plan {
     }
 }
 
+/// Trash one copy a job made, which frees its place.
+fn undo_copy_step(copy: &Path, scope: Scope, freed: &mut HashSet<PathBuf>) -> Step {
+    let conflict = if fs::symlink_metadata(copy).is_err() {
+        Some(Conflict::MissingSource)
+    } else if scope == Scope::Admin {
+        Some(Conflict::NoAdminTrash)
+    } else {
+        freed.insert(copy.to_path_buf());
+        None
+    };
+    Step {
+        action: Action::Trash,
+        source: Some(copy.to_path_buf()),
+        target: None,
+        conflict,
+        keep_both: false,
+        trash: None,
+    }
+}
+
 fn restore_step(trashed: &Trashed, freed: &HashSet<PathBuf>) -> Step {
     let entry = match &trashed.entry {
         Some(files) => {
@@ -4975,6 +5031,7 @@ struct RecordBuilder {
     trashed: Vec<Trashed>,
     copies: Vec<PathBuf>,
     move_pairs: Vec<(PathBuf, PathBuf)>,
+    arrived: Vec<PathBuf>,
     replaced: Vec<Trashed>,
     rename: Option<(PathBuf, PathBuf)>,
     new_folder: Option<PathBuf>,
@@ -5001,9 +5058,14 @@ impl RecordBuilder {
                     replaced: self.replaced,
                 }
             }
-            Request::Move { .. } if !self.move_pairs.is_empty() || !self.replaced.is_empty() => {
+            Request::Move { .. }
+                if !self.move_pairs.is_empty()
+                    || !self.arrived.is_empty()
+                    || !self.replaced.is_empty() =>
+            {
                 RecordKind::Move {
                     pairs: self.move_pairs,
+                    arrived: self.arrived,
                     replaced: self.replaced,
                 }
             }
@@ -5507,7 +5569,62 @@ fn tree_size(path: &Path) -> u64 {
     }
 }
 
-/// Copy a file, symlink or folder tree. A symlink stays a symlink.
+/// Why a copy ended without everything in place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopyStop {
+    /// In words. For entries that were left out, it names them.
+    why: String,
+    /// Cancel stopped it, which isn't a failure.
+    cancelled: bool,
+    /// Some entries couldn't be copied, and everything else was.
+    left_out: bool,
+    /// Its top folder was made, so what was copied is there.
+    arrived: bool,
+}
+
+impl CopyStop {
+    /// A copy that never began, or one whose file didn't arrive.
+    fn failed(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            cancelled: false,
+            left_out: false,
+            arrived: false,
+        }
+    }
+
+    /// The copy is there, but the originals weren't removed.
+    fn kept_both(why: String) -> Self {
+        Self {
+            arrived: true,
+            ..Self::failed(why)
+        }
+    }
+
+    /// The item's line in a copy's report.
+    fn copied_line(&self) -> String {
+        match self.left_out && self.arrived {
+            true => format!("{}; everything else was copied", self.why),
+            false => self.why.clone(),
+        }
+    }
+
+    /// The item's line in a move's report.
+    fn moved_line(self) -> Self {
+        let why = match self.left_out && self.arrived {
+            true => format!(
+                "{}; everything else was copied, and the original was kept",
+                self.why
+            ),
+            false => self.why,
+        };
+        Self { why, ..self }
+    }
+}
+
+/// Copy a file, symlink or folder tree. A symlink stays a symlink. An entry
+/// that can't be copied is left out and the rest goes on; only Cancel and a
+/// full drive stop it.
 #[allow(clippy::too_many_arguments)]
 fn copy_tree(
     src: &Path,
@@ -5516,16 +5633,10 @@ fn copy_tree(
     scope: Scope,
     target_scope: Scope,
     cancellable: Option<&gio::Cancellable>,
-) -> Result<(), String> {
+) -> Result<(), CopyStop> {
     copy_tree_with(src, dst, reporter, scope, target_scope, cancellable, false)
 }
 
-/// `copy_tree`, or with `resume` the same copy continued after an
-/// interruption (P2bn): folders that exist are reused, a file already under
-/// its final name is kept while it matches the original, and a partial file is
-/// continued when its original hasn't changed. A file that differs from its
-/// original is never replaced: the two may both hold the user's work.
-#[allow(clippy::too_many_arguments)]
 /// P2bs: the entries under `path` through `scope`, never following a link,
 /// asking `cancellable` between folders. A total for the progress bar, so a
 /// folder that can't be listed counts as one entry rather than failing.
@@ -5671,6 +5782,12 @@ fn delete_tree_via(
     })
 }
 
+/// `copy_tree`, or with `resume` the same copy continued after an
+/// interruption (P2bn): folders that exist are reused, a file already under
+/// its final name is kept while it matches the original, and a partial file is
+/// continued when its original hasn't changed. A file that differs from its
+/// original is never replaced: the two may both hold the user's work.
+#[allow(clippy::too_many_arguments)]
 fn copy_tree_with(
     src: &Path,
     dst: &Path,
@@ -5679,128 +5796,281 @@ fn copy_tree_with(
     target_scope: Scope,
     cancellable: Option<&gio::Cancellable>,
     resume: bool,
-) -> Result<(), String> {
-    if cancellable.is_some_and(|cancellable| cancellable.is_cancelled()) {
-        return Err("cancelled".to_string());
+) -> Result<(), CopyStop> {
+    let mut copy = TreeCopy {
+        top: src,
+        scope,
+        target_scope,
+        cancellable,
+        resume,
+        arrived: false,
+        left_out: Vec::new(),
+        more_left_out: 0,
+    };
+    reporter.no_space = false;
+    let halted = copy.entry(src, dst, reporter).err();
+    if let Some(halt) = halted {
+        return Err(CopyStop {
+            cancelled: halt == Halt::Cancelled,
+            arrived: copy.arrived,
+            ..CopyStop::failed(match halt {
+                Halt::Cancelled => "cancelled".to_string(),
+                Halt::Full(why) => why,
+            })
+        });
     }
-    let facts = path_facts(src, scope);
-    if !facts.exists {
-        return Err("the source is gone".to_string());
-    }
-
-    let users_own = scope == Scope::User && target_scope == Scope::User;
-    if users_own && !facts.is_symlink && !facts.is_dir {
-        if resume && fs::symlink_metadata(dst).is_ok() {
-            match durable::finished_copy(src, dst).map_err(|error| error.to_string())? {
-                durable::Finished::Whole => {
-                    reporter.bytes_done += fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-                    reporter.report();
-                    return Ok(());
-                }
-                durable::Finished::Spoiled => {
-                    fs::remove_file(dst).map_err(|error| error.to_string())?;
-                }
-                durable::Finished::Changed => {
-                    return Err(format!(
-                        "{} and the original no longer match (one of them changed after the \
-                         copy stopped), so both were left as they are",
-                        dst.display()
-                    ));
-                }
-            }
-        }
-        // P2bn: a hidden partial name, flushed, then placed (`durable`).
-        // Only regular files: anything else (a pipe, a device) goes through
-        // GIO below, which refuses what it can't copy, as before.
-        if fs::symlink_metadata(src).is_ok_and(|m| m.is_file()) {
-            return durable::copy_file(src, dst, reporter, cancellable, resume)
-                .map_err(|error| access::name_denied(src, true, &error));
-        }
-    }
-
-    if resume && facts.is_symlink && fs::symlink_metadata(dst).is_ok() {
+    if copy.left_out.is_empty() {
         return Ok(());
     }
+    let mut why = copy.left_out.join("; ");
+    if copy.more_left_out > 0 {
+        why.push_str(&format!(" (and {} more)", copy.more_left_out));
+    }
+    Err(CopyStop {
+        left_out: true,
+        arrived: copy.arrived,
+        ..CopyStop::failed(why)
+    })
+}
 
-    if facts.is_symlink || !facts.is_dir {
-        // ALL_METADATA includes the owner, and root may set it, so a copy into
-        // an administrator folder kept the user's ownership: a user-owned file
-        // inside a system folder. Into an administrator folder the copy belongs
-        // to root, as `sudo cp` would make it.
-        let flags = if target_scope == Scope::Admin {
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS
-        } else {
-            gio::FileCopyFlags::NOFOLLOW_SYMLINKS | gio::FileCopyFlags::ALL_METADATA
-        };
-        let mut last = 0u64;
-        let mut report_progress = |current: i64, _total: i64| {
-            let current = current.max(0) as u64;
-            if current > last {
-                reporter.bytes_done += current - last;
-                last = current;
-                reporter.report();
-            }
-        };
-        let result = gfile(src, scope).copy(
-            &gfile(dst, target_scope),
-            flags,
-            cancellable,
-            Some(&mut report_progress),
-        );
+/// What ends a copy at once; anything else leaves one entry out.
+#[derive(Debug, PartialEq, Eq)]
+enum Halt {
+    Cancelled,
+    /// The target drive is full, so nothing more would fit.
+    Full(String),
+}
 
-        result.map_err(|error| access::name_denied(src, true, &error.to_string()))?;
-        let size = gfile(src, scope)
-            .query_info(
-                "standard::size",
-                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-                gio::Cancellable::NONE,
-            )
-            .map(|info| info.size().max(0) as u64)
-            .unwrap_or(0);
-        if last < size {
-            reporter.bytes_done += size - last;
+/// How many entries that were left out are named.
+const NAME_LEFT_OUT: usize = 3;
+
+/// One running copy of an item.
+struct TreeCopy<'a> {
+    /// The item itself.
+    top: &'a Path,
+    scope: Scope,
+    target_scope: Scope,
+    cancellable: Option<&'a gio::Cancellable>,
+    resume: bool,
+    /// The item is a folder and its copy was made.
+    arrived: bool,
+    /// The first [`NAME_LEFT_OUT`] entries left out, in words.
+    left_out: Vec<String>,
+    more_left_out: usize,
+}
+
+impl TreeCopy<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancellable
+            .is_some_and(|cancellable| cancellable.is_cancelled())
+    }
+
+    /// `src` couldn't be copied: stop everything, or go on without it.
+    fn left_out(&mut self, src: &Path, why: String, full: bool) -> Result<(), Halt> {
+        if self.is_cancelled() {
+            return Err(Halt::Cancelled);
         }
-        return Ok(());
+        if full {
+            return Err(Halt::Full(why));
+        }
+        log_event(&format!("copy: left out {}: {why}", src.display()));
+        if self.left_out.len() == NAME_LEFT_OUT {
+            self.more_left_out += 1;
+            return Ok(());
+        }
+        // The item's own line names the item already.
+        let shown = src.display().to_string();
+        self.left_out.push(match src == self.top {
+            true => why,
+            false if why.contains(&shown) => why,
+            false => format!("couldn't copy {shown}: {why}"),
+        });
+        Ok(())
     }
 
-    let reuse = resume && fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
-    if !reuse {
-        make_folder(dst, target_scope)?;
+    fn entry(&mut self, src: &Path, dst: &Path, reporter: &mut Reporter<'_>) -> Result<(), Halt> {
+        if self.is_cancelled() {
+            return Err(Halt::Cancelled);
+        }
+        let facts = path_facts(src, self.scope);
+        if !facts.exists {
+            return self.left_out(src, "the source is gone".to_string(), false);
+        }
+        if facts.is_dir && !facts.is_symlink {
+            return self.folder(src, dst, reporter);
+        }
+        match self.file(src, dst, facts.is_symlink, reporter) {
+            Ok(()) => Ok(()),
+            Err(why) => self.left_out(src, why, reporter.no_space),
+        }
     }
-    // Into an administrator folder the copy belongs to root, with the mode a
-    // new folder gets there.
-    let look = (target_scope == Scope::User)
-        .then(|| FolderLook::of(src, scope))
-        .flatten();
-    if let Some(look) = &look {
-        look.start(dst);
-    }
-    let entries = gfile(src, scope)
-        .enumerate_children(
+
+    fn folder(&mut self, src: &Path, dst: &Path, reporter: &mut Reporter<'_>) -> Result<(), Halt> {
+        let reuse = self.resume && fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
+        if !reuse && let Err(error) = make_folder_or(dst, self.target_scope) {
+            let full = error.matches(gio::IOErrorEnum::NoSpace);
+            reporter.no_space |= full;
+            return self.left_out(src, error.to_string(), full);
+        }
+        if src == self.top {
+            self.arrived = true;
+        }
+        // Into an administrator folder the copy belongs to root, with the
+        // mode a new folder gets there.
+        let look = (self.target_scope == Scope::User)
+            .then(|| FolderLook::of(src, self.scope))
+            .flatten();
+        if let Some(look) = &look {
+            look.start(dst);
+        }
+        let entries = gfile(src, self.scope).enumerate_children(
             "standard::name",
             gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
             gio::Cancellable::NONE,
-        )
-        .map_err(|error| access::name_denied(src, true, &error.to_string()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| access::name_denied(src, true, &error.to_string()))?;
-        let name = entry.name();
-        copy_tree_with(
-            &src.join(&name),
-            &dst.join(&name),
-            reporter,
-            scope,
-            target_scope,
-            cancellable,
-            resume,
-        )?;
+        );
+        let denied = |error: glib::Error| access::name_denied(src, true, &error.to_string());
+        match entries {
+            Err(error) => self.left_out(src, denied(error), false)?,
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let name = entry.name();
+                            self.entry(&src.join(&name), &dst.join(&name), reporter)?;
+                        }
+                        // The enumerator can't go on after an error.
+                        Err(error) => {
+                            self.left_out(src, denied(error), false)?;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Now that everything is in it. Nautilus does the same: it reads the
+        // attributes just before the copy and sets them after it
+        // (`nautilus-50.2.2/src/nautilus-file-operations.c:4153` and `:4333`).
+        if let Some(look) = &look {
+            look.finish(dst);
+        }
+        Ok(())
     }
 
-    // Now that everything is in it. Nautilus does the same: it reads the
-    // attributes just before the copy and sets them after it
-    // (`nautilus-50.2.2/src/nautilus-file-operations.c:4153` and `:4333`).
-    if let Some(look) = &look {
-        look.finish(dst);
+    /// Anything but a folder.
+    fn file(
+        &self,
+        src: &Path,
+        dst: &Path,
+        is_symlink: bool,
+        reporter: &mut Reporter<'_>,
+    ) -> Result<(), String> {
+        let there = self.resume && fs::symlink_metadata(dst).is_ok();
+        if self.scope == Scope::User && self.target_scope == Scope::User && !is_symlink {
+            if let Some(kind) = special_kind(src) {
+                return Err(match src == self.top {
+                    true => format!("it's {kind}, which can't be copied"),
+                    false => format!("{} is {kind}, which can't be copied", src.display()),
+                });
+            }
+            if there {
+                match durable::finished_copy(src, dst).map_err(|error| error.to_string())? {
+                    durable::Finished::Whole => {
+                        reporter.bytes_done += fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                        reporter.report();
+                        return Ok(());
+                    }
+                    durable::Finished::Spoiled => {
+                        fs::remove_file(dst).map_err(|error| error.to_string())?;
+                    }
+                    durable::Finished::Changed => {
+                        return Err(format!(
+                            "{} and the original no longer match (one of them changed after the \
+                             copy stopped), so both were left as they are",
+                            dst.display()
+                        ));
+                    }
+                }
+            }
+            // P2bn: a hidden partial name, flushed, then placed (`durable`).
+            return durable::copy_file(src, dst, reporter, self.cancellable, self.resume)
+                .map_err(|error| access::name_denied(src, true, &error));
+        }
+        if there && is_symlink {
+            return Ok(());
+        }
+        copy_with_gio(
+            src,
+            dst,
+            reporter,
+            self.scope,
+            self.target_scope,
+            self.cancellable,
+        )
+    }
+}
+
+/// What kind of special file this is, in words; `None` for a regular one.
+fn special_kind(path: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    let kind = fs::symlink_metadata(path).ok()?.file_type();
+    if kind.is_fifo() {
+        Some("a pipe")
+    } else if kind.is_socket() {
+        Some("a socket")
+    } else if kind.is_char_device() || kind.is_block_device() {
+        Some("a device")
+    } else {
+        None
+    }
+}
+
+/// Copy a symlink, or any file from or to an administrator location.
+fn copy_with_gio(
+    src: &Path,
+    dst: &Path,
+    reporter: &mut Reporter<'_>,
+    scope: Scope,
+    target_scope: Scope,
+    cancellable: Option<&gio::Cancellable>,
+) -> Result<(), String> {
+    // ALL_METADATA includes the owner, and root may set it, so a copy into
+    // an administrator folder kept the user's ownership: a user-owned file
+    // inside a system folder. Into an administrator folder the copy belongs
+    // to root, as `sudo cp` would make it.
+    let flags = if target_scope == Scope::Admin {
+        gio::FileCopyFlags::NOFOLLOW_SYMLINKS
+    } else {
+        gio::FileCopyFlags::NOFOLLOW_SYMLINKS | gio::FileCopyFlags::ALL_METADATA
+    };
+    let mut last = 0u64;
+    let mut report_progress = |current: i64, _total: i64| {
+        let current = current.max(0) as u64;
+        if current > last {
+            reporter.bytes_done += current - last;
+            last = current;
+            reporter.report();
+        }
+    };
+    let result = gfile(src, scope).copy(
+        &gfile(dst, target_scope),
+        flags,
+        cancellable,
+        Some(&mut report_progress),
+    );
+    if let Err(error) = result {
+        reporter.no_space |= error.matches(gio::IOErrorEnum::NoSpace);
+        return Err(access::name_denied(src, true, &error.to_string()));
+    }
+    let size = gfile(src, scope)
+        .query_info(
+            "standard::size",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )
+        .map(|info| info.size().max(0) as u64)
+        .unwrap_or(0);
+    if last < size {
+        reporter.bytes_done += size - last;
     }
     Ok(())
 }
@@ -5904,7 +6174,7 @@ fn move_item(
     scope: Scope,
     target_scope: Scope,
     state: &mut dyn FnMut(journal::ItemState),
-) -> Result<(), String> {
+) -> Result<(), CopyStop> {
     let flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS
         | gio::FileCopyFlags::ALL_METADATA
         | gio::FileCopyFlags::NO_FALLBACK_FOR_MOVE;
@@ -5917,7 +6187,9 @@ fn move_item(
     ) {
         Ok(()) => Ok(()),
         Err(error) if crosses_filesystems(&error) && scope == Scope::User => {
-            copy_tree(src, dst, reporter, scope, target_scope, None)?;
+            // An entry left out means no original is removed.
+            copy_tree(src, dst, reporter, scope, target_scope, None)
+                .map_err(CopyStop::moved_line)?;
             // P2bn: on disk before any original goes.
             durable::flush(dst);
             state(journal::ItemState::Copied);
@@ -5928,29 +6200,30 @@ fn move_item(
             // copy doesn't match, both stay.
             match home_trash::remove_after_copy(src, dst) {
                 Ok(()) => Ok(()),
-                Err(home_trash::Removal::Mismatch(why)) => Err(format!(
+                Err(home_trash::Removal::Mismatch(why)) => Err(CopyStop::kept_both(format!(
                     "copied to {}, but the original didn't match the copy ({why}), so both are kept",
                     dst.display()
-                )),
-                Err(home_trash::Removal::Partial(why)) => Err(format!(
+                ))),
+                Err(home_trash::Removal::Partial(why)) => Err(CopyStop::failed(format!(
                     "copied to {}, but part of the original couldn't be removed: {why}",
                     dst.display()
-                )),
+                ))),
             }
         }
         Err(error) if crosses_filesystems(&error) => {
-            copy_tree(src, dst, reporter, scope, target_scope, None)?;
+            copy_tree(src, dst, reporter, scope, target_scope, None)
+                .map_err(CopyStop::moved_line)?;
             // An administrator source keeps today's rule: its trash, through
             // GVfs. If it can't be trashed, both copies stay.
             if let Err(error) = trash_path(src, scope, reporter, gio::Cancellable::NONE) {
-                return Err(format!(
+                return Err(CopyStop::kept_both(format!(
                     "copied to {} but could not trash the source, so both copies remain: {error}",
                     dst.display()
-                ));
+                )));
             }
             Ok(())
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(CopyStop::failed(error.to_string())),
     }
 }
 
@@ -5963,7 +6236,7 @@ fn resume_move(
     reporter: &mut Reporter<'_>,
     cancellable: &gio::Cancellable,
     state: &mut dyn FnMut(journal::ItemState),
-) -> Result<(), String> {
+) -> Result<(), CopyStop> {
     let source = &item.source;
     let source_there = fs::symlink_metadata(source).is_ok();
     if matches!(
@@ -5971,7 +6244,7 @@ fn resume_move(
         journal::ItemState::Pending | journal::ItemState::Copying
     ) {
         if !source_there {
-            return Err("the source is gone".to_string());
+            return Err(CopyStop::failed("the source is gone"));
         }
         if fs::symlink_metadata(target).is_err() && fs::rename(source, target).is_ok() {
             return Ok(());
@@ -5985,7 +6258,8 @@ fn resume_move(
             Scope::User,
             Some(cancellable),
             true,
-        )?;
+        )
+        .map_err(CopyStop::moved_line)?;
         durable::flush(target);
         state(journal::ItemState::Copied);
     }
@@ -5995,12 +6269,12 @@ fn resume_move(
     state(journal::ItemState::Removing);
     match home_trash::remove_after_copy(source, target) {
         Ok(()) => Ok(()),
-        Err(home_trash::Removal::Mismatch(why)) => Err(format!(
+        Err(home_trash::Removal::Mismatch(why)) => Err(CopyStop::kept_both(format!(
             "the original didn't match the copy ({why}), so both are kept"
-        )),
-        Err(home_trash::Removal::Partial(why)) => {
-            Err(format!("part of the original couldn't be removed: {why}"))
-        }
+        ))),
+        Err(home_trash::Removal::Partial(why)) => Err(CopyStop::failed(format!(
+            "part of the original couldn't be removed: {why}"
+        ))),
     }
 }
 
@@ -6009,9 +6283,11 @@ fn crosses_filesystems(error: &glib::Error) -> bool {
 }
 
 fn make_folder(path: &Path, scope: Scope) -> Result<(), String> {
-    gfile(path, scope)
-        .make_directory(gio::Cancellable::NONE)
-        .map_err(|error| error.to_string())
+    make_folder_or(path, scope).map_err(|error| error.to_string())
+}
+
+fn make_folder_or(path: &Path, scope: Scope) -> Result<(), glib::Error> {
+    gfile(path, scope).make_directory(gio::Cancellable::NONE)
 }
 
 #[derive(Debug)]
@@ -6264,6 +6540,7 @@ fn copy_back(
         Scope::User,
         cancellable,
     )
+    .map_err(|stop| stop.why)
     .and_then(
         |()| match cancellable.is_some_and(|cancellable| cancellable.is_cancelled()) {
             true => Err("cancelled".to_string()),
