@@ -1140,6 +1140,7 @@ fn a_job_of_many_small_items_killed_part_way_is_finished_by_a_resume() {
                 assert_eq!(read(&copy), text_of(n), "{role}");
             }
             assert_eq!(count(&trash.join(".gimbal-part")), 0);
+            assert_eq!(count(&arrived), MANY, "{role}: hidden files");
             assert_eq!(count(&trash.join("info")), count(&trash.join("files")));
             // The next job starts with an empty Trash.
             let _ = fs::remove_dir_all(&trash);
@@ -1534,4 +1535,63 @@ fn a_finished_item_never_waits_for_a_big_one() {
             assert_eq!(waited, 0, "{job}, of {looked}");
         }
     });
+}
+
+/// r1, 2: a finished file gets its final name and then loses its hidden one.
+/// Stopped between the two, it has both.
+#[test]
+fn a_resume_removes_the_hidden_name_of_a_finished_file() {
+    isolated(
+        "a_resume_removes_the_hidden_name_of_a_finished_file",
+        |dirs| {
+            // The state the stopped job left: a whole copy under both names.
+            let both_names = |from: &Path, to: &Path| {
+                let hidden = to.with_file_name(format!(
+                    ".{}.gimbal-part",
+                    to.file_name().unwrap().to_str().unwrap()
+                ));
+                write(from, "text");
+                write(&hidden, "text");
+                set_modified(&hidden, modified(from));
+                fs::hard_link(&hidden, to).unwrap();
+            };
+            for kind in [JobKind::Copy, JobKind::Move] {
+                let (from, to) = (dirs.far.join("from"), dirs.near.join("to"));
+                let _ = fs::remove_dir_all(&to);
+                both_names(&from.join("a.txt"), &to.join("a.txt"));
+                both_names(&from.join("folder/b.txt"), &to.join("folder/b.txt"));
+                // Not one of Gimbal's: the original has it too.
+                for name in ["folder/c.txt", "folder/.c.txt.gimbal-part"] {
+                    write(&from.join(name), name);
+                    write(&to.join(name), name);
+                }
+                let sources = ["a.txt", "folder"].map(|name| from.join(name));
+                killed_job(dirs, kind, &sources, &to);
+                let report = resume(dirs);
+                assert!(report.all_succeeded(), "{kind:?}: {:?}", report.lines());
+                assert_eq!(names(&to), ["a.txt", "folder"], "{kind:?}");
+                assert!(!to.join("folder/.b.txt.gimbal-part").exists(), "{kind:?}");
+                assert!(to.join("folder/.c.txt.gimbal-part").exists(), "{kind:?}");
+            }
+
+            // In the Trash, the same happens in the folder copies are made in.
+            let trash = dirs.near.join("home/.local/share/Trash");
+            let source = dirs.far.join("deleted.txt");
+            fs::create_dir_all(trash.join("files")).unwrap();
+            both_names(&source, &trash.join(".gimbal-part/deleted.txt"));
+            write(&trash.join("info/deleted.txt.trashinfo"), "[Trash Info]\n");
+            let mut item = JobItem::new(source.clone(), Some(trash.join("files/deleted.txt")));
+            item.state = ItemState::Copying;
+            item.staging = Some(trash.join(".gimbal-part/deleted.txt"));
+            item.trash_info = Some(trash.join("info/deleted.txt.trashinfo"));
+            let mut record = JobRecord::new(JobKind::Trash, None, vec![item]);
+            record.id = "1-1-0".into();
+            fs::write(dirs.jobs().join("1-1-0.toml"), record.to_toml()).unwrap();
+            let report = resume(dirs);
+            assert!(report.all_succeeded(), "{:?}", report.lines());
+            assert!(!source.exists());
+            assert_eq!(dirs.trashed(), ["deleted.txt"]);
+            assert!(names(&trash.join(".gimbal-part")).is_empty());
+        },
+    );
 }

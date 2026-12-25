@@ -6130,6 +6130,14 @@ impl TreeCopy<'_> {
                 });
             }
             if there {
+                // Stopped after the file got its final name and before its
+                // hidden one went (`fsutil::place`). It stays only when the
+                // original has a file of that name, whose copy it is.
+                let part = durable::part_path(dst);
+                let theirs = part.file_name().map(|name| src.with_file_name(name));
+                if theirs.is_none_or(|theirs| fs::symlink_metadata(theirs).is_err()) {
+                    let _ = fs::remove_file(part);
+                }
                 match durable::finished_copy(src, dst).map_err(|error| error.to_string())? {
                     durable::Finished::Whole => {
                         reporter.bytes_done += fs::metadata(src).map(|m| m.len()).unwrap_or(0);
