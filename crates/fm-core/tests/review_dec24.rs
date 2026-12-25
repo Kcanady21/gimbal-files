@@ -1381,7 +1381,8 @@ fn a_job_stopped_by_closing_the_window_is_resumed_next_time() {
             let stopped = dirs.another_process(test, &stop);
             assert!(stopped.status.success(), "{stopped:?}");
             assert!(sources.iter().all(|source| names(source).len() == 4));
-            assert!(names(&trash.join("info")).is_empty(), "{job}");
+            let begun = usize::from(job == "trash");
+            assert_eq!(names(&trash.join("info")).len(), begun, "{job}");
 
             let report = resume(dirs);
             assert!(report.all_succeeded(), "{job}: {:?}", report.lines());
@@ -1594,4 +1595,83 @@ fn a_resume_removes_the_hidden_name_of_a_finished_file() {
             assert!(names(&trash.join(".gimbal-part")).is_empty());
         },
     );
+}
+
+/// r1, 4: Stop and Close in the middle of a big file: what was copied of it
+/// stays, and the resume goes on from there. Any other cancel leaves nothing.
+#[test]
+fn a_file_stopped_by_closing_is_continued_next_time() {
+    let test = "a_file_stopped_by_closing_is_continued_next_time";
+    isolated(test, |dirs| {
+        let trash = dirs.near.join("home/.local/share/Trash");
+        let request_of = |job: &str| {
+            let sources = ["big.bin", "folder"].map(|name| dirs.far.join(job).join(name));
+            many_request(job, sources.to_vec(), &dirs.near.join(job))
+        };
+        if let Some(role) = dirs.role.as_deref() {
+            let (what, job) = role.split_once(' ').unwrap();
+            match what {
+                "resume" => drop(resume(dirs)),
+                _ => {
+                    if what == "close" {
+                        journal::keep_stopped_jobs();
+                    }
+                    let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+                    let (report, _) = cancel_after(&mut operations, &request_of(job), 40 * MIB);
+                    assert!(report.cancelled);
+                }
+            }
+            return;
+        }
+        for job in ["copy", "move", "trash"] {
+            let (from, to) = (dirs.far.join(job), dirs.near.join(job));
+            fs::create_dir_all(from.join("folder")).unwrap();
+            fs::write(from.join("big.bin"), vec![7; 64 << 20]).unwrap();
+            fs::write(from.join("folder/small.txt"), "small").unwrap();
+            fs::create_dir(&to).unwrap();
+            let (written, arrived) = match job {
+                "trash" => (trash.join(".gimbal-part"), trash.join("files")),
+                _ => (to.clone(), to.clone()),
+            };
+            let stop = |how: &str| {
+                let stopped = dirs.another_process(test, &format!("{how} {job}"));
+                assert!(stopped.status.success(), "{stopped:?}");
+                assert_eq!(names(&from), ["big.bin", "folder"], "{how} {job}");
+            };
+
+            stop("cancel");
+            assert!(names(&written).is_empty(), "{job}: {:?}", names(&written));
+            assert!(names(&trash.join("info")).is_empty(), "{job}");
+            assert!(names(&dirs.jobs()).is_empty(), "{job}");
+
+            // Clean Up removes all of it again.
+            stop("close");
+            assert_eq!(names(&written), [".big.bin.gimbal-part"], "{job}");
+            let journal = journal::interrupted_jobs(&dirs.jobs())[0].path.clone();
+            let mut operations = FileOperations::new().with_journal_dir(dirs.jobs());
+            succeed(&mut operations, &Request::CleanUpJob { journal });
+            assert!(names(&written).is_empty(), "{job}: {:?}", names(&written));
+            assert!(names(&trash.join("info")).is_empty(), "{job}");
+            assert!(names(&dirs.jobs()).is_empty(), "{job}");
+
+            stop("close");
+            let part = fs::metadata(written.join(".big.bin.gimbal-part")).unwrap();
+            assert!(part.len() >= 40 * MIB, "{job}: {}", part.len());
+            let resumed = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(ROLE, format!("resume {job}"))
+                .env("GIMBAL_LOG", "1")
+                .output()
+                .unwrap();
+            assert!(resumed.status.success(), "{resumed:?}");
+            let log = String::from_utf8_lossy(&resumed.stderr);
+            let from_there = format!("from {} bytes", part.len());
+            assert!(log.contains(&from_there), "{job}: {log}");
+            assert_eq!(names(&arrived), ["big.bin", "folder"], "{job}");
+            assert!(fs::read(arrived.join("big.bin")).unwrap() == vec![7; 64 << 20]);
+            assert_eq!(read(&arrived.join("folder/small.txt")), "small");
+            assert_eq!(names(&from).is_empty(), job != "copy");
+            assert!(names(&trash.join(".gimbal-part")).is_empty(), "{job}");
+        }
+    });
 }

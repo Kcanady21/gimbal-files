@@ -122,7 +122,11 @@ pub(super) fn trash_to_home(
     cancellable: Option<&gio::Cancellable>,
 ) -> Result<PathBuf, String> {
     let reserved = reserve_for(path)?;
-    match reserved.copy(path, reporter, cancellable, false) {
+    // The job's record doesn't know this name, so a resume can't continue it.
+    let note = reporter.partial_note.take();
+    let copied = reserved.copy(path, reporter, cancellable, false);
+    reporter.partial_note = note;
+    match copied {
         Ok(Copied::Renamed) => return Ok(reserved.entry),
         Ok(Copied::Staged) => {}
         Err(stop) => return Err(stop.why),
@@ -162,7 +166,8 @@ pub(super) enum Copied {
 
 impl Reserved {
     /// Copy `path` to the staging folder. On a failure or a cancel, what was
-    /// copied and the reservation are removed.
+    /// copied and the reservation are removed, unless the job is stopped
+    /// because the app is closing: a resume continues it.
     pub(super) fn copy(
         &self,
         path: &Path,
@@ -196,7 +201,9 @@ impl Reserved {
         let Err(stop) = copied else {
             return Ok(Copied::Staged);
         };
-        discard(&self.staging, &self.info);
+        if !(stop.cancelled && reporter.kept_for_next_time()) {
+            discard(&self.staging, &self.info);
+        }
         log_event(&format!(
             "trash: copy of {} stopped, the original is untouched: {}",
             path.display(),

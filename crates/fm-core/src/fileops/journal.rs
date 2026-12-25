@@ -35,6 +35,10 @@ pub fn keep_stopped_jobs() {
     CLOSING.store(true, Ordering::SeqCst);
 }
 
+pub(super) fn keeps_stopped_jobs() -> bool {
+    CLOSING.load(Ordering::SeqCst)
+}
+
 /// The folder the journals live in.
 pub fn default_dir() -> Option<PathBuf> {
     crate::logfile::default_state_dir().map(|state| state.join("jobs"))
@@ -486,15 +490,15 @@ impl Journal {
     /// the next launch. `false` when that isn't so, or nothing is left to do.
     pub(super) fn leave_for_next_time(&mut self) -> bool {
         let left = self.record.items.iter().any(|item| item.state.unfinished());
-        if !left || !CLOSING.load(Ordering::SeqCst) {
+        if !left || !keeps_stopped_jobs() {
             return false;
         }
         for item in &mut self.record.items {
-            // What was copied for it, and its name in the Trash, went with the
-            // cancel, so it starts over.
+            // Its name in the Trash was given back, so it starts over.
             if self.record.kind == JobKind::Trash
                 && item.state == ItemState::Copying
                 && item.target.as_ref().is_none_or(|entry| !entry.exists())
+                && item.trash_info.as_ref().is_none_or(|info| !info.exists())
             {
                 *item = JobItem::new(item.source.clone(), None);
             }

@@ -95,9 +95,11 @@ pub fn is_part_name(name: &std::ffi::OsStr) -> bool {
 
 /// Copy one regular file to `dst` durably. With `resume`, a partial file
 /// left by an interrupted job is continued when the original is the one it
-/// was begun from and its end matches; otherwise it starts over. A cancel or failure removes the partial file
-/// (the job is over, so nothing would resume it); only a killed process
-/// leaves one. `reporter.no_space` is set when the target filesystem is full.
+/// was begun from and its end matches; otherwise it starts over. A cancel or
+/// failure removes the partial file (the job is over, so nothing would resume
+/// it); a killed process leaves one, and so does a job that is stopped because
+/// the app is closing. `reporter.no_space` is set when the target filesystem
+/// is full.
 pub(super) fn copy_file(
     src: &Path,
     dst: &Path,
@@ -112,8 +114,13 @@ pub(super) fn copy_file(
         if error.kind() == ErrorKind::StorageFull {
             reporter.no_space = true;
         }
-        let _ = fs::remove_file(&part);
-        if is_cancelled(cancellable) {
+        let cancelled = is_cancelled(cancellable);
+        // Without a note of the original, a resume starts the file over.
+        let noted = fs::metadata(&part).is_ok_and(|written| written.len() >= NOTE_EACH);
+        if !(cancelled && noted && reporter.kept_for_next_time()) {
+            let _ = fs::remove_file(&part);
+        }
+        if cancelled {
             return Err("cancelled".to_string());
         }
     }

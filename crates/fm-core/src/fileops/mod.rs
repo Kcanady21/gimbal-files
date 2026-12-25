@@ -3323,6 +3323,7 @@ impl FileOperations {
             if cancellable.is_cancelled() {
                 // The name in the Trash that was reserved for it goes back.
                 if kind == journal::JobKind::Trash
+                    && !journal::keeps_stopped_jobs()
                     && item.state == journal::ItemState::Copying
                     && path_exists(&item.source, Scope::User)
                 {
@@ -5648,6 +5649,12 @@ impl Reporter<'_> {
             bytes_total: self.bytes_total,
             counted: self.counted,
         });
+    }
+
+    /// Whether what a cancel leaves half-done stays, for a resume to continue:
+    /// the job has a record, and is stopped because the app is closing.
+    fn kept_for_next_time(&self) -> bool {
+        self.partial_note.is_some() && journal::keeps_stopped_jobs()
     }
 
     fn item_finished(&mut self) {
