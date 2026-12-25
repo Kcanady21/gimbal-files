@@ -2240,7 +2240,7 @@ impl FileOperations {
                     reporter.item_finished();
                     continue;
                 };
-                if !path_facts(parent, plan.target_scope).is_dir {
+                if !is_folder(parent, plan.target_scope) {
                     report.items.push(result(
                         step,
                         None,
@@ -3585,6 +3585,16 @@ fn path_exists(path: &Path, scope: Scope) -> bool {
     path_facts(path, scope).exists
 }
 
+/// Whether something can be put into `path`: it's a folder, or a link to one.
+/// Only a destination is followed; an item that is a link stays the link.
+fn is_folder(path: &Path, scope: Scope) -> bool {
+    if scope == Scope::User {
+        return path.is_dir();
+    }
+    gfile(path, scope).query_file_type(gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
+        == gio::FileType::Directory
+}
+
 /// A file's identity: its device and inode.
 type FileId = (u64, u64);
 
@@ -3760,7 +3770,7 @@ fn plan_compress(paths: &[PathBuf], name: &str, kind: ArchiveKind, scope: Scope)
     let target = parent.join(name);
     let conflict = if !is_valid_name(name) {
         Some(Conflict::InvalidName)
-    } else if !path_facts(&parent, scope).is_dir {
+    } else if !is_folder(&parent, scope) {
         Some(Conflict::MissingDestination)
     } else if unique.iter().any(|path| !path_exists(path, scope)) {
         Some(Conflict::MissingSource)
@@ -3855,7 +3865,7 @@ fn plan_extract(
             None,
         );
     }
-    if !path_facts(to, scope).is_dir {
+    if !is_folder(to, scope) {
         return empty("The destination folder is missing.".to_string(), None);
     }
 
@@ -4419,7 +4429,7 @@ fn plan_copy_or_move(
     target_scope: Scope,
     helper: bool,
 ) -> Plan {
-    let destination_is_folder = path_facts(to, target_scope).is_dir;
+    let destination_is_folder = is_folder(to, target_scope);
     let mut reserved: HashSet<PathBuf> = HashSet::new();
     let mut steps = Vec::new();
     // P2bt: the helper's sources sit in folders the user can list, so they
@@ -4547,7 +4557,7 @@ fn plan_new_folder(name: &str, in_folder: &Path, scope: Scope) -> Plan {
 
     let conflict = if !is_valid_name(name) {
         Some(Conflict::InvalidName)
-    } else if !path_facts(in_folder, scope).is_dir {
+    } else if !is_folder(in_folder, scope) {
         Some(Conflict::MissingDestination)
     } else if path_exists(&target, scope) {
         Some(Conflict::NameTaken)
@@ -4586,7 +4596,7 @@ fn plan_new_file(name: &str, in_folder: &Path, scope: Scope) -> Plan {
 
     let conflict = if !is_valid_name(name) {
         Some(Conflict::InvalidName)
-    } else if !path_facts(in_folder, scope).is_dir {
+    } else if !is_folder(in_folder, scope) {
         Some(Conflict::MissingDestination)
     } else if path_exists(&target, scope) {
         Some(Conflict::NameTaken)

@@ -393,6 +393,28 @@ fn a_missing_original_parent_is_refused_with_its_own_message() {
     );
 }
 
+/// An item deleted in a folder opened through a link has the link in its
+/// original path.
+#[test]
+fn a_restore_goes_back_through_a_linked_folder() {
+    let scratch = Scratch::new("restore-linked");
+    fs::create_dir(scratch.join("real")).unwrap();
+    symlink(&scratch.join("real"), &scratch.join("link"));
+    let item = trash_item("trash:///a.txt", Some(&scratch.join("link/a.txt")), None);
+    let mut operations =
+        FileOperations::with_trash_backend(Box::new(TestTrash::with(vec![item.clone()])));
+    let report = run(
+        &mut operations,
+        &Request::Restore {
+            items: vec![item.identity().clone()],
+        },
+        &Decisions::default(),
+        &gio::Cancellable::new(),
+    );
+    assert!(report.all_succeeded(), "{:?}", report.lines());
+    assert!(scratch.join("real/a.txt").is_file());
+}
+
 #[test]
 fn restore_conflicts_take_apply_to_all_and_a_cancel_runs_nothing() {
     let scratch = Scratch::new("restore-conflicts");

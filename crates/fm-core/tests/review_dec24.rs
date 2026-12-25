@@ -849,3 +849,83 @@ fn resume_leaves_a_target_alone_when_the_answer_isnt_known() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// 8. Folders opened through a link refuse everything
+// ---------------------------------------------------------------------------
+
+#[test]
+fn everything_works_in_a_folder_opened_through_a_link() {
+    isolated(
+        "everything_works_in_a_folder_opened_through_a_link",
+        |dirs| {
+            let (real, link) = (dirs.near.join("real"), dirs.near.join("link"));
+            fs::create_dir(&real).unwrap();
+            symlink(&real, &link).unwrap();
+            for name in ["copied.txt", "moved.txt"] {
+                write(&dirs.near.join(name), name);
+            }
+            let mut operations = FileOperations::new();
+            for request in [
+                copy(vec![dirs.near.join("copied.txt")], &link),
+                mv(vec![dirs.near.join("moved.txt")], &link),
+                Request::NewFolder {
+                    name: "New Folder".into(),
+                    in_folder: link.clone(),
+                    scope: Scope::User,
+                },
+                Request::NewFile {
+                    name: "new.txt".into(),
+                    in_folder: link.clone(),
+                    scope: Scope::User,
+                },
+                Request::Compress {
+                    paths: vec![link.join("copied.txt")],
+                    name: "packed.zip".into(),
+                    kind: fm_core::archive::ArchiveKind::Zip,
+                    scope: Scope::User,
+                },
+            ] {
+                succeed(&mut operations, &request);
+            }
+            fs::remove_file(real.join("copied.txt")).unwrap();
+            let extract = Request::Extract {
+                archive: real.join("packed.zip"),
+                entries: Vec::new(),
+                to: link.clone(),
+                wrap: None,
+                scope: Scope::User,
+            };
+            succeed(&mut operations, &extract);
+            assert_eq!(
+                names(&real),
+                [
+                    "New Folder",
+                    "copied.txt",
+                    "moved.txt",
+                    "new.txt",
+                    "packed.zip"
+                ]
+            );
+            assert_eq!(read(&real.join("copied.txt")), "copied.txt");
+
+            // An item that is a link is copied and moved as a link.
+            symlink(&real, dirs.near.join("item")).unwrap();
+            fs::create_dir(dirs.near.join("to")).unwrap();
+            succeed(
+                &mut operations,
+                &copy(vec![dirs.near.join("item")], &dirs.near.join("to")),
+            );
+            assert_eq!(fs::read_link(dirs.near.join("to/item")).unwrap(), real);
+
+            // A link that leads nowhere, or to a file, is still no folder.
+            symlink("nowhere", dirs.near.join("dangling")).unwrap();
+            symlink(real.join("new.txt"), dirs.near.join("to-a-file")).unwrap();
+            for name in ["dangling", "to-a-file"] {
+                let plan =
+                    operations.plan(&copy(vec![real.join("new.txt")], &dirs.near.join(name)));
+                assert_eq!(plan.steps()[0].conflict, Some(Conflict::MissingDestination));
+            }
+        },
+    );
+}

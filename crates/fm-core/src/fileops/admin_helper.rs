@@ -200,31 +200,37 @@ pub fn refusal(path: &Path, home: &Path, mount_roots: &[PathBuf]) -> Option<Stri
     access::admin_refusal(&resolved, home, mount_roots)
 }
 
-/// Why the helper won't copy to `target`, or `None`: it must be a new name
-/// directly inside a folder that belongs to `uid`, outside the system folders.
-pub fn copy_refusal(target: &Path, uid: u32) -> Option<String> {
-    let refuse = |why: &str| Some(format!("Gimbal won't copy to {}: {why}.", target.display()));
+/// Where the helper copies to when asked for `target`, or why it won't: a new
+/// name directly inside a folder that belongs to `uid`, outside the system
+/// folders. The folder may be reached through links; the one they lead to is
+/// the one that's checked, and the one that's returned.
+pub fn copy_target(target: &Path, uid: u32) -> Result<PathBuf, String> {
+    let refuse = |why: &str| Err(format!("Gimbal won't copy to {}: {why}.", target.display()));
     if !target.is_absolute() {
         return refuse("it isn't a full path");
     }
-    if std::fs::symlink_metadata(target).is_ok() {
-        return refuse("it already exists");
-    }
-    let Some(folder) = target.parent() else {
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
         return refuse("it has no folder");
     };
-    let resolved = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let Ok(folder) = std::fs::canonicalize(folder) else {
+        return refuse("that folder isn't there");
+    };
     if access::SYSTEM_FOLDERS
         .iter()
-        .any(|system| resolved.starts_with(system))
+        .any(|system| folder.starts_with(system))
     {
         return refuse("that's a system folder");
     }
-    match std::fs::symlink_metadata(folder) {
-        Ok(meta) if meta.is_dir() && meta.uid() == uid => None,
-        Ok(meta) if meta.is_dir() => refuse("that folder isn't yours"),
-        _ => refuse("that folder isn't there"),
+    match std::fs::symlink_metadata(&folder) {
+        Ok(meta) if meta.is_dir() && meta.uid() == uid => {}
+        Ok(meta) if meta.is_dir() => return refuse("that folder isn't yours"),
+        _ => return refuse("that folder isn't there"),
     }
+    let resolved = folder.join(name);
+    if std::fs::symlink_metadata(&resolved).is_ok() {
+        return refuse("it already exists");
+    }
+    Ok(resolved)
 }
 
 /// The helper itself, run as root by pkexec: run [`Order`]s from `input` in
@@ -266,21 +272,28 @@ pub fn session_main(input: impl Read + Send + 'static, out: &mut dyn Write) -> u
     let threads = tree::worker_threads();
     let mut code = 0;
     while let Ok(line) = orders.recv() {
-        let order = Order::parse(&line);
-        let refused = match &order {
-            None => Some("Gimbal sent an order the helper doesn't know.".to_string()),
-            Some(Order::Delete(path) | Order::Own(path)) => refusal(path, &user.home, &roots),
-            Some(Order::Copy(_, to)) => copy_refusal(to, user.uid),
+        let order = match Order::parse(&line) {
+            None => Err("Gimbal sent an order the helper doesn't know.".to_string()),
+            Some(order @ (Order::Delete(_) | Order::Own(_))) => {
+                let (Order::Delete(path) | Order::Own(path) | Order::Copy(_, path)) = &order;
+                refusal(path, &user.home, &roots).map_or(Ok(order), Err)
+            }
+            Some(Order::Copy(from, to)) => {
+                copy_target(&to, user.uid).map(|to| Order::Copy(from, to))
+            }
         };
-        let Some(order) = order.filter(|_| refused.is_none()) else {
-            say(HelperLine::Refused(refused.unwrap_or_default()));
-            say(HelperLine::Finished {
-                done: 0,
-                failed: 0,
-                cancelled: false,
-            });
-            code = 2;
-            continue;
+        let order = match order {
+            Ok(order) => order,
+            Err(why) => {
+                say(HelperLine::Refused(why));
+                say(HelperLine::Finished {
+                    done: 0,
+                    failed: 0,
+                    cancelled: false,
+                });
+                code = 2;
+                continue;
+            }
         };
         let stopped = || stop.load(Ordering::Relaxed);
         let mut report = |progress: TreeProgress| {
@@ -617,33 +630,23 @@ mod tests {
     fn copies_go_only_to_a_new_name_in_the_users_own_folder() {
         let dir = scratch("copy-refusal");
         let uid = std::fs::metadata(&dir).unwrap().uid();
-        assert_eq!(copy_refusal(&dir.join("new"), uid), None);
+        let refused = |target: &Path, uid| copy_target(target, uid).unwrap_err();
+        let new = std::fs::canonicalize(&dir).unwrap().join("new");
+        assert_eq!(copy_target(&dir.join("new"), uid), Ok(new.clone()));
         std::fs::write(dir.join("taken"), "x").unwrap();
-        assert!(
-            copy_refusal(&dir.join("taken"), uid)
-                .unwrap()
-                .contains("already exists")
-        );
-        assert!(
-            copy_refusal(&dir.join("new"), uid + 1)
-                .unwrap()
-                .contains("isn't yours")
-        );
-        assert!(
-            copy_refusal(&dir.join("gone/new"), uid)
-                .unwrap()
-                .contains("isn't there")
-        );
-        assert!(
-            copy_refusal(Path::new("/etc/new"), 0)
-                .unwrap()
-                .contains("system folder")
-        );
-        assert!(
-            copy_refusal(Path::new("new"), uid)
-                .unwrap()
-                .contains("full path")
-        );
+        assert!(refused(&dir.join("taken"), uid).contains("already exists"));
+        assert!(refused(&dir.join("new"), uid + 1).contains("isn't yours"));
+        assert!(refused(&dir.join("gone/new"), uid).contains("isn't there"));
+        assert!(refused(Path::new("/etc/new"), 0).contains("system folder"));
+        assert!(refused(Path::new("new"), uid).contains("full path"));
+
+        // Through a link: the folder it leads to is what counts.
+        std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+        assert_eq!(copy_target(&dir.join("link/new"), uid), Ok(new));
+        std::os::unix::fs::symlink("/etc", dir.join("etc")).unwrap();
+        assert!(refused(&dir.join("etc/new"), uid).contains("system folder"));
+        std::os::unix::fs::symlink("/", dir.join("root")).unwrap();
+        assert!(refused(&dir.join("root/new"), uid).contains("isn't yours"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
