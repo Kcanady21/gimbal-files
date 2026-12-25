@@ -35,7 +35,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -3370,6 +3370,15 @@ impl FileOperations {
                         if new_folder_undo && !is_empty_dir(&source, plan.scope) {
                             Err("the folder is not empty".to_string())
                         } else {
+                            // A copy of a read-only folder is read-only too,
+                            // and the rename into the Trash writes to it.
+                            if plan.scope == Scope::User
+                                && let Ok(metadata) = fs::symlink_metadata(&source)
+                                && metadata.is_dir()
+                                && metadata.mode() & 0o200 == 0
+                            {
+                                set_folder_mode(&source, metadata.mode() & 0o7777 | 0o200);
+                            }
                             trash_path(&source, plan.scope, &mut reporter, Some(cancellable))
                                 .map(|()| None)
                         }
@@ -5758,6 +5767,14 @@ fn copy_tree_with(
     if !reuse {
         make_folder(dst, target_scope)?;
     }
+    // Into an administrator folder the copy belongs to root, with the mode a
+    // new folder gets there.
+    let look = (target_scope == Scope::User)
+        .then(|| FolderLook::of(src, scope))
+        .flatten();
+    if let Some(look) = &look {
+        look.start(dst);
+    }
     let entries = gfile(src, scope)
         .enumerate_children(
             "standard::name",
@@ -5779,12 +5796,103 @@ fn copy_tree_with(
         )?;
     }
 
-    // Nautilus makes the directory and copies its children; it does not run
-    // g_file_copy_attributes() on the directory itself. GLib 2.8x rejects
-    // ALL_METADATA there ("Setting attribute standard::size not supported").
-    // Child files keep their metadata through G_FILE_COPY_ALL_METADATA.
-
+    // Now that everything is in it. Nautilus does the same: it reads the
+    // attributes just before the copy and sets them after it
+    // (`nautilus-50.2.2/src/nautilus-file-operations.c:4153` and `:4333`).
+    if let Some(look) = &look {
+        look.finish(dst);
+    }
     Ok(())
+}
+
+/// The mode and modification time a copied folder takes from its original.
+struct FolderLook {
+    mode: u32,
+    modified: Option<SystemTime>,
+}
+
+impl FolderLook {
+    fn of(folder: &Path, scope: Scope) -> Option<Self> {
+        if scope == Scope::User {
+            let metadata = fs::metadata(folder).ok()?;
+            return Some(Self {
+                mode: metadata.mode() & 0o7777,
+                modified: metadata.modified().ok(),
+            });
+        }
+        let info = gfile(folder, scope)
+            .query_info(
+                "unix::mode,time::modified,time::modified-nsec",
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let since = std::time::Duration::new(
+            info.attribute_uint64("time::modified"),
+            info.attribute_uint32("time::modified-nsec"),
+        );
+        Some(Self {
+            mode: info.attribute_uint32("unix::mode") & 0o7777,
+            modified: UNIX_EPOCH.checked_add(since),
+        })
+    }
+
+    /// Before anything goes into the copy: a private folder is private from
+    /// the start, and a read-only one can still be filled.
+    fn start(&self, copy: &Path) {
+        set_folder_mode(copy, self.mode | 0o700);
+    }
+
+    /// After the last entry, since each new entry changes a folder's time.
+    fn finish(&self, copy: &Path) {
+        if let Some(modified) = self.modified {
+            let times = fs::FileTimes::new().set_modified(modified);
+            let set = fs::File::open(copy).and_then(|folder| folder.set_times(times));
+            if let Err(error) = set {
+                log_event(&format!(
+                    "copy: the time of {} wasn't kept: {error}",
+                    copy.display()
+                ));
+            }
+        }
+        if self.mode & 0o700 != 0o700 {
+            set_folder_mode(copy, self.mode);
+        }
+    }
+}
+
+/// Set a copied folder's mode. A drive that keeps none (FAT, exFAT) refuses,
+/// which isn't a failure of the copy.
+fn set_folder_mode(folder: &Path, mode: u32) {
+    if let Err(error) = fs::set_permissions(folder, fs::Permissions::from_mode(mode)) {
+        log_event(&format!(
+            "copy: the permissions of {} weren't kept: {error}",
+            folder.display()
+        ));
+    }
+}
+
+/// Rename an item, also a read-only folder: moving a folder somewhere else
+/// writes to the folder itself, so the owner's write bit is on for the rename
+/// and what it was afterwards.
+fn rename_own(from: &Path, to: &Path) -> std::io::Result<()> {
+    let result = fs::rename(from, to);
+    match (&result, fs::symlink_metadata(from)) {
+        (Err(error), Ok(metadata))
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && metadata.is_dir()
+                && metadata.mode() & 0o200 == 0 =>
+        {
+            let mode = metadata.mode() & 0o7777;
+            let writable = |mode| fs::Permissions::from_mode(mode);
+            fs::set_permissions(from, writable(mode | 0o200))?;
+            let result = fs::rename(from, to);
+            let now = if result.is_ok() { to } else { from };
+            fs::set_permissions(now, writable(mode))?;
+            result
+        }
+        _ => result,
+    }
 }
 
 /// Move one item. Never falls back to GIO's copy-and-delete: across a
@@ -6128,7 +6236,7 @@ fn restore_files(
     let info = trash_info_for(files)
         .ok_or_else(|| "the trash entry has no information file".to_string())?;
 
-    match fs::rename(files, original) {
+    match rename_own(files, original) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             copy_back(files, original, reporter, cancellable)?;
@@ -6164,7 +6272,7 @@ fn copy_back(
     )
     .map(|()| durable::flush(original));
     if let Err(error) = copied {
-        let _ = home_trash::remove_tree(original);
+        let _ = home_trash::remove_copy(original);
         return Err(format!(
             "could not copy it back, so it stays in the Trash: {error}"
         ));
@@ -6172,7 +6280,7 @@ fn copy_back(
     match home_trash::remove_after_copy(files, original) {
         Ok(()) => Ok(()),
         Err(home_trash::Removal::Mismatch(why)) => {
-            let _ = home_trash::remove_tree(original);
+            let _ = home_trash::remove_copy(original);
             Err(format!(
                 "the copy didn't match the item in the Trash ({why}), so it stays in the Trash"
             ))

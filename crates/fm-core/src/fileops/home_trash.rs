@@ -24,7 +24,7 @@ use gio::prelude::*;
 
 use super::durable::{self, flush};
 use super::journal::{JobItem, SourceStamp};
-use super::{Reporter, copy_tree_with, log_event, trashinfo};
+use super::{Reporter, access, copy_tree_with, log_event, rename_own, trashinfo};
 use crate::admin::Scope;
 
 /// The longest file name, in bytes. The `.trashinfo` name adds ten.
@@ -190,7 +190,7 @@ fn copy_into_trash(
     .and_then(|()| {
         // P2bn: on disk before it's put in the Trash and the original goes.
         flush(staging);
-        fs::rename(staging, entry)
+        rename_own(staging, entry)
             .map_err(|error| format!("it couldn't be put in the Trash: {error}"))
     });
     if let Err(error) = copied {
@@ -251,7 +251,7 @@ pub(super) fn resume_trash(
             // The original was removed, so the copy was complete: only its
             // move into `Trash/files` didn't reach the disk.
             if fs::symlink_metadata(staging).is_ok() {
-                fs::rename(staging, entry)
+                rename_own(staging, entry)
                     .map_err(|error| format!("it couldn't be put in the Trash: {error}"))?;
                 flush(entry);
                 step(TrashStep::Copied);
@@ -369,7 +369,7 @@ fn reserve(trash: &Path, original: &Path) -> Result<(OsString, PathBuf), String>
 
 /// Remove Gimbal's own partial copy in the trash and its record.
 fn discard(entry: &Path, info: &Path) {
-    if let Err(error) = remove_tree(entry)
+    if let Err(error) = remove_copy(entry)
         && error.kind() != ErrorKind::NotFound
     {
         log_event(&format!(
@@ -576,6 +576,15 @@ fn new_entries(folder: &Checked, checked: &[Checked]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Remove a copy Gimbal made itself. It has its original's permissions, so a
+/// read-only folder in it is opened first.
+pub(super) fn remove_copy(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() {
+        let _ = access::add_owner_bits(path);
+    }
+    remove_tree(path)
 }
 
 /// Remove a file, a symlink (never what it points to) or a folder tree.

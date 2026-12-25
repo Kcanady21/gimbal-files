@@ -8,9 +8,10 @@
 //! `/dev/shm`, another filesystem.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fm_core::admin::Scope;
 use fm_core::fileops::{
@@ -371,4 +372,104 @@ fn a_file_saved_while_a_move_ends_is_never_lost() {
             }
         }
     });
+}
+
+// ---------------------------------------------------------------------------
+// 5. Copied folders keep their permissions and dates
+// ---------------------------------------------------------------------------
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn modified(path: &Path) -> SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
+}
+
+fn set_modified(path: &Path, time: SystemTime) {
+    let times = fs::FileTimes::new().set_modified(time);
+    fs::File::open(path).unwrap().set_times(times).unwrap();
+}
+
+#[test]
+fn a_copied_folder_keeps_its_permissions_and_date() {
+    isolated("a_copied_folder_keeps_its_permissions_and_date", |dirs| {
+        let old = UNIX_EPOCH + Duration::new(1_000_000_000, 123_456_789);
+        let private = dirs.near.join("private");
+        write(&private.join("keys/id"), "secret");
+        write(&private.join("locked/read.txt"), "read only");
+        for (folder, bits) in [("keys", 0o700), ("locked", 0o555), ("", 0o750)] {
+            set_modified(&private.join(folder), old);
+            set_mode(&private.join(folder), bits);
+        }
+        let check = |copy: &Path, locked: u32| {
+            assert_eq!(read(&copy.join("keys/id")), "secret");
+            assert_eq!(read(&copy.join("locked/read.txt")), "read only");
+            for (folder, bits) in [("keys", 0o700), ("locked", locked), ("", 0o750)] {
+                let folder = copy.join(folder);
+                assert_eq!(mode(&folder), bits, "{}", folder.display());
+                assert_eq!(modified(&folder), old, "{}", folder.display());
+            }
+        };
+        let mut operations = FileOperations::new();
+
+        // On one drive, and its undo.
+        fs::create_dir(dirs.near.join("to")).unwrap();
+        succeed(
+            &mut operations,
+            &copy(vec![private.clone()], &dirs.near.join("to")),
+        );
+        check(&dirs.near.join("to/private"), 0o555);
+        undo(&mut operations);
+        assert!(names(&dirs.near.join("to")).is_empty());
+
+        // To another drive and back. Nothing can be removed from a read-only
+        // folder, so that one is opened first.
+        succeed(&mut operations, &copy(vec![private.clone()], &dirs.far));
+        check(&dirs.far.join("private"), 0o555);
+        set_mode(&dirs.far.join("private/locked"), 0o755);
+        fs::create_dir(dirs.near.join("moved")).unwrap();
+        succeed(
+            &mut operations,
+            &mv(vec![dirs.far.join("private")], &dirs.near.join("moved")),
+        );
+        check(&dirs.near.join("moved/private"), 0o755);
+        undo(&mut operations);
+        check(&dirs.far.join("private"), 0o755);
+
+        // A delete from the other drive, and its undo.
+        let request = Request::Trash {
+            paths: vec![dirs.far.join("private")],
+            scope: Scope::User,
+        };
+        succeed(&mut operations, &request);
+        undo(&mut operations);
+        check(&dirs.far.join("private"), 0o755);
+    });
+}
+
+/// A read-only folder itself, picked: the copy can be undone.
+#[test]
+fn a_copied_read_only_folder_is_read_only_and_can_be_undone() {
+    isolated(
+        "a_copied_read_only_folder_is_read_only_and_can_be_undone",
+        |dirs| {
+            let locked = dirs.near.join("locked");
+            write(&locked.join("read.txt"), "read only");
+            set_mode(&locked, 0o555);
+            for to in [dirs.near.join("to"), dirs.far.join("to")] {
+                fs::create_dir(&to).unwrap();
+                let mut operations = FileOperations::new();
+                succeed(&mut operations, &copy(vec![locked.clone()], &to));
+                assert_eq!(mode(&to.join("locked")), 0o555);
+                assert_eq!(read(&to.join("locked/read.txt")), "read only");
+                undo(&mut operations);
+                assert!(names(&to).is_empty());
+            }
+        },
+    );
 }

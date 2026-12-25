@@ -502,7 +502,10 @@ fn child_unremovable_source() {
     });
     let report = execute(&mut operations, &plan, &Decisions::new(Vec::new()));
     print_lines("unremovable source report", &report.lines());
-    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755)).unwrap();
+    // The copy is read-only too: open both, so the harness can remove them.
+    for folder in [&tree, &scratch.join("tree")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     assert!(!report.all_succeeded());
     assert!(
